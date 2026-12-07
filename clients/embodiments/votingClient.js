@@ -551,6 +551,25 @@ function buildFallbackReasons(fallbacks, normalized) {
   return reasons;
 }
 
+// A browser's own location verdict, good for a few minutes: what lets a
+// browser keep its receipt (sealed where only the web server can open it)
+// in place of the device attestation it can't give. Lifts only the
+// attestation reasons a browser can never satisfy; a hostile network, an
+// operator's write-only country and a coercion-resistant default still
+// hold. The relay separately requires the request's own network country
+// to be allowed before it accepts a change made from such a receipt.
+export const BROWSER_PRESENCE_TTL_MS = 10 * 60 * 1000;
+const BROWSER_LIFTABLE_REASONS = new Set(["untrusted_device_attestation", "browser_attestation_unavailable"]);
+
+export function browserMayKeepReceipt(posture, browserPresence, now = Date.now()) {
+  if (!posture?.writeOnly || !browserPresence) return false;
+  if (posture.configuredPosture === "coercion_resistant" || posture.serverPostureActive) return false;
+  const assessedAt = Number(browserPresence.assessedAt ?? 0);
+  if (!(assessedAt > 0 && now - assessedAt >= 0 && now - assessedAt <= BROWSER_PRESENCE_TTL_MS)) return false;
+  if (browserPresence.locationKnown !== true || browserPresence.inRestrictedRegion !== false) return false;
+  return posture.fallbackReasons.length > 0 && posture.fallbackReasons.every((reason) => BROWSER_LIFTABLE_REASONS.has(reason));
+}
+
 export function resolveEffectivePosture(manifest, runtimeSignals = {}) {
   const normalized = normalizeRuntimeSignals(runtimeSignals);
   const deployment = manifest?.deployment ?? null;
@@ -1037,7 +1056,7 @@ export function createVotingClient({
     // Other identity modes (wallet, identus) are not yet wired into this
     // corrected envelope -- narrowing this fix to the embodiment this
     // deployment actually uses rather than guessing at the other two.
-    async buildVote({ scopingId, payload, device = null, partitionId, keypair = null }) {
+    async buildVote({ scopingId, payload, device = null, partitionId, keypair = null, browserPresence = null }) {
       if (!scopingId || !payload) {
         throw new Error("scopingId and payload are required.");
       }
@@ -1051,7 +1070,7 @@ export function createVotingClient({
         keypair
       });
       const posture = resolveEffectivePosture(manifest, runtimeSignals);
-      if (posture.writeOnly) {
+      if (posture.writeOnly && !browserMayKeepReceipt(posture, browserPresence)) {
         return { writeOnly: true };
       }
       return envelope;
@@ -1073,7 +1092,9 @@ export function createVotingClient({
     // later device. See ShywareLLC/core's UserIdentityIndexer.
     listMyIdentities: () => post("/recovery/identities", {}),
 
-    async voteSubmission({ scopingId, payload, device = null, partitionId, keypair = null }) {
+    // `browserPresence` ({locationKnown, inRestrictedRegion, assessedAt}) is
+    // a browser's fresh location verdict; see browserMayKeepReceipt.
+    async voteSubmission({ scopingId, payload, device = null, partitionId, keypair = null, browserPresence = null }) {
       const envelope = await buildVoteEnvelope({
         manifest,
         scopingId,
@@ -1085,7 +1106,7 @@ export function createVotingClient({
       });
       await post("/ballots", { tx: envelope.txJson });
       const posture = resolveEffectivePosture(manifest, runtimeSignals);
-      if (posture.writeOnly) {
+      if (posture.writeOnly && !browserMayKeepReceipt(posture, browserPresence)) {
         return { writeOnly: true };
       }
       return envelope;
