@@ -551,27 +551,8 @@ function buildFallbackReasons(fallbacks, normalized) {
   return reasons;
 }
 
-// A browser's own location verdict, good for a few minutes: what lets a
-// browser keep its receipt (sealed where only the web server can open it)
-// in place of the device attestation it can't give. Lifts only the
-// attestation reasons a browser can never satisfy; a hostile network, an
-// operator's write-only country and a coercion-resistant default still
-// hold. The relay separately requires the request's own network country
-// to be allowed before it accepts a change made from such a receipt.
-export const BROWSER_PRESENCE_TTL_MS = 10 * 60 * 1000;
-const BROWSER_LIFTABLE_REASONS = new Set(["untrusted_device_attestation", "browser_attestation_unavailable"]);
-
 function webSessionField(webSession) {
   return webSession?.id && webSession?.secret ? { web_session: { id: webSession.id, secret: webSession.secret } } : {};
-}
-
-export function browserMayKeepReceipt(posture, browserPresence, now = Date.now()) {
-  if (!posture?.writeOnly || !browserPresence) return false;
-  if (posture.configuredPosture === "coercion_resistant" || posture.serverPostureActive) return false;
-  const assessedAt = Number(browserPresence.assessedAt ?? 0);
-  if (!(assessedAt > 0 && now - assessedAt >= 0 && now - assessedAt <= BROWSER_PRESENCE_TTL_MS)) return false;
-  if (browserPresence.locationKnown !== true || browserPresence.inRestrictedRegion !== false) return false;
-  return posture.fallbackReasons.length > 0 && posture.fallbackReasons.every((reason) => BROWSER_LIFTABLE_REASONS.has(reason));
 }
 
 export function resolveEffectivePosture(manifest, runtimeSignals = {}) {
@@ -1060,7 +1041,7 @@ export function createVotingClient({
     // Other identity modes (wallet, identus) are not yet wired into this
     // corrected envelope -- narrowing this fix to the embodiment this
     // deployment actually uses rather than guessing at the other two.
-    async buildVote({ scopingId, payload, device = null, partitionId, keypair = null, browserPresence = null }) {
+    async buildVote({ scopingId, payload, device = null, partitionId, keypair = null }) {
       if (!scopingId || !payload) {
         throw new Error("scopingId and payload are required.");
       }
@@ -1074,7 +1055,7 @@ export function createVotingClient({
         keypair
       });
       const posture = resolveEffectivePosture(manifest, runtimeSignals);
-      if (posture.writeOnly && !browserMayKeepReceipt(posture, browserPresence)) {
+      if (posture.writeOnly) {
         return { writeOnly: true };
       }
       return envelope;
@@ -1096,9 +1077,7 @@ export function createVotingClient({
     // later device. See ShywareLLC/core's UserIdentityIndexer.
     listMyIdentities: () => post("/recovery/identities", {}),
 
-    // `browserPresence` ({locationKnown, inRestrictedRegion, assessedAt}) is
-    // a browser's fresh location verdict; see browserMayKeepReceipt.
-    async voteSubmission({ scopingId, payload, device = null, partitionId, keypair = null, browserPresence = null }) {
+    async voteSubmission({ scopingId, payload, device = null, partitionId, keypair = null }) {
       const envelope = await buildVoteEnvelope({
         manifest,
         scopingId,
@@ -1110,7 +1089,7 @@ export function createVotingClient({
       });
       await post("/ballots", { tx: envelope.txJson });
       const posture = resolveEffectivePosture(manifest, runtimeSignals);
-      if (posture.writeOnly && !browserMayKeepReceipt(posture, browserPresence)) {
+      if (posture.writeOnly) {
         return { writeOnly: true };
       }
       return envelope;
@@ -1120,20 +1099,49 @@ export function createVotingClient({
     // POST /ballots/update): the client already holds oldSubmissionId from
     // its own local receipt, so it builds and signs the full envelope
     // itself rather than sending bare fields for the server to reconcile.
-    //
-    // A browser passes `webSession` ({id, secret}, from openWebSession once
-    // the attested app approved it): the relay accepts a browser's change only
-    // under such an approval.
-    async rescindVote({ scopingId, oldSubmissionId, device = null, keypair, webSession = null }) {
+    async rescindVote({ scopingId, oldSubmissionId, device = null, keypair }) {
       const envelope = await buildUpdateEnvelope({ manifest, scopingId, oldSubmissionId, newChoices: [], device, getFn: get, keypair });
-      await post("/ballots/update", { tx: envelope.txJson, ...webSessionField(webSession) });
+      await post("/ballots/update", { tx: envelope.txJson });
       return envelope;
     },
 
-    async replaceVote({ scopingId, oldSubmissionId, newPayload, device = null, keypair, webSession = null }) {
+    async replaceVote({ scopingId, oldSubmissionId, newPayload, device = null, keypair }) {
       const envelope = await buildUpdateEnvelope({ manifest, scopingId, oldSubmissionId, newChoices: [newPayload], device, getFn: get, keypair });
-      await post("/ballots/update", { tx: envelope.txJson, ...webSessionField(webSession) });
+      await post("/ballots/update", { tx: envelope.txJson });
       return envelope;
+    },
+
+    // Reconciled update (the relay's other /ballots/update path): the client
+    // holds no receipt; the relay finds the ballot through the reconciling
+    // authority by the enclave-attested identity_hash and fills
+    // old_submission_id itself. `newChoices: []` withdraws. The relay
+    // requires the ballot's own per-poll key (same `keypair` as the cast) or
+    // a fresh-scan recovery session, and recovery trust: App Attest, or for
+    // a browser an app-approved `webSession` ({id, secret}). Resolves
+    // {submissionId} of the new ballot (null when withdrawn).
+    async updateVoteReconciled({ scopingId, newChoices, device = null, keypair, webSession = null }) {
+      if (!keypair) throw new Error("updateVoteReconciled requires the per-poll keypair the ballot was cast with.");
+      const nonceHex = bufToHex(requiredWebCrypto().getRandomValues(new Uint8Array(32)));
+      const voterPubKeyHex = bufToHex(await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey));
+      const voterSig = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey,
+        new TextEncoder().encode(`update:${nonceHex}:${scopingId}`));
+      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
+      if (!attestation?.idvAttestationSigHex) throw new Error("Reconciled update needs an attesting device credential.");
+      const beacon = await fetchBeacon(get);
+      await post("/ballots/update", {
+        identity_hash: attestation.identityHash,
+        scoping_id: scopingId,
+        new_submission_nonce: nonceHex,
+        beacon_block_hash: beacon.hash,
+        beacon_block_height: beacon.height,
+        new_choices: newChoices,
+        timestamp: Math.floor(Date.now() / 1000),
+        voter_pub_key: voterPubKeyHex,
+        voter_sig: bufToBase64(voterSig),
+        idv_attestation_sig: hexToBase64(attestation.idvAttestationSigHex),
+        ...webSessionField(webSession),
+      });
+      return { submissionId: newChoices.length ? await deriveSubmissionIdHex(beacon.hash, nonceHex) : null };
     },
 
     // Web sessions approved by the attested app (relay web_session.go):
