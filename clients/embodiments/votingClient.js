@@ -561,6 +561,10 @@ function buildFallbackReasons(fallbacks, normalized) {
 export const BROWSER_PRESENCE_TTL_MS = 10 * 60 * 1000;
 const BROWSER_LIFTABLE_REASONS = new Set(["untrusted_device_attestation", "browser_attestation_unavailable"]);
 
+function webSessionField(webSession) {
+  return webSession?.id && webSession?.secret ? { web_session: { id: webSession.id, secret: webSession.secret } } : {};
+}
+
 export function browserMayKeepReceipt(posture, browserPresence, now = Date.now()) {
   if (!posture?.writeOnly || !browserPresence) return false;
   if (posture.configuredPosture === "coercion_resistant" || posture.serverPostureActive) return false;
@@ -1116,17 +1120,28 @@ export function createVotingClient({
     // POST /ballots/update): the client already holds oldSubmissionId from
     // its own local receipt, so it builds and signs the full envelope
     // itself rather than sending bare fields for the server to reconcile.
-    async rescindVote({ scopingId, oldSubmissionId, device = null, keypair }) {
+    //
+    // A browser passes `webSession` ({id, secret}, from openWebSession once
+    // the attested app approved it): the relay accepts a browser's change only
+    // under such an approval.
+    async rescindVote({ scopingId, oldSubmissionId, device = null, keypair, webSession = null }) {
       const envelope = await buildUpdateEnvelope({ manifest, scopingId, oldSubmissionId, newChoices: [], device, getFn: get, keypair });
-      await post("/ballots/update", { tx: envelope.txJson });
+      await post("/ballots/update", { tx: envelope.txJson, ...webSessionField(webSession) });
       return envelope;
     },
 
-    async replaceVote({ scopingId, oldSubmissionId, newPayload, device = null, keypair }) {
+    async replaceVote({ scopingId, oldSubmissionId, newPayload, device = null, keypair, webSession = null }) {
       const envelope = await buildUpdateEnvelope({ manifest, scopingId, oldSubmissionId, newChoices: [newPayload], device, getFn: get, keypair });
-      await post("/ballots/update", { tx: envelope.txJson });
+      await post("/ballots/update", { tx: envelope.txJson, ...webSessionField(webSession) });
       return envelope;
     },
+
+    // Web sessions approved by the attested app (relay web_session.go):
+    // a browser opens one and shows `code`; the person enters it in the app.
+    // Resolves {session_id, secret, code, expires_at, approved_ttl_s}.
+    openWebSession: () => post("/web-sessions", {}),
+    // {state: "pending" | "approved" | "denied" | "expired", approved_until?}
+    webSessionStatus: ({ id, secret }) => post("/web-sessions/status", { session_id: id, secret }),
     verifyReceipt: (hexNonce, expectedPayload, submissions, options = {}) =>
       verifyReceipt(hexNonce, expectedPayload, submissions, {
         manifest,
