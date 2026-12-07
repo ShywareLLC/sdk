@@ -216,6 +216,25 @@ function bufToBase64(buf) {
   return btoa(String.fromCharCode(...new Uint8Array(buf)));
 }
 
+// Finding your own ballot on the public ledger. Each ballot record carries
+// voter_pub_key_hash = sha256("partition-migration-auth:" + voter_pub_key +
+// ":" + poll) (ShywareLLC/core types.VoteRecord). The device holds the
+// per-poll key that cast the ballot, so it recomputes that commitment and
+// picks its own current (not superseded) ballot from the poll's public
+// records, with no server telling it which one is its own and no direction
+// stored anywhere but the ledger. Only a device holding the key can do this;
+// a device that lost it goes through recovery.
+export async function ballotOwnerCommitment(voterPubKeyHex, scopingId) {
+  return sha256hex(`partition-migration-auth:${voterPubKeyHex}:${scopingId}`);
+}
+
+export function pickOwnBallot(votes, ownerCommitment) {
+  const records = Array.isArray(votes) ? votes : Object.values(votes || {});
+  const mine = records.filter((v) => v && v.voter_pub_key_hash === ownerCommitment && !v.superseded);
+  if (mine.length !== 1) return null;
+  return { submissionId: mine[0].ballot_id, choices: mine[0].choices || [] };
+}
+
 // The device-signed form of a ballot's choices, matching
 // ballotrules.EncodeChoices in ShywareLLC/core: the count, then each choice
 // as its UTF-8 byte length and the choice, joined by "|" ("2|3:yes|2:no";
@@ -1127,6 +1146,18 @@ export function createVotingClient({
       const envelope = await buildUpdateEnvelope({ manifest, scopingId, oldSubmissionId, newChoices: [newPayload], device, getFn: get, keypair });
       await post("/ballots/update", { tx: envelope.txJson });
       return envelope;
+    },
+
+    // Your own current ballot on the ledger, read with the per-poll key that
+    // cast it: {submissionId, choices}, or null when this key has no current
+    // ballot here (never cast, withdrawn, still queued for the next block, or
+    // cast from another device). Deployments decide when a client may show it
+    // (write-only posture reads nothing back).
+    async findMyBallot({ scopingId, keypair }) {
+      if (!keypair) throw new Error("findMyBallot requires the per-poll keypair the ballot was cast with.");
+      const voterPubKeyHex = bufToHex(await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey));
+      const votes = await get(`/polls/${encodeURIComponent(scopingId)}/votes`);
+      return pickOwnBallot(votes, await ballotOwnerCommitment(voterPubKeyHex, scopingId));
     },
 
     // Reconciled update (the relay's other /ballots/update path): the client
