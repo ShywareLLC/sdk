@@ -216,6 +216,25 @@ function bufToBase64(buf) {
   return btoa(String.fromCharCode(...new Uint8Array(buf)));
 }
 
+// The device-signed form of a ballot's choices, matching
+// ballotrules.EncodeChoices in ShywareLLC/core: the count, then each choice
+// as its UTF-8 byte length and the choice, joined by "|" ("2|3:yes|2:no";
+// a withdrawal is "0"). The signature covers the direction, so nothing
+// between this device and the chain can change which way the ballot points.
+export function encodeChoices(choices) {
+  const list = choices || [];
+  const utf8 = new TextEncoder();
+  return [String(list.length), ...list.map((c) => `${utf8.encode(String(c)).length}:${c}`)].join("|");
+}
+
+export function castSigMessage(nonceHex, scopingId, choices) {
+  return new TextEncoder().encode(`${nonceHex}:${scopingId}:${encodeChoices(choices)}`);
+}
+
+export function updateSigMessage(nonceHex, scopingId, newChoices) {
+  return new TextEncoder().encode(`update:${nonceHex}:${scopingId}:${encodeChoices(newChoices)}`);
+}
+
 /// Builds a TxTypeBallotCast envelope matching the real server's wire schema
 /// exactly (ShywareLLC/core protocol/tx/tx.go BallotCastData) -- field names,
 /// the oracle-forgery-prevention device signature, the beacon, and the IDV
@@ -262,7 +281,7 @@ async function buildVoteEnvelope({
   }
   const pubKeyRaw = await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey);
   const voterPubKeyHex = bufToHex(pubKeyRaw);
-  const deviceMsg = new TextEncoder().encode(`${hexNonce}:${scopingId}`);
+  const deviceMsg = castSigMessage(hexNonce, scopingId, choices);
   const voterSigBuf = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey, deviceMsg);
   const voterSigBase64 = bufToBase64(voterSigBuf);
 
@@ -913,11 +932,10 @@ export function createVotingClient({
     const hexNonce = bufToHex(nonceBytes);
     const pubKeyRaw = await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey);
     const voterPubKeyHex = bufToHex(pubKeyRaw);
-    // "update:" prefix -- matches ballotrules.BallotUpdateDeviceSigMessage
-    // in ShywareLLC/core/protocol/ballotrules/ballotrules.go, distinguishing
-    // an update signature from a cast signature so one can't be replayed as
-    // the other.
-    const deviceMsg = new TextEncoder().encode(`update:${hexNonce}:${scopingId}`);
+    // Matches ballotrules.BallotUpdateDeviceSigMessage in ShywareLLC/core:
+    // the "update:" prefix keeps a cast signature from being replayed as an
+    // update, and the new choices are signed with it.
+    const deviceMsg = updateSigMessage(hexNonce, scopingId, newChoices);
     const voterSigBuf = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey, deviceMsg);
 
     const beacon = await fetchBeacon(getFn);
@@ -1124,7 +1142,7 @@ export function createVotingClient({
       const nonceHex = bufToHex(requiredWebCrypto().getRandomValues(new Uint8Array(32)));
       const voterPubKeyHex = bufToHex(await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey));
       const voterSig = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey,
-        new TextEncoder().encode(`update:${nonceHex}:${scopingId}`));
+        updateSigMessage(nonceHex, scopingId, newChoices));
       const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
       if (!attestation?.idvAttestationSigHex) throw new Error("Reconciled update needs an attesting device credential.");
       const beacon = await fetchBeacon(get);
