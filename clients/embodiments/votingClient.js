@@ -1235,12 +1235,6 @@ export function createVotingClient({
         submittedAt: receipt.submittedAt
       });
     },
-    // Matches the real route exactly: POST /polls/{poll_id}/confirm, no
-    // request body (scopingId is the path parameter, not a body field).
-    // The previous version posted to a path ("/submission/confirm") that
-    // isn't a route this relay has at all.
-    confirmReceipt: (scopingId) => post(`/polls/${scopingId}/confirm`, {}),
-
     // checkSubmissionPresence / getReattestationAudit / getIdvAudit /
     // getEligibilityActions below call routes that do not exist anywhere in
     // the currently deployed relay (ShywareLLC/core api/server/router.go's
