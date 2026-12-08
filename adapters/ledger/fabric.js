@@ -3,9 +3,11 @@ import { readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { LedgerInterface } from './interface.js';
 
-// fabric-network is CJS — load via createRequire
+// fabric-network is CJS — load via createRequire, and only when a Fabric
+// ledger is actually used: loading it at import time made the package root
+// fail to import wherever fabric-network isn't installed.
 const require = createRequire(import.meta.url);
-const { Gateway, Wallets } = require('fabric-network');
+const fabricNetwork = () => require('fabric-network');
 
 export class FabricLedgerInterface extends LedgerInterface {
   constructor({
@@ -106,6 +108,7 @@ export class FabricLedgerInterface extends LedgerInterface {
   async _getContract() {
     if (this._contract) return this._contract;
     const { mspId, adminCertPath, adminKeyPath, channel, chaincode, mode } = this._cfg;
+    const { Gateway, Wallets } = fabricNetwork();
     const wallet = await Wallets.newInMemoryWallet();
     const certPem = readFileSync(adminCertPath, 'utf8');
     const keyFiles = readdirSync(adminKeyPath);
