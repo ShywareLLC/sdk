@@ -4,7 +4,7 @@ export { CockroachLedgerInterface } from './ledger/cockroach.js';
 export { DualLedgerInterface }      from './ledger/dual.js';
 export { DynamoDBLedgerInterface }  from './ledger/dynamodb.js';
 export { MemoryLedgerInterface }    from './ledger/memory.js';
-export { CoverTrafficInterface, wrapWithCoverTraffic } from './ledger/coverTraffic.js';
+export { CoverTrafficDispatcher, encodeDispatch, DISPATCH_BYTES, DEFAULT_DISPATCH_KINDS } from './ledger/coverTraffic.js';
 export { CometBFTLedgerInterface } from './ledger/cometbft.js';
 export { EthereumLedgerInterface } from './ledger/ethereum.js';
 export { AlgorandLedgerInterface } from './ledger/algorand.js';

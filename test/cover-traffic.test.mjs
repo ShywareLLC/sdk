@@ -100,3 +100,20 @@ test('voting client routes configured casts through the receiving endpoint', asy
     assert.equal(JSON.parse(observed[0].request.body).kind, 'cast');
   } finally { client.stopCoverTraffic(); }
 });
+
+test('other submitters reuse the scheduler with their own kinds; dummy stays reserved', async () => {
+  const sent = [];
+  const dispatch = new CoverTrafficDispatcher(async body => { sent.push(JSON.parse(body).kind); return {}; }, { ratePerMinute: 0.01, kinds: ['authority_action'] });
+  dispatch.start();
+  try {
+    assert.throws(() => dispatch.submit('cast', {}), /Invalid dispatch kind/);
+    const pending = dispatch.submit('authority_action', { action: 'x' });
+    await dispatch.tick();
+    await pending;
+    await dispatch.tick();
+    assert.deepEqual(sent, ['authority_action', 'dummy']);
+  } finally { dispatch.stop(); }
+  assert.throws(() => new CoverTrafficDispatcher(async () => {}, { kinds: ['dummy'] }), /Invalid dispatch kinds/);
+  assert.throws(() => new CoverTrafficDispatcher(async () => {}, { kinds: [] }), /Invalid dispatch kinds/);
+  assert.equal(encodeDispatch('cast', {}).length, DISPATCH_BYTES);
+});
