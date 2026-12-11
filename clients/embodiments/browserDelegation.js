@@ -88,3 +88,32 @@ export async function sealDelegatedCredential({ browserKey, sessionId, credentia
   out.set(eph.publicRaw, 0); out.set(iv, 65); out.set(ct, 77);
   return base64url(out);
 }
+
+// ─── The QR code the browser shows, and its receipt ─────────────────────────
+// The phone takes the browser's key from the screen, never from the relay:
+//   shyware-approve:v1:<session id>.<code>.<browser_key>
+// (session id and key are base64url, the code two digits).
+
+const QR_PREFIX = "shyware-approve:v1:";
+
+export function encodeApprovalQr({ sessionId, code, browserKey }) {
+  return `${QR_PREFIX}${sessionId}.${code}.${browserKey}`;
+}
+
+/// { sessionId, code, browserKey } from a scanned code, or null.
+export function parseApprovalQr(text) {
+  if (typeof text !== "string" || !text.startsWith(QR_PREFIX)) return null;
+  const [sessionId, code, browserKey, extra] = text.slice(QR_PREFIX.length).split(".");
+  if (extra !== undefined || !/^[A-Za-z0-9_-]{16,64}$/.test(sessionId || "") || !/^\d{2}$/.test(code || "") || !/^[A-Za-z0-9_-]{87}$/.test(browserKey || "")) return null;
+  return { sessionId, code, browserKey };
+}
+
+/// The browser's proof that it opened the credential: HMAC-SHA256 keyed with
+/// the credential's secret over "shyware-delegation-received-v1\n<session id>".
+/// The phone, which saw that secret, checks it; the relay can't produce it.
+export async function delegationReceipt(secretHex, sessionId) {
+  const raw = Uint8Array.from(secretHex.match(/../g), (h) => parseInt(h, 16));
+  const key = await subtle().importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await subtle().sign("HMAC", key, utf8(`shyware-delegation-received-v1\n${sessionId}`)));
+  return Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
+}

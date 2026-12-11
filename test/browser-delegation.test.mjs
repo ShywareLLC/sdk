@@ -44,3 +44,15 @@ test("cross-platform vector", async () => {
   const opened = await openDelegatedCredential({ privateKey: browser.privateKey, sessionId: VECTOR.sessionId, sealed, userId: "alice" });
   assert.equal(opened.secretHex, credential.secret_hex);
 });
+
+test("the QR code round-trips and nothing else parses", async () => {
+  const { encodeApprovalQr, parseApprovalQr, delegationReceipt } = await import("../clients/embodiments/browserDelegation.js");
+  const browser = await createBrowserKey();
+  const qr = encodeApprovalQr({ sessionId: "AbCdEfGhIjKlMnOpQrStUv", code: "42", browserKey: browser.publicKey });
+  assert.deepEqual(parseApprovalQr(qr), { sessionId: "AbCdEfGhIjKlMnOpQrStUv", code: "42", browserKey: browser.publicKey });
+  assert.equal(parseApprovalQr("https://example.com"), null);
+  assert.equal(parseApprovalQr(qr + ".x"), null);
+  // Fixed vector for the phones: HMAC(0x11*32, "shyware-delegation-received-v1\nsess-1").
+  if (process.env.PRINT_VECTOR) console.log("receipt", await delegationReceipt("11".repeat(32), "sess-1"));
+  assert.match(await delegationReceipt("11".repeat(32), "sess-1"), /^[0-9a-f]{64}$/);
+});
