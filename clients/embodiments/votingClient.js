@@ -10,6 +10,8 @@ import { CoverTrafficDispatcher, DISPATCH_BYTES } from "../../adapters/ledger/co
 
 import { createIdentityResolver } from "../../protocol/identity/identityClient.js";
 
+export { createBrowserKey, openDelegatedCredential, sealDelegatedCredential } from "./browserDelegation.js";
+
 export const SUBMISSION_MANIFEST_CONTRACT_VERSION = "shyvoting-v1"; // For compatibility, but protocol is general
 export const VOTING_MANIFEST_CONTRACT_VERSION = "shyvoting-v1";
 
@@ -1200,7 +1202,10 @@ export function createVotingClient({
     // Web sessions approved by the attested app (relay web_session.go):
     // a browser opens one and shows `code`; the person enters it in the app.
     // Resolves {session_id, secret, code, expires_at, approved_ttl_s}.
-    openWebSession: () => post("/web-sessions", {}),
+    // `browserKey` (createBrowserKey().publicKey) lets the approving phone
+    // seal its delegated credential to this browser (browserDelegation.js);
+    // status then carries it as `credential` once approved.
+    openWebSession: ({ browserKey } = {}) => post("/web-sessions", browserKey ? { browser_key: browserKey } : {}),
     // {state: "pending" | "approved" | "denied" | "expired", approved_until?}
     webSessionStatus: ({ id, secret }) => post("/web-sessions/status", { session_id: id, secret }),
     verifyReceipt: (hexNonce, expectedPayload, submissions, options = {}) =>
