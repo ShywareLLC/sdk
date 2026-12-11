@@ -1114,7 +1114,11 @@ export function createVotingClient({
     // later device. See ShywareLLC/core's UserIdentityIndexer.
     listMyIdentities: () => post("/recovery/identities", {}),
 
-    async voteSubmission({ scopingId, payload, device = null, partitionId, keypair = null }) {
+    // `webSession` ({id, secret}): an approval from the attested app. In a
+    // location-gated deployment a browser votes only under one, unless its
+    // exit country is restricted (then write-only); the relay says which in
+    // `write_only`, and the result reports it.
+    async voteSubmission({ scopingId, payload, device = null, partitionId, keypair = null, webSession = null }) {
       const envelope = await buildVoteEnvelope({
         manifest,
         scopingId,
@@ -1124,9 +1128,9 @@ export function createVotingClient({
         getFn: get,
         keypair
       });
-      await post("/ballots", { tx: envelope.txJson });
+      const response = await post("/ballots", { tx: envelope.txJson, ...webSessionField(webSession) });
       const posture = resolveEffectivePosture(manifest, runtimeSignals);
-      if (posture.writeOnly) {
+      if (posture.writeOnly || response?.write_only === true) {
         return { writeOnly: true };
       }
       return envelope;
