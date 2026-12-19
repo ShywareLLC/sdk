@@ -46,6 +46,10 @@
       "require": "./adapters/ledger/scytaleCheckpoint.cjs",
       "default": "./adapters/ledger/scytaleCheckpoint.cjs"
     },
+    "./adapters/server/diditSession": {
+      "require": "./adapters/server/diditSession.cjs",
+      "default": "./adapters/server/diditSession.cjs"
+    },
     "./adapters/server/twoListRoutes": {
       "require": "./adapters/server/twoListRoutes.cjs",
       "default": "./adapters/server/twoListRoutes.cjs"

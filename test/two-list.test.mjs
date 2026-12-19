@@ -121,3 +121,21 @@ test("a Didit device credential attests a ledger scope with the enclave's HMAC r
   assert.equal(out.idv_attestation_sig, Buffer.from(sigHex, "hex").toString("base64"));
   assert.equal(out.identity_hash, "44".repeat(32));
 });
+
+test("a consumer's Didit session names the tenant's account and carries only the device's commitment", async () => {
+  const { mountDiditSessionRoute } = require("../adapters/server/diditSession.cjs");
+  let sent;
+  const fetchImpl = async (url, init) => { sent = { url, headers: init.headers, body: JSON.parse(init.body) }; return { ok: true, json: async () => ({ session_id: "sess-1", url: "https://verify.didit.me/s/1" }) }; };
+  const app = fakeApp();
+  mountDiditSessionRoute(app, { tenant: "vaults-biz", getUid: (req) => req.uid, apiKey: "k", workflowId: "w", callbackUrl: "https://vaults.biz/verified", fetchImpl });
+  const handlers = app.routes["POST /api/identity/didit-session"];
+  const ok = await call(handlers, { uid: "sub-1", body: { deviceCommitment: "ab".repeat(32), metadata: { userId: "someone-else" } } });
+  assert.equal(ok.code, 200);
+  assert.deepEqual(ok.body, { sessionId: "sess-1", url: "https://verify.didit.me/s/1", userId: "vaults-biz:sub-1" });
+  const vendor = JSON.parse(sent.body.vendor_data);
+  assert.equal(vendor.userId, "vaults-biz:sub-1");
+  assert.equal(vendor.device_commitment, "ab".repeat(32));
+  assert.equal(sent.headers["x-api-key"], "k");
+  assert.equal((await call(handlers, { uid: null, body: { deviceCommitment: "ab".repeat(32) } })).code, 401);
+  assert.equal((await call(handlers, { uid: "sub-1", body: {} })).code, 400);
+});
