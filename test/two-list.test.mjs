@@ -1,0 +1,105 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { createRequire } from "node:module";
+
+import { buildEnvelope, createDeviceKey, deviceMessage, enrollWithWallet, ownerHash, scopeString, submissionId, walletEnrollmentMessage } from "../clients/utilities/twoListClient.js";
+
+const require = createRequire(import.meta.url);
+const { mountTwoListRoutes } = require("../adapters/server/twoListRoutes.cjs");
+
+const scope = { tenant: "keybox", core: "store", scopingId: "vault-1" };
+const beacon = { hash: "AB".repeat(32), height: "41" };
+const enrollment = { identity_hash: "11".repeat(32), idv_attestation_sig: "c2ln" };
+const authority = crypto.generateKeyPairSync("ed25519");
+const authorityPubKeyHex = authority.publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
+const enrolled = (devicePubHex) => ({ identity_hash: enrollment.identity_hash,
+  idv_attestation_sig: crypto.sign(null, crypto.createHash("sha256").update(devicePubHex + "keybox/store/vault-1" + enrollment.identity_hash).digest(), authority.privateKey).toString("base64") });
+const sha = (v) => crypto.createHash("sha256").update(v).digest("hex");
+
+test("an envelope carries the device's signature over op, nonce, scope and payload hash", async () => {
+  const { keypair, devicePubHex } = await createDeviceKey();
+  const payload = { content_commitment: "<c&1>" };
+  const { envelope, submissionId: id } = await buildEnvelope({ op: "submit", scope, keypair, devicePubHex, enrollment, beacon, payload });
+  const d = envelope.data;
+  assert.equal(envelope.op, "submit");
+  assert.equal(d.payload_json, JSON.stringify(payload));
+  assert.equal(d.beacon_block_hash, "ab".repeat(32));
+  assert.equal(d.beacon_block_height, 41);
+  assert.equal(d.old_submission_id, undefined);
+  assert.equal(id, sha(Buffer.from(d.beacon_block_hash + d.submission_nonce, "hex")));
+  const msg = `submit:${d.submission_nonce}:keybox/store/vault-1:${sha(d.payload_json)}`;
+  assert.equal(await deviceMessage("submit", d.submission_nonce, "keybox/store/vault-1", d.payload_json), msg);
+  const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(devicePubHex, "hex")]), format: "der", type: "spki" });
+  assert.ok(crypto.verify(null, Buffer.from(msg), pub, Buffer.from(d.device_sig, "base64")));
+  assert.equal(await ownerHash(devicePubHex, "keybox/store/vault-1"), sha(`two-list-owner:${devicePubHex}:keybox/store/vault-1`));
+});
+
+test("withdraw signs an empty payload hash and replace and withdraw name the old entry", async () => {
+  const { keypair, devicePubHex } = await createDeviceKey();
+  const old = "22".repeat(32);
+  const { envelope } = await buildEnvelope({ op: "withdraw", scope, keypair, devicePubHex, enrollment, beacon, oldSubmissionId: old });
+  assert.equal(envelope.data.payload_json, undefined);
+  assert.equal(envelope.data.old_submission_id, old);
+  await assert.rejects(buildEnvelope({ op: "replace", scope, keypair, devicePubHex, enrollment, beacon, payload: {} }), /oldSubmissionId/);
+  assert.throws(() => scopeString({ ...scope, core: "voting" }), /admission gate/);
+  assert.throws(() => scopeString({ ...scope, scopingId: "a/b" }), /scoping id/);
+});
+
+test("wallet enrollment sends the wallet's signature over the enclave's message", async () => {
+  let sent;
+  const fetchImpl = async (url, init) => { sent = { url, body: JSON.parse(init.body) }; return { ok: true, json: async () => ({ ...enrollment }) }; };
+  const got = await enrollWithWallet({ gateBase: "https://gate.test/", ledger: "community", scope: "keybox/store/vault-1", devicePubHex: "33".repeat(32),
+    address: "0x" + "ab".repeat(20), personalSign: async (m) => "sig:" + m, now: () => 1_700_000_000_000, fetchImpl });
+  assert.deepEqual(got, enrollment);
+  assert.equal(sent.url, "https://gate.test/enroll/wallet");
+  assert.equal(sent.body.wallet_sig, "sig:" + walletEnrollmentMessage("keybox/store/vault-1", "33".repeat(32), 1_700_000_000));
+  assert.equal(sent.body.issued_at, 1_700_000_000);
+});
+
+function fakeApp() {
+  const routes = {};
+  return { routes, get: (p, ...h) => (routes["GET " + p] = h), post: (p, ...h) => (routes["POST " + p] = h) };
+}
+async function call(handlers, req) {
+  const res = { code: 200, body: null, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; } };
+  for (const h of handlers) {
+    let next = false;
+    await h(req, res, () => { next = true; });
+    if (!next) break;
+  }
+  return res;
+}
+
+test("the server routes fix the tenant, forward to the ledger API and record linkage", async () => {
+  const calls = [], linked = [];
+  const fetchImpl = async (url, init = {}) => { calls.push({ url, body: init.body && JSON.parse(init.body) }); return { status: url.endsWith("/submit") ? 202 : 200, json: async () => ({ queued: true }) }; };
+  const app = fakeApp();
+  mountTwoListRoutes(app, { tenant: "keybox", authorityPubKeyHex, scopes: ["vault-1"], fetchImpl, onQueued: (l) => linked.push(l) });
+  const { keypair, devicePubHex } = await createDeviceKey();
+  const { envelope, submissionId: id } = await buildEnvelope({ op: "submit", scope, keypair, devicePubHex, enrollment: enrolled(devicePubHex), beacon, payload: { a: 1 } });
+
+  // Not enrolled by the gate, or another device's signature: refused before the ledger or linkage.
+  const unenrolled = await buildEnvelope({ op: "submit", scope, keypair, devicePubHex, enrollment, beacon, payload: { a: 1 } });
+  assert.equal((await call(app.routes["POST /api/ledger/submit"], { body: unenrolled.envelope, params: {} })).code, 403);
+  const thief = await createDeviceKey();
+  const stolen = { ...envelope, data: { ...envelope.data, device_pub_key: thief.devicePubHex } };
+  assert.equal((await call(app.routes["POST /api/ledger/submit"], { body: stolen, params: {} })).code, 403);
+  const tampered = { ...envelope, data: { ...envelope.data, payload_json: JSON.stringify({ a: 2 }) } };
+  assert.equal((await call(app.routes["POST /api/ledger/submit"], { body: tampered, params: {} })).code, 403);
+  assert.equal(calls.length, 0);
+
+  const res = await call(app.routes["POST /api/ledger/submit"], { body: envelope, params: {} });
+  assert.equal(res.code, 202);
+  assert.equal(calls[0].url, "http://127.0.0.1:8095/v1/keybox/store/submit");
+  assert.deepEqual(calls[0].body, envelope);
+  assert.equal(linked.length, 1);
+  assert.deepEqual(linked, [{ op: "submit", scoping_id: "vault-1", identity_hash: enrollment.identity_hash, old_submission_id: null, submission_id: id }]);
+
+  const other = await call(app.routes["POST /api/ledger/submit"], { body: { ...envelope, data: { ...envelope.data, scoping_id: "elsewhere" } }, params: {} });
+  assert.equal(other.code, 404);
+  const records = await call(app.routes["GET /api/ledger/records/:scopingId"], { params: { scopingId: "vault-1" } });
+  assert.equal(records.code, 200);
+  assert.equal(calls.at(-1).url, "http://127.0.0.1:8095/v1/keybox/store/query/records/vault-1");
+  assert.equal(calls.length, 2);
+});

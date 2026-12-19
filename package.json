@@ -46,6 +46,10 @@
       "require": "./adapters/ledger/scytaleCheckpoint.cjs",
       "default": "./adapters/ledger/scytaleCheckpoint.cjs"
     },
+    "./adapters/server/twoListRoutes": {
+      "require": "./adapters/server/twoListRoutes.cjs",
+      "default": "./adapters/server/twoListRoutes.cjs"
+    },
     "./adapters/server/utils": {
       "require": "./adapters/server/utils.cjs",
       "default": "./adapters/server/utils.cjs"
@@ -73,6 +77,7 @@
     "./clients/custody": "./clients/embodiments/custodyClient.js",
     "./clients/contracts": "./clients/embodiments/contractsClient.js",
     "./clients/store": "./clients/embodiments/storeClient.js",
+    "./clients/twoList": "./clients/utilities/twoListClient.js",
     "./providers/didit": "./providers/didit.js",
     "./clients/browser": "./clients/embodiments/browserClient.js",
     "./clients/financing": "./clients/composites/financingClient.js",
