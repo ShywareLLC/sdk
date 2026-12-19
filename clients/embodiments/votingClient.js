@@ -9,6 +9,7 @@
 import { CoverTrafficDispatcher, DISPATCH_BYTES } from "../../adapters/ledger/coverTraffic.js";
 
 import { createIdentityResolver } from "../../protocol/identity/identityClient.js";
+import { enrollDeviceSecret as sharedEnrollDeviceSecret, attestScope } from "../utilities/enrollment.js";
 
 export { createBrowserKey, openDelegatedCredential, sealDelegatedCredential, encodeApprovalQr, parseApprovalQr, delegationReceipt } from "./browserDelegation.js";
 
@@ -143,45 +144,15 @@ async function fetchBeacon(getFn) {
 // platform limitation the iOS client doesn't share.
 const enclaveBase = (manifest) => manifest?.identity?.attestation_service_base_url?.replace(/\/$/, "") || null;
 
-async function enclavePost(manifest, path, body) {
-  const baseURL = enclaveBase(manifest);
-  if (!baseURL) throw new Error("identity.attestation_service_base_url is not configured");
-  const res = await fetch(`${baseURL}${path}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
-  });
-  const decoded = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const error = new Error(decoded.error ?? `Enclave HTTP ${res.status}`);
-    error.status = res.status; error.code = decoded.code;
-    throw error;
-  }
-  return decoded;
-}
-
-async function hmacSha256Hex(secretHex, message) {
-  const key = await requiredWebCrypto().subtle.importKey("raw", hexToBytes(secretHex), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return bufToHex(await requiredWebCrypto().subtle.sign("HMAC", key, new TextEncoder().encode(message)));
-}
-
-/// Before a Didit verification starts: a secret only this device keeps, and
-/// its SHA-256 commitment, which goes into the session's vendor_data
-/// (deviceCommitment on the backend's create-session call). Keep secretHex on
-/// the device until enrollment; nobody else can enroll with the session.
-export async function createEnrollmentCommitment() {
-  const secret = requiredWebCrypto().getRandomValues(new Uint8Array(32));
-  const digest = await requiredWebCrypto().subtle.digest("SHA-256", secret);
-  return { secretHex: bufToHex(secret), commitmentHex: bufToHex(digest) };
-}
+// The enrollment itself is shared by every core (clients/utilities/enrollment.js).
+export { createEnrollmentCommitment } from "../utilities/enrollment.js";
 
 /// Trades a just-Approved Didit session (once) for this device's credential:
 /// { userId, deviceId, secretHex, identityKeyHex }. `enrollmentSecretHex` is
 /// the secret from createEnrollmentCommitment for this verification. A 409
 /// (error.code "session_used") means the session was already used.
 export async function enrollDeviceSecret({ manifest, sessionId, userId, enrollmentSecretHex }) {
-  const enrolled = await enclavePost(manifest, "/device-secret/enroll", {
-    session_id: sessionId, user_id: userId, enrollment_secret: enrollmentSecretHex
-  });
-  return { userId, deviceId: enrolled.device_id, secretHex: enrolled.secret_hex, identityKeyHex: enrolled.identity_key_hex };
+  return sharedEnrollDeviceSecret({ gateBase: enclaveBase(manifest), sessionId, userId, enrollmentSecretHex });
 }
 
 // Returns { idvAttestationSigHex, identityHash } or null without a device
@@ -190,14 +161,8 @@ export async function enrollDeviceSecret({ manifest, sessionId, userId, enrollme
 // so the chain can verify the enclave's signature, which covers it.
 async function attestWithEnclave({ manifest, device, voterPubKeyHex, pollId }) {
   if (!device || !enclaveBase(manifest)) return null;
-  const timestamp = new Date().toISOString();
-  const mac = await hmacSha256Hex(device.secretHex,
-    ["shyware-ballot-key-request-v1", device.userId, device.deviceId, voterPubKeyHex, pollId, timestamp].join("\n"));
-  const decoded = await enclavePost(manifest, "/attest", {
-    user_id: device.userId, device_id: device.deviceId, voter_pub_key: voterPubKeyHex, poll_id: pollId,
-    timestamp, mac, identity_key: device.identityKeyHex
-  });
-  return { idvAttestationSigHex: decoded.idv_attestation_sig, identityHash: decoded.identity_hash };
+  const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: voterPubKeyHex, scope: pollId });
+  return { idvAttestationSigHex: a.idvAttestationSigHex, identityHash: a.identity_hash };
 }
 
 function hexToBase64(hexStr) {

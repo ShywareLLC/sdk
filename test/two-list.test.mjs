@@ -103,3 +103,21 @@ test("the server routes fix the tenant, forward to the ledger API and record lin
   assert.equal(calls.at(-1).url, "http://127.0.0.1:8095/v1/keybox/store/query/records/vault-1");
   assert.equal(calls.length, 2);
 });
+
+test("a Didit device credential attests a ledger scope with the enclave's HMAC request", async () => {
+  const { attestScope } = await import("../clients/utilities/enrollment.js");
+  let sent;
+  const sigHex = "ab".repeat(64);
+  const fetchImpl = async (url, init) => { sent = { url, body: JSON.parse(init.body) }; return { ok: true, json: async () => ({ identity_hash: "44".repeat(32), idv_attestation_sig: sigHex }) }; };
+  const device = { userId: "vaults-biz:sub-1", deviceId: "0f0e0d0c-0b0a-4908-8706-050403020100", secretHex: "55".repeat(32), identityKeyHex: "66".repeat(32) };
+  const out = await attestScope({ gateBase: "https://gate.test", device, devicePubHex: "77".repeat(32), scope: "vaults-biz/store/vault-1", ledger: "community", fetchImpl });
+  const b = sent.body;
+  assert.equal(sent.url, "https://gate.test/attest");
+  assert.equal(b.poll_id, "vaults-biz/store/vault-1");
+  assert.equal(b.ledger, "community");
+  const expected = crypto.createHmac("sha256", Buffer.from(device.secretHex, "hex"))
+    .update(["shyware-ballot-key-request-v1", device.userId, device.deviceId, "77".repeat(32), "vaults-biz/store/vault-1", b.timestamp].join("\n")).digest("hex");
+  assert.equal(b.mac, expected);
+  assert.equal(out.idv_attestation_sig, Buffer.from(sigHex, "hex").toString("base64"));
+  assert.equal(out.identity_hash, "44".repeat(32));
+});

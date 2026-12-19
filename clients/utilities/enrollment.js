@@ -1,0 +1,117 @@
+// enrollment.js -- how a device becomes a participant, for every core.
+//
+// One enrollment authority (the IDV enclave); identity providers are modules
+// of it. Whatever the provider, the result is the same statement:
+//   idv_attestation_sig = Ed25519_enclave( sha256(device_pub || scope || identity_hash) )
+// where scope is a voting poll id or "tenant/core/scoping_id" on a shyware
+// ledger, and identity_hash is the enclave's, never chosen by the device.
+//
+// Providers:
+//   didit  -- Thumbprint's flow. Before the Didit scan the device commits to a
+//             secret (createEnrollmentCommitment); the consumer's server puts
+//             the commitment in the session's vendor_data. After approval
+//             the device trades the session once for a device credential
+//             (enrollDeviceSecret), then attests a key per scope
+//             (attestScope) with an HMAC proving it holds the credential. No
+//             session id ever travels with a submission.
+//   wallet -- the wallet signs an EIP-191 enrollment message (enrollWithWallet).
+//
+// Every function takes the enclave's base URL; a voting manifest's
+// identity.attestation_service_base_url is one source of it.
+
+const encoder = new TextEncoder();
+
+function webCrypto() {
+  if (!globalThis.crypto?.subtle) throw new Error("WebCrypto is required");
+  return globalThis.crypto;
+}
+const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+const fromHex = (hex) => Uint8Array.from(hex.match(/../g) || [], (h) => parseInt(h, 16));
+const HEX32 = /^[0-9a-f]{64}$/;
+
+export function hexToBase64(hex) {
+  let s = "";
+  for (const b of fromHex(hex)) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+export async function enclavePost(gateBase, path, body, fetchImpl = globalThis.fetch) {
+  if (!gateBase) throw new Error("the enrollment authority's URL is not configured");
+  const res = await fetchImpl(`${gateBase.replace(/\/$/, "")}${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const decoded = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const error = new Error(decoded.error ?? `Enclave HTTP ${res.status}`);
+    error.status = res.status;
+    error.code = decoded.code;
+    throw error;
+  }
+  return decoded;
+}
+
+async function hmacSha256Hex(secretHex, message) {
+  const key = await webCrypto().subtle.importKey("raw", fromHex(secretHex), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return toHex(await webCrypto().subtle.sign("HMAC", key, encoder.encode(message)));
+}
+
+// ---- didit -------------------------------------------------------------
+
+/// Before a Didit verification starts: a secret only this device keeps, and
+/// its SHA-256 commitment for the session's vendor_data (device_commitment).
+export async function createEnrollmentCommitment() {
+  const secret = webCrypto().getRandomValues(new Uint8Array(32));
+  const digest = await webCrypto().subtle.digest("SHA-256", secret);
+  return { secretHex: toHex(secret), commitmentHex: toHex(digest) };
+}
+
+/// Trades a just-Approved Didit session (once) for this device's credential:
+/// { userId, deviceId, secretHex, identityKeyHex }. A 409 (error.code
+/// "session_used") means the session was already used.
+export async function enrollDeviceSecret({ gateBase, sessionId, userId, enrollmentSecretHex, fetchImpl }) {
+  const enrolled = await enclavePost(gateBase, "/device-secret/enroll", {
+    session_id: sessionId, user_id: userId, enrollment_secret: enrollmentSecretHex,
+  }, fetchImpl);
+  return { userId, deviceId: enrolled.device_id, secretHex: enrolled.secret_hex, identityKeyHex: enrolled.identity_key_hex };
+}
+
+/// Attests one signing key for one scope with the device credential.
+/// ledger: the ledger's name at the enclave, required for "tenant/core/id"
+/// scopes (the enclave checks the tenant's on-chain provider is Didit).
+/// Returns { identity_hash, idv_attestation_sig (base64, as the chain takes it), idvAttestationSigHex }.
+export async function attestScope({ gateBase, device, devicePubHex, scope, ledger, fetchImpl }) {
+  if (!device?.secretHex || !device.deviceId) throw new Error("a Didit device credential is required (enrollDeviceSecret)");
+  if (!HEX32.test(devicePubHex || "")) throw new Error("devicePubHex must be 32-byte hex");
+  const timestamp = new Date().toISOString();
+  const mac = await hmacSha256Hex(device.secretHex,
+    ["shyware-ballot-key-request-v1", device.userId, device.deviceId, devicePubHex, scope, timestamp].join("\n"));
+  const decoded = await enclavePost(gateBase, "/attest", {
+    user_id: device.userId, device_id: device.deviceId, voter_pub_key: devicePubHex, poll_id: scope,
+    timestamp, mac, identity_key: device.identityKeyHex, ...(ledger ? { ledger } : {}),
+  }, fetchImpl);
+  return { identity_hash: decoded.identity_hash, idv_attestation_sig: hexToBase64(decoded.idv_attestation_sig), idvAttestationSigHex: decoded.idv_attestation_sig };
+}
+
+// ---- wallet ------------------------------------------------------------
+
+/** What the wallet signs to enroll a device (the enclave rebuilds it byte for byte). */
+export function walletEnrollmentMessage(scope, devicePubHex, issuedAt) {
+  return `Shyware enrollment\nscope: ${scope}\ndevice: ${devicePubHex}\nissued: ${issuedAt}`;
+}
+
+/**
+ * personalSign: async (message) => "0x..." EIP-191 signature (the browser
+ * wallet's personal_sign). Only for tenants whose on-chain manifest names the
+ * wallet provider. Returns { identity_hash, idv_attestation_sig (base64) }.
+ */
+export async function enrollWithWallet({ gateBase, ledger, scope, devicePubHex, address, personalSign, now = Date.now, fetchImpl }) {
+  if (!HEX32.test(devicePubHex || "")) throw new Error("devicePubHex must be 32-byte hex");
+  if (!/^0x[0-9a-fA-F]{40}$/.test(address || "")) throw new Error("address must be a 0x wallet address");
+  const issuedAt = Math.floor(now() / 1000);
+  const walletSig = await personalSign(walletEnrollmentMessage(scope, devicePubHex, issuedAt));
+  const body = await enclavePost(gateBase, "/enroll/wallet", {
+    ledger, scope, device_pub_key: devicePubHex, wallet_address: address, wallet_sig: walletSig, issued_at: issuedAt,
+  }, fetchImpl).catch((e) => { throw new Error(e.message || "wallet enrollment refused"); });
+  if (!HEX32.test(body.identity_hash || "") || typeof body.idv_attestation_sig !== "string") throw new Error("unexpected enrollment response");
+  return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig };
+}

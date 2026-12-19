@@ -6,9 +6,9 @@
 //   1. The device holds an Ed25519 key that never leaves it.
 //   2. The enclave enrolls that key for one scope (tenant/core/scoping_id):
 //      idv_attestation_sig over sha256(device_pub || scope || identity_hash).
-//      Wallet tenants prove the wallet with an EIP-191 signature
-//      (enrollWithWallet); the identity_hash is the enclave's, never chosen
-//      by the device.
+//      Wallet tenants prove the wallet (enrollWithWallet); Didit tenants use
+//      Thumbprint's device credential (enrollDeviceSecret, then attestScope).
+//      The identity_hash is the enclave's, never chosen by the device.
 //   3. Each write is an envelope the device signs:
 //      "<op>:<nonce>:<scope>:<sha256(payload_json) or ''>".
 //   4. The consumer's server queues envelopes privately; the ledger API
@@ -18,6 +18,9 @@
 //
 // One entry per enrolled identity per scope: "submit" adds it, "replace"
 // supersedes it (old_submission_id), "withdraw" removes it and its identity.
+
+// Enrollment (wallet, Didit) is shared with every core: enrollment.js.
+export { walletEnrollmentMessage, enrollWithWallet, createEnrollmentCommitment, enrollDeviceSecret, attestScope } from "./enrollment.js";
 
 const encoder = new TextEncoder();
 
@@ -52,11 +55,6 @@ export function scopeString({ tenant, core, scopingId }) {
   return `${tenant}/${core}/${scopingId}`;
 }
 
-/** What the wallet signs to enroll a device (the enclave rebuilds it byte for byte). */
-export function walletEnrollmentMessage(scope, devicePubHex, issuedAt) {
-  return `Shyware enrollment\nscope: ${scope}\ndevice: ${devicePubHex}\nissued: ${issuedAt}`;
-}
-
 /** What the device signs for one write. */
 export async function deviceMessage(op, nonceHex, scope, payloadJSON) {
   return `${op}:${nonceHex}:${scope}:${payloadJSON == null ? "" : await sha256Hex(payloadJSON)}`;
@@ -84,29 +82,6 @@ export async function createDeviceKey({ extractable = false } = {}) {
   const keypair = await webCrypto().subtle.generateKey({ name: "Ed25519" }, extractable, ["sign", "verify"]);
   const devicePubHex = toHex(await webCrypto().subtle.exportKey("raw", keypair.publicKey));
   return { keypair, devicePubHex };
-}
-
-/**
- * Enroll a device for a wallet tenant: the wallet signs the enrollment message
- * (personalSign: async (message) => "0x..." EIP-191 signature, e.g. the
- * browser wallet's personal_sign), the enclave checks the tenant's on-chain
- * manifest names the wallet provider and returns {identity_hash, idv_attestation_sig}.
- */
-export async function enrollWithWallet({ gateBase, ledger, scope, devicePubHex, address, personalSign, now = Date.now, fetchImpl = globalThis.fetch }) {
-  if (!gateBase) throw new Error("gateBase (the admission gate's URL) is required");
-  if (!HEX32.test(devicePubHex || "")) throw new Error("devicePubHex must be 32-byte hex");
-  if (!/^0x[0-9a-fA-F]{40}$/.test(address || "")) throw new Error("address must be a 0x wallet address");
-  const issuedAt = Math.floor(now() / 1000);
-  const walletSig = await personalSign(walletEnrollmentMessage(scope, devicePubHex, issuedAt));
-  const res = await fetchImpl(`${gateBase.replace(/\/$/, "")}/enroll/wallet`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ledger, scope, device_pub_key: devicePubHex, wallet_address: address, wallet_sig: walletSig, issued_at: issuedAt }),
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `wallet enrollment refused (HTTP ${res.status})`);
-  if (!HEX32.test(body.identity_hash || "") || typeof body.idv_attestation_sig !== "string") throw new Error("unexpected enrollment response");
-  return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig };
 }
 
 /**
