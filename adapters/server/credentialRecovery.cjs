@@ -1,0 +1,143 @@
+"use strict";
+
+// credentialRecovery.cjs -- verifiable credentials that survive a lost device,
+// without a seed phrase. The device's half is clients/utilities/credentialRecovery.js.
+//
+// A holder proves they are the same person by verifying with Didit again: the
+// enclave's identity_hash for the tenant's recovery scope depends on the
+// person's document, not on the device, so a new phone yields the same hash.
+// This route keeps one live credential per identity_hash. Asking again revokes
+// the previous credential (status list) and issues a fresh one to the new
+// holder wallet.
+//
+//   POST <prefix>/issue   { device_pub_key, identity_hash, idv_attestation_sig,
+//                           timestamp, nonce, device_sig }
+//                         -> { recordId, invitationUrl, replaced }
+//
+// The issuer is pluggable; identusIssuer() drives a self-hosted Hyperledger
+// Identus Cloud Agent (the operator hosts the issuer's keys). The records
+// store maps identity_hash -> the live credential record. It is the issuer's
+// off-chain linkage: never write it to a ledger, and never put identity_hash
+// into the credential's claims (verifiers would get a cross-tenant join key).
+
+const crypto = require("node:crypto");
+
+const HEX32 = /^[0-9a-f]{64}$/;
+const FRESH_MS = 5 * 60 * 1000;
+
+const edKey = (hex) => crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(hex, "hex")]), format: "der", type: "spki" });
+
+/** The scope a tenant's holders enroll under for recovery. */
+const recoveryScope = (tenant) => `${tenant}/recovery/holder`;
+
+/** What the device signs to ask for a credential (the client builds the same string). */
+const issueMessage = (scope, timestamp, nonce) => `credential-issue:${scope}:${timestamp}:${nonce}`;
+
+function enrolledAndSigned(body, scope, authorityKey, now) {
+  try {
+    const { device_pub_key: pub, identity_hash: ih, idv_attestation_sig: att, timestamp, nonce, device_sig: sig } = body || {};
+    if (!HEX32.test(pub || "") || !HEX32.test(ih || "") || !/^[0-9a-f]{32,64}$/.test(nonce || "")) return false;
+    if (!Number.isFinite(timestamp) || Math.abs(now - timestamp) > FRESH_MS) return false;
+    if (!crypto.verify(null, Buffer.from(issueMessage(scope, timestamp, nonce)), edKey(pub), Buffer.from(sig || "", "base64"))) return false;
+    const enrollment = crypto.createHash("sha256").update(pub + scope + ih).digest();
+    return crypto.verify(null, enrollment, authorityKey, Buffer.from(att || "", "base64"));
+  } catch {
+    return false;
+  }
+}
+
+/** An in-memory records store (tests, demos). Production passes a durable one. */
+function memoryRecords() {
+  const m = new Map();
+  return { get: async (ih) => m.get(ih) || null, put: async (ih, rec) => { m.set(ih, rec); } };
+}
+
+/**
+ * Issuer backed by a Hyperledger Identus Cloud Agent (connectionless JWT offers).
+ * @param {object} o
+ * @param {string} o.agentUrl      e.g. http://127.0.0.1:8085/cloud-agent
+ * @param {string} o.apiKey        sent as the `apikey` header
+ * @param {string} o.issuingDID    the issuer's published PRISM DID
+ * @param {string}[o.schemaId]     JSON schema URL for the claims
+ * @param {number}[o.validityPeriod] seconds
+ * @param {string}[o.goal]         shown by the holder's wallet
+ */
+function identusIssuer({ agentUrl, apiKey, issuingDID, schemaId, validityPeriod, goal, fetchImpl = globalThis.fetch } = {}) {
+  if (!agentUrl || !apiKey || !issuingDID) throw new Error("identusIssuer: agentUrl, apiKey and issuingDID are required");
+  const base = agentUrl.replace(/\/$/, "");
+  async function call(method, path, body) {
+    const r = await fetchImpl(base + path, {
+      method, headers: { apikey: apiKey, "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15000),
+    });
+    const json = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`Identus ${method} ${path}: HTTP ${r.status} ${json.detail || json.title || ""}`.trim());
+    return json;
+  }
+  return {
+    async offer({ claims }) {
+      const rec = await call("POST", "/issue-credentials/credential-offers/invitation", {
+        credentialFormat: "JWT", issuingDID, claims, automaticIssuance: true,
+        ...(schemaId ? { schemaId } : {}), ...(validityPeriod ? { validityPeriod } : {}), ...(goal ? { goal } : {}),
+      });
+      return { recordId: rec.recordId, invitationUrl: rec.invitation?.invitationUrl || null };
+    },
+    async revoke(recordId) {
+      await call("PATCH", `/credential-status/revoke-credential/${encodeURIComponent(recordId)}`);
+    },
+  };
+}
+
+/**
+ * @param {import("express").Router} app
+ * @param {object}   o
+ * @param {string}   o.tenant
+ * @param {string}   o.authorityPubKeyHex  the enclave's Ed25519 key (hex)
+ * @param {{offer:function, revoke:function}} o.issuer
+ * @param {{get:function, put:function}} o.records  identity_hash -> { recordId }
+ * @param {function}[o.claimsFor]   async () => claims (default { member: tenant })
+ * @param {string}  [o.prefix]      default "/api/credentials"
+ * @param {function[]}[o.middleware]
+ */
+function mountCredentialRecovery(app, o) {
+  const { tenant, authorityPubKeyHex, issuer, records, claimsFor, prefix = "/api/credentials", middleware = [], now = Date.now } = o || {};
+  if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountCredentialRecovery: tenant is required");
+  if (!HEX32.test(authorityPubKeyHex || "")) throw new Error("mountCredentialRecovery: authorityPubKeyHex is required");
+  if (!issuer?.offer || !issuer?.revoke) throw new Error("mountCredentialRecovery: issuer with offer() and revoke() is required");
+  if (!records?.get || !records?.put) throw new Error("mountCredentialRecovery: records store is required");
+  const authorityKey = edKey(authorityPubKeyHex);
+  const scope = recoveryScope(tenant);
+  const seen = new Map(); // nonce -> expiry, so a captured request can't be replayed
+  const locks = new Map(); // identity_hash -> pending promise, one issuance at a time per person
+
+  app.post(`${prefix}/issue`, ...middleware, async (req, res) => {
+    const t = now();
+    for (const [n, exp] of seen) if (exp < t) seen.delete(n);
+    const body = req.body || {};
+    if (!enrolledAndSigned(body, scope, authorityKey, t)) return res.status(403).json({ error: "not enrolled for this tenant's recovery scope, or bad device signature" });
+    if (seen.has(body.nonce)) return res.status(409).json({ error: "request already used" });
+    seen.set(body.nonce, t + FRESH_MS * 2);
+
+    const ih = body.identity_hash;
+    const prev = locks.get(ih) || Promise.resolve();
+    const run = prev.catch(() => {}).then(async () => {
+      const prior = await records.get(ih);
+      if (prior?.recordId) await issuer.revoke(prior.recordId);
+      const claims = claimsFor ? await claimsFor() : { member: tenant };
+      const offer = await issuer.offer({ claims });
+      await records.put(ih, { recordId: offer.recordId, issuedAt: new Date(t).toISOString() });
+      return { recordId: offer.recordId, invitationUrl: offer.invitationUrl, replaced: !!prior?.recordId };
+    });
+    locks.set(ih, run);
+    try {
+      res.json(await run);
+    } catch {
+      res.status(502).json({ error: "issuer unavailable" });
+    } finally {
+      if (locks.get(ih) === run) locks.delete(ih);
+    }
+  });
+  return { scope };
+}
+
+module.exports = { mountCredentialRecovery, identusIssuer, memoryRecords, recoveryScope, issueMessage };
