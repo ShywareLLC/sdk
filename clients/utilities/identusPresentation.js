@@ -1,0 +1,79 @@
+// identusPresentation.js -- a device enrolls a key with a verifiable credential
+// (tenants whose on-chain identity provider is "identus").
+//
+// The enclave asks the tenant's Identus Cloud Agent for a connectionless proof
+// request whose challenge binds the tenant, the scope and this device's key.
+// The holder's wallet answers it; the enclave checks the presentation (issuer
+// on the tenant's manifest, holder_ref, revocation) and signs the same
+// statement as every other provider:
+//   idv_attestation_sig = Ed25519_enclave( sha256(device_pub || signed_scope || identity_hash) )
+// identity_hash comes from the credential's holder_ref, so it is the same on
+// every device and after every re-issue (clients/credentialRecovery).
+//
+// Scopes: "tenant/voting/<poll_id>" (the chain checks signed_scope = poll_id)
+// or "tenant/store/<id>" (signed_scope is the full scope).
+
+import { enclavePost, hexToBase64 } from "./enrollment.js";
+
+const HEX32 = /^[0-9a-f]{64}$/;
+
+/**
+ * Asks the enclave for a proof request for one scope.
+ * @returns {Promise<{presentationId:string, invitationUrl:string}>} invitationUrl: the
+ *   DIDComm out-of-band request for the holder's wallet (link or QR code).
+ */
+export async function requestPresentation({ gateBase, ledger, scope, devicePubHex, fetchImpl }) {
+  if (!HEX32.test(devicePubHex || "")) throw new Error("devicePubHex must be 32-byte hex");
+  const r = await enclavePost(gateBase, "/identus/presentation-request", { ledger, scope, voter_pub_key: devicePubHex }, fetchImpl);
+  return { presentationId: r.presentation_id, invitationUrl: r.invitation_url };
+}
+
+/**
+ * Checks once whether the wallet's presentation was verified.
+ * @returns {Promise<null | {identity_hash:string, idv_attestation_sig:string, idvAttestationSigHex:string, signed_scope:string}>}
+ *   null while the wallet hasn't answered; throws (error.code) when refused:
+ *   not_verified, challenge_mismatch, no_credential, revoked, expired.
+ */
+export async function checkPresentation({ gateBase, ledger, scope, devicePubHex, presentationId, fetchImpl = globalThis.fetch }) {
+  if (!gateBase) throw new Error("the enrollment authority's URL is not configured");
+  const res = await fetchImpl(`${gateBase.replace(/\/$/, "")}/identus/attest`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ledger, scope, voter_pub_key: devicePubHex, presentation_id: presentationId }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (res.status === 202) return null;
+  if (!res.ok) {
+    const error = new Error(body.error ?? `Enclave HTTP ${res.status}`);
+    error.status = res.status;
+    error.code = body.code;
+    throw error;
+  }
+  return {
+    identity_hash: body.identity_hash,
+    idv_attestation_sig: hexToBase64(body.idv_attestation_sig),
+    idvAttestationSigHex: body.idv_attestation_sig,
+    signed_scope: body.signed_scope,
+  };
+}
+
+/**
+ * Polls checkPresentation until the wallet answers.
+ * @param {object} o  as checkPresentation, plus
+ * @param {number}[o.intervalMs] default 2000
+ * @param {number}[o.timeoutMs]  default 300000 (5 minutes)
+ * @param {AbortSignal}[o.signal]
+ */
+export async function awaitPresentation({ intervalMs = 2000, timeoutMs = 300000, signal, ...o }) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (signal?.aborted) throw new Error("cancelled");
+    const out = await checkPresentation(o);
+    if (out) return out;
+    if (Date.now() + intervalMs > deadline) {
+      const error = new Error("The wallet didn't answer in time. Try again.");
+      error.code = "timeout";
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
