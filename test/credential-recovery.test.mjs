@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 
-import { issueMessage as clientMessage, recoveryScope as clientScope, requestCredential } from "../clients/utilities/credentialRecovery.js";
+import { issueMessage as clientMessage, recoveryScope as clientScope, requestCredential, revokeCredential } from "../clients/utilities/credentialRecovery.js";
 import { createDeviceKey } from "../clients/utilities/twoListClient.js";
 
 const require = createRequire(import.meta.url);
@@ -32,10 +32,11 @@ function fakeIssuer() {
 
 // A minimal Express stand-in: captures the handler chain and runs it.
 function harness(opts) {
-  let chain;
-  const app = { post: (_p, ...h) => { chain = h; } };
+  const chains = {};
+  const app = { post: (p, ...h) => { chains[p.slice(p.lastIndexOf("/"))] = h; } };
   mountCredentialRecovery(app, opts);
-  const call = async (body) => {
+  const call = async (body, path = "/issue") => {
+    const chain = chains[path];
     let status = 200, out;
     const res = { status(s) { status = s; return this; }, json(j) { out = j; return this; } };
     for (const h of chain.slice(0, -1)) await new Promise((next) => h({ body }, res, next));
@@ -48,7 +49,7 @@ function harness(opts) {
 function serverFetch(call) {
   return async (url, init) => {
     if (url.includes("/attest")) return enclaveFetch(person)(url, init);
-    const { status, body } = await call(JSON.parse(init.body));
+    const { status, body } = await call(JSON.parse(init.body), url.slice(url.lastIndexOf("/")));
     return new Response(JSON.stringify(body), { status });
   };
 }
@@ -151,4 +152,27 @@ test("sqlRecords creates its table once and upserts by identity_hash", async () 
   assert.deepEqual(await rec.get(ih), { recordId: "r2", holderRef: "b".repeat(64), issuedAt: "2026-12-20T00:01:00.000Z" });
   assert.equal(sql.filter((s) => s === "CREATE").length, 1);
   assert.throws(() => sqlRecords(db, "bad;table"));
+});
+
+test("revoke: the same person ends their credential; an issue signature can't be replayed as a revoke", async () => {
+  const issuer = fakeIssuer();
+  const records = memoryRecords();
+  const call = harness({ tenant: "bigglom-com", authorityPubKeyHex: enclavePubHex, issuer, records });
+  const device = { userId: "bigglom-com:u1", deviceId: "d", secretHex: "00".repeat(32), identityKeyHex: "11".repeat(32) };
+  const args = async () => { const k = await createDeviceKey(); return { apiBase: "https://x", gateBase: "https://enclave", ledger: "community", tenant: "bigglom-com", device, keypair: k.keypair, devicePubHex: k.devicePubHex, fetchImpl: serverFetch(call) }; };
+
+  assert.deepEqual(await revokeCredential(await args()), { revoked: false }, "nothing issued yet");
+  await requestCredential(await args());
+  assert.deepEqual(await revokeCredential(await args()), { revoked: true });
+  assert.deepEqual(issuer.calls.map(([k, v]) => (k === "revoke" ? v : k)), ["offer", "rec-1"]);
+  assert.equal(await records.get(person), null, "the issuer's record is gone");
+
+  // an /issue request body, replayed at /revoke, fails the signature check
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const pub = publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
+  const timestamp = Date.now(), nonce = crypto.randomBytes(16).toString("hex");
+  const body = { device_pub_key: pub, identity_hash: person, timestamp, nonce,
+    idv_attestation_sig: crypto.sign(null, crypto.createHash("sha256").update(pub + SCOPE + person).digest(), enclave.privateKey).toString("base64"),
+    device_sig: crypto.sign(null, Buffer.from(issueMessage(SCOPE, timestamp, nonce)), privateKey).toString("base64") };
+  assert.equal((await call(body, "/revoke")).status, 403);
 });

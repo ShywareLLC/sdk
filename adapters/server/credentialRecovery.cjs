@@ -13,6 +13,8 @@
 //   POST <prefix>/issue   { device_pub_key, identity_hash, idv_attestation_sig,
 //                           timestamp, nonce, device_sig }
 //                         -> { recordId, invitationUrl, replaced }
+//   POST <prefix>/revoke  same body, signed over revokeMessage()
+//                         -> { revoked }   (a panic wipe's `before` step)
 //
 // Every credential carries a holder_ref claim: the person's identity_hash for
 // this tenant's recovery scope, which the enrollment authority verified for
@@ -42,12 +44,15 @@ const recoveryScope = (tenant) => `${tenant}/recovery/holder`;
 /** What the device signs to ask for a credential (the client builds the same string). */
 const issueMessage = (scope, timestamp, nonce) => `credential-issue:${scope}:${timestamp}:${nonce}`;
 
-function enrolledAndSigned(body, scope, authorityKey, now) {
+/** What the device signs to revoke its person's credential. */
+const revokeMessage = (scope, timestamp, nonce) => `credential-revoke:${scope}:${timestamp}:${nonce}`;
+
+function enrolledAndSigned(body, scope, authorityKey, now, message = issueMessage) {
   try {
     const { device_pub_key: pub, identity_hash: ih, idv_attestation_sig: att, timestamp, nonce, device_sig: sig } = body || {};
     if (!HEX32.test(pub || "") || !HEX32.test(ih || "") || !/^[0-9a-f]{32,64}$/.test(nonce || "")) return false;
     if (!Number.isFinite(timestamp) || Math.abs(now - timestamp) > FRESH_MS) return false;
-    if (!crypto.verify(null, Buffer.from(issueMessage(scope, timestamp, nonce)), edKey(pub), Buffer.from(sig || "", "base64"))) return false;
+    if (!crypto.verify(null, Buffer.from(message(scope, timestamp, nonce)), edKey(pub), Buffer.from(sig || "", "base64"))) return false;
     const enrollment = crypto.createHash("sha256").update(pub + scope + ih).digest();
     return crypto.verify(null, enrollment, authorityKey, Buffer.from(att || "", "base64"));
   } catch {
@@ -58,7 +63,7 @@ function enrolledAndSigned(body, scope, authorityKey, now) {
 /** An in-memory records store (tests, demos). Production passes a durable one. */
 function memoryRecords() {
   const m = new Map();
-  return { get: async (ih) => m.get(ih) || null, put: async (ih, rec) => { m.set(ih, rec); } };
+  return { get: async (ih) => m.get(ih) || null, put: async (ih, rec) => { m.set(ih, rec); }, del: async (ih) => { m.delete(ih); } };
 }
 
 /**
@@ -89,6 +94,10 @@ function sqlRecords(db, table = "credential_recovery_records") {
          ON CONFLICT (identity_hash) DO UPDATE SET record_id = EXCLUDED.record_id, holder_ref = EXCLUDED.holder_ref, issued_at = EXCLUDED.issued_at`,
         [ih, rec.recordId, rec.holderRef, rec.issuedAt],
       );
+    },
+    async del(ih) {
+      await ensure();
+      await db.query(`DELETE FROM ${table} WHERE identity_hash = $1`, [ih]);
     },
   };
 }
@@ -135,7 +144,7 @@ function identusIssuer({ agentUrl, apiKey, issuingDID, schemaId, validityPeriod,
  * @param {string}   o.tenant
  * @param {string}   o.authorityPubKeyHex  the enclave's Ed25519 key (hex)
  * @param {{offer:function, revoke:function}} o.issuer
- * @param {{get:function, put:function}} o.records  identity_hash -> { recordId, holderRef }
+ * @param {{get:function, put:function, del?:function}} o.records  identity_hash -> { recordId, holderRef }
  * @param {function}[o.claimsFor]   async () => claims (default { member: tenant }); holder_ref is added
  * @param {string}  [o.prefix]      default "/api/credentials"
  * @param {function[]}[o.middleware]
@@ -179,7 +188,36 @@ function mountCredentialRecovery(app, o) {
       if (locks.get(ih) === run) locks.delete(ih);
     }
   });
+  // Revoke: the same person (same enrollment proof) ends their credential,
+  // e.g. from a panic wipe before the device's keys are erased. The record is
+  // deleted; a later /issue starts afresh with the same holder_ref.
+  app.post(`${prefix}/revoke`, ...middleware, async (req, res) => {
+    const t = now();
+    for (const [n, exp] of seen) if (exp < t) seen.delete(n);
+    const body = req.body || {};
+    if (!enrolledAndSigned(body, scope, authorityKey, t, revokeMessage)) return res.status(403).json({ error: "not enrolled for this tenant's recovery scope, or bad device signature" });
+    if (seen.has(body.nonce)) return res.status(409).json({ error: "request already used" });
+    seen.set(body.nonce, t + FRESH_MS * 2);
+    const ih = body.identity_hash;
+    const prev = locks.get(ih) || Promise.resolve();
+    const run = prev.catch(() => {}).then(async () => {
+      const prior = await records.get(ih);
+      if (!prior?.recordId) return { revoked: false };
+      await issuer.revoke(prior.recordId);
+      if (records.del) await records.del(ih);
+      else await records.put(ih, { ...prior, recordId: "" });
+      return { revoked: true };
+    });
+    locks.set(ih, run);
+    try {
+      res.json(await run);
+    } catch {
+      res.status(502).json({ error: "issuer unavailable" });
+    } finally {
+      if (locks.get(ih) === run) locks.delete(ih);
+    }
+  });
   return { scope };
 }
 
-module.exports = { mountCredentialRecovery, identusIssuer, memoryRecords, sqlRecords, recoveryScope, issueMessage };
+module.exports = { mountCredentialRecovery, identusIssuer, memoryRecords, sqlRecords, recoveryScope, issueMessage, revokeMessage };

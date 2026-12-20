@@ -89,6 +89,7 @@
     "./clients/enrollment": "./clients/utilities/enrollment.js",
     "./clients/credentialRecovery": "./clients/utilities/credentialRecovery.js",
     "./clients/identusPresentation": "./clients/utilities/identusPresentation.js",
+    "./clients/wipe": "./clients/utilities/wipe.js",
     "./providers/didit": "./providers/didit.js",
     "./clients/browser": "./clients/embodiments/browserClient.js",
     "./clients/financing": "./clients/composites/financingClient.js",
