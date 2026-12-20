@@ -32,7 +32,7 @@ export async function requestPresentation({ gateBase, ledger, scope, devicePubHe
  * Checks once whether the wallet's presentation was verified.
  * @returns {Promise<null | {identity_hash:string, idv_attestation_sig:string, idvAttestationSigHex:string, signed_scope:string}>}
  *   null while the wallet hasn't answered; throws (error.code) when refused:
- *   not_verified, challenge_mismatch, no_credential, revoked, expired.
+ *   not_verified, challenge_mismatch, holder_mismatch, no_credential, revoked, expired.
  */
 export async function checkPresentation({ gateBase, ledger, scope, devicePubHex, presentationId, fetchImpl = globalThis.fetch }) {
   if (!gateBase) throw new Error("the enrollment authority's URL is not configured");
