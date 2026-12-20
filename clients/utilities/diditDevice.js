@@ -1,0 +1,152 @@
+// diditDevice.js -- a browser as a Didit-enrolled device: the steps every
+// consumer repeats around its own server route.
+//
+//   start(owner, { openSession })  commits to a secret only this tab holds
+//                                  (createEnrollmentCommitment), asks your
+//                                  server for a Didit session carrying the
+//                                  commitment, and keeps the secret in
+//                                  sessionStorage across the trip to Didit
+//   finish(owner, { checkStatus }) once approved, trades the session (once)
+//                                  for a device credential at the enclave
+//   get / forget / isTabOnly       the stored credential
+//   adopt(owner, device, until)    a credential another device sealed to this
+//                                  tab (delegation), kept until `until`
+//   voteKeypair(owner, pollId)     per-poll signing key from a seed kept with
+//                                  the credential (clients/voteKeys)
+//
+// Storage: on a shared or public computer (`tabOnly`) the credential lives in
+// sessionStorage and the next session verifies again; otherwise localStorage,
+// so later writes need no new scan. Default key names start with "shyware_",
+// so erase({ origin:false }) removes them too.
+//
+// Your server's part (opening the Didit session, optionally reporting its
+// status) stays yours: openSession and checkStatus are callbacks. No UI.
+
+import { createEnrollmentCommitment, enrollDeviceSecret } from "./enrollment.js";
+import { deriveVoteKeypair, newSeedHex } from "./voteKeys.js";
+
+const HEX = /^[0-9a-f]+$/i;
+const SEED = /^[0-9a-f]{64}$/;
+
+/**
+ * @param {object} [o]
+ * @param {string} [o.gateBase]   the enclave's URL (for the default enroll)
+ * @param {function} [o.enroll]   ({sessionId, userId, enrollmentSecretHex}) => device;
+ *                                default enrollDeviceSecret({gateBase, ...})
+ * @param {{device:(owner:string)=>string, pending:(owner:string)=>string}} [o.keys]
+ *                                storage key names (keep your existing ones)
+ * @param {string} [o.voteKeyInfo] HKDF info prefix for voteKeypair (clients/voteKeys)
+ * @param {{sessionStorage?:Storage, localStorage?:Storage}} [o.env]  default globalThis
+ * @param {function} [o.now]
+ */
+export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, env = globalThis, now = Date.now } = {}) {
+  const K = keys ?? { device: (o) => `shyware_didit_device:${o}`, pending: (o) => `shyware_didit_pending:${o}` };
+  const session = () => env.sessionStorage;
+  const local = () => env.localStorage;
+  const stores = () => [session(), local()].filter(Boolean);
+  const read = (store, key) => { try { return JSON.parse(store.getItem(key) || "null"); } catch { return null; } };
+  const doEnroll = enroll ?? ((a) => enrollDeviceSecret({ gateBase, ...a }));
+
+  function valid(device) {
+    return Boolean(device && device.deviceId && HEX.test(device.secretHex || "") && device.identityKeyHex
+      && !(device.expiresAt && device.expiresAt <= now()));
+  }
+
+  function storeOf(owner) {
+    for (const store of stores()) if (valid(read(store, K.device(owner)))) return store;
+    return null;
+  }
+
+  /** This browser's credential for `owner`, or null. */
+  function get(owner) {
+    if (!owner) return null;
+    const store = storeOf(owner);
+    return store ? read(store, K.device(owner)) : null;
+  }
+
+  /** Whether the credential is kept only for this tab. */
+  const isTabOnly = (owner) => Boolean(owner && session() && valid(read(session(), K.device(owner))));
+
+  /** Forgets the credential, its signing seed and any unfinished verification. */
+  function forget(owner) {
+    for (const store of stores()) {
+      try { store.removeItem(K.device(owner)); store.removeItem(K.pending(owner)); } catch { /* private mode */ }
+    }
+  }
+
+  /** Keeps a credential another device sealed to this tab, until `until` (ms). Keeps this tab's seed. */
+  function adopt(owner, device, until) {
+    const prior = read(session(), K.device(owner));
+    const voteSeedHex = SEED.test(prior?.voteSeedHex || "") ? prior.voteSeedHex : newSeedHex();
+    const expiresAt = device.expiresAt ? Math.min(device.expiresAt, until) : until;
+    const record = { ...device, expiresAt, delegated: true, voteSeedHex };
+    session().setItem(K.device(owner), JSON.stringify(record));
+    return record;
+  }
+
+  const hasPending = (owner) => Boolean(owner && read(session(), K.pending(owner))?.secretHex);
+
+  /**
+   * Starts a Didit verification bound to a secret only this tab holds.
+   * @param {function} o.openSession  ({commitmentHex}) => {sessionId, url, userId?}; your server's route.
+   *   userId: the enclave's user id when it isn't `owner` (e.g. "<tenant>:<uid>")
+   * @param {boolean} [o.tabOnly]     a shared or public computer
+   * @returns {Promise<{sessionId:string, url:string}>}
+   */
+  async function start(owner, { openSession, tabOnly = false }) {
+    if (!owner) throw new Error("owner is required");
+    const { secretHex, commitmentHex } = await createEnrollmentCommitment();
+    const opened = await openSession({ commitmentHex });
+    if (!opened?.sessionId || !opened?.url) throw new Error("Verification couldn't start. Try again.");
+    session().setItem(K.pending(owner), JSON.stringify({ secretHex, sessionId: opened.sessionId, userId: opened.userId || owner, tabOnly: Boolean(tabOnly) }));
+    return { sessionId: opened.sessionId, url: opened.url };
+  }
+
+  /**
+   * Checks once. Returns the enrolled device when approved, null while pending;
+   * throws (error.code "declined", or the enclave's code) otherwise.
+   * @param {function} [o.checkStatus]  (sessionId) => "approved" | "pending" | "declined".
+   *   Without it the enclave decides: it refuses (403, no code) until Didit approves.
+   */
+  async function finish(owner, { checkStatus } = {}) {
+    const pending = read(session(), K.pending(owner));
+    if (!pending?.secretHex || !pending?.sessionId) throw Object.assign(new Error("Start verification again."), { code: "no_pending" });
+    if (checkStatus) {
+      const state = await checkStatus(pending.sessionId);
+      if (state === "declined") {
+        session().removeItem(K.pending(owner));
+        throw Object.assign(new Error("Verification didn't go through. You can try again."), { code: "declined" });
+      }
+      if (state !== "approved") return null;
+    }
+    let device;
+    try {
+      device = await doEnroll({ sessionId: pending.sessionId, userId: pending.userId, enrollmentSecretHex: pending.secretHex });
+    } catch (e) {
+      if (e.code === "session_used" || e.code === "commitment_mismatch") session().removeItem(K.pending(owner));
+      if (!checkStatus && e.status === 403 && !e.code) return null; // not approved yet
+      throw e;
+    }
+    session().removeItem(K.pending(owner));
+    const record = { ...device, voteSeedHex: newSeedHex() };
+    (pending.tabOnly ? session() : local()).setItem(K.device(owner), JSON.stringify(record));
+    return record;
+  }
+
+  /** The signing seed kept with the credential, created if missing. */
+  function voteSeed(owner) {
+    const store = storeOf(owner);
+    if (!store) throw Object.assign(new Error("Verify in this browser first."), { code: "not_enrolled" });
+    const device = read(store, K.device(owner));
+    if (!SEED.test(device.voteSeedHex || "")) {
+      device.voteSeedHex = newSeedHex();
+      store.setItem(K.device(owner), JSON.stringify(device));
+    }
+    return Uint8Array.from(device.voteSeedHex.match(/../g), (h) => parseInt(h, 16));
+  }
+
+  /** The Ed25519 keypair this browser signs `pollId` with: the same every time. */
+  const voteKeypair = async (owner, pollId) => deriveVoteKeypair(voteSeed(owner), pollId, voteKeyInfo ? { infoPrefix: voteKeyInfo } : {});
+
+  return { get, isTabOnly, forget, adopt, hasPending, start, finish, voteSeed, voteKeypair };
+}
