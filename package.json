@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.21",
+  "version": "0.13.22",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -89,6 +89,7 @@
     "./clients/enrollment": "./clients/utilities/enrollment.js",
     "./clients/credentialRecovery": "./clients/utilities/credentialRecovery.js",
     "./clients/identusPresentation": "./clients/utilities/identusPresentation.js",
+    "./clients/identusHolder": "./clients/utilities/identusHolder.js",
     "./clients/wipe": "./clients/utilities/wipe.js",
     "./providers/didit": "./providers/didit.js",
     "./clients/browser": "./clients/embodiments/browserClient.js",
@@ -125,5 +126,13 @@
     "type": "git",
     "url": "git+https://github.com/ShywareLLC/sdk.git"
   },
-  "homepage": "https://shyware.fyi"
+  "homepage": "https://shyware.fyi",
+  "peerDependencies": {
+    "@hyperledger/identus-sdk": "^8.1.4"
+  },
+  "peerDependenciesMeta": {
+    "@hyperledger/identus-sdk": {
+      "optional": true
+    }
+  }
 }
