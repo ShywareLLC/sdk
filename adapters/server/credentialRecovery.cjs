@@ -59,6 +59,38 @@ function memoryRecords() {
 }
 
 /**
+ * A durable records store on any Postgres-compatible database (CockroachDB,
+ * Postgres): pass anything with query(text, params) -> { rows }, such as a
+ * pg Pool or the SDK's cockroach store. Creates its table on first use.
+ * @param {{query:function}} db
+ * @param {string} [table] default "credential_recovery_records"
+ */
+function sqlRecords(db, table = "credential_recovery_records") {
+  if (typeof db?.query !== "function") throw new Error("sqlRecords: db with query(text, params) is required");
+  if (!/^[a-z_][a-z0-9_]{0,62}$/.test(table)) throw new Error("sqlRecords: invalid table name");
+  let ready = null;
+  const ensure = () => (ready ||= db.query(
+    `CREATE TABLE IF NOT EXISTS ${table} (identity_hash TEXT PRIMARY KEY, record_id TEXT NOT NULL, holder_ref TEXT NOT NULL, issued_at TIMESTAMPTZ NOT NULL)`,
+  ).catch((e) => { ready = null; throw e; }));
+  return {
+    async get(ih) {
+      await ensure();
+      const { rows } = await db.query(`SELECT record_id, holder_ref, issued_at FROM ${table} WHERE identity_hash = $1`, [ih]);
+      const r = rows?.[0];
+      return r ? { recordId: r.record_id, holderRef: r.holder_ref, issuedAt: new Date(r.issued_at).toISOString() } : null;
+    },
+    async put(ih, rec) {
+      await ensure();
+      await db.query(
+        `INSERT INTO ${table} (identity_hash, record_id, holder_ref, issued_at) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (identity_hash) DO UPDATE SET record_id = EXCLUDED.record_id, holder_ref = EXCLUDED.holder_ref, issued_at = EXCLUDED.issued_at`,
+        [ih, rec.recordId, rec.holderRef, rec.issuedAt],
+      );
+    },
+  };
+}
+
+/**
  * Issuer backed by a Hyperledger Identus Cloud Agent (connectionless JWT offers).
  * @param {object} o
  * @param {string} o.agentUrl      e.g. http://127.0.0.1:8085/cloud-agent
@@ -147,4 +179,4 @@ function mountCredentialRecovery(app, o) {
   return { scope };
 }
 
-module.exports = { mountCredentialRecovery, identusIssuer, memoryRecords, recoveryScope, issueMessage };
+module.exports = { mountCredentialRecovery, identusIssuer, memoryRecords, sqlRecords, recoveryScope, issueMessage };

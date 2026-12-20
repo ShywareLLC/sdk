@@ -7,7 +7,7 @@ import { issueMessage as clientMessage, recoveryScope as clientScope, requestCre
 import { createDeviceKey } from "../clients/utilities/twoListClient.js";
 
 const require = createRequire(import.meta.url);
-const { mountCredentialRecovery, identusIssuer, memoryRecords, recoveryScope, issueMessage } = require("../adapters/server/credentialRecovery.cjs");
+const { mountCredentialRecovery, identusIssuer, memoryRecords, sqlRecords, recoveryScope, issueMessage } = require("../adapters/server/credentialRecovery.cjs");
 
 const enclave = crypto.generateKeyPairSync("ed25519");
 const enclavePubHex = enclave.publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
@@ -133,4 +133,22 @@ test("identusIssuer speaks the Cloud Agent's connectionless offer and revoke API
       { credentialFormat: "JWT", issuingDID: "did:prism:abc", claims: { member: "bigglom-com" }, automaticIssuance: true, schemaId: "https://s/schema.json" }],
     ["PATCH", "http://127.0.0.1:8085/cloud-agent/credential-status/revoke-credential/r1", "k", undefined],
   ]);
+});
+
+test("sqlRecords creates its table once and upserts by identity_hash", async () => {
+  const rows = new Map(); const sql = [];
+  const db = { async query(text, p = []) {
+    sql.push(text.split(" ")[0]);
+    if (text.startsWith("SELECT")) { const r = rows.get(p[0]); return { rows: r ? [r] : [] }; }
+    if (text.startsWith("INSERT")) rows.set(p[0], { record_id: p[1], holder_ref: p[2], issued_at: p[3] });
+    return { rows: [] };
+  } };
+  const rec = sqlRecords(db);
+  const ih = "a".repeat(64);
+  assert.equal(await rec.get(ih), null);
+  await rec.put(ih, { recordId: "r1", holderRef: "b".repeat(64), issuedAt: "2026-12-20T00:00:00.000Z" });
+  await rec.put(ih, { recordId: "r2", holderRef: "b".repeat(64), issuedAt: "2026-12-20T00:01:00.000Z" });
+  assert.deepEqual(await rec.get(ih), { recordId: "r2", holderRef: "b".repeat(64), issuedAt: "2026-12-20T00:01:00.000Z" });
+  assert.equal(sql.filter((s) => s === "CREATE").length, 1);
+  assert.throws(() => sqlRecords(db, "bad;table"));
 });
