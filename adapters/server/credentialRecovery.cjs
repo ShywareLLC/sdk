@@ -14,17 +14,20 @@
 //                           timestamp, nonce, device_sig }
 //                         -> { recordId, invitationUrl, replaced }
 //
-// Every credential carries a holder_ref claim: 32 random bytes, drawn at a
-// person's first issuance and kept on every re-issue. It is what the
-// enrollment authority derives the person's identity_hash from when they
-// present the credential, so a person keeps one identity across devices and
-// re-issues. It is random, so it links nothing outside this tenant.
+// Every credential carries a holder_ref claim: the person's identity_hash for
+// this tenant's recovery scope, which the enrollment authority verified for
+// this request. It is the same on every device and re-issue, and the
+// authority can recompute it from the person's Didit-enrolled device, so when
+// the credential is presented it checks the credential belongs to the person
+// at that device: a lent or stolen wallet admits no one. It is scoped to
+// "<tenant>/recovery/holder", which is never written to a ledger, so it links
+// nothing outside this tenant and matches no on-chain identity_hash.
 //
 // The issuer is pluggable; identusIssuer() drives a self-hosted Hyperledger
 // Identus Cloud Agent (the operator hosts the issuer's keys). The records
 // store maps identity_hash -> { recordId, holderRef }. It is the issuer's
-// off-chain linkage: never write it to a ledger, and never put identity_hash
-// into the credential's claims (verifiers would get a cross-tenant join key).
+// off-chain linkage: never write it to a ledger, and never put a ledger
+// scope's identity_hash into a credential's claims (that would be a join key).
 
 const crypto = require("node:crypto");
 
@@ -161,7 +164,7 @@ function mountCredentialRecovery(app, o) {
     const run = prev.catch(() => {}).then(async () => {
       const prior = await records.get(ih);
       if (prior?.recordId) await issuer.revoke(prior.recordId);
-      const holderRef = HEX32.test(prior?.holderRef || "") ? prior.holderRef : crypto.randomBytes(32).toString("hex");
+      const holderRef = ih; // the recovery-scope identity_hash the enclave signed for
       const claims = { ...(claimsFor ? await claimsFor() : { member: tenant }), holder_ref: holderRef };
       const offer = await issuer.offer({ claims });
       await records.put(ih, { recordId: offer.recordId, holderRef, issuedAt: new Date(t).toISOString() });

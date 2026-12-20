@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { requestPresentation, checkPresentation, awaitPresentation } from "../clients/utilities/identusPresentation.js";
 
 const pub = "c".repeat(64);
-const base = { gateBase: "https://enclave/", ledger: "community", scope: "bigglom/voting/p1", devicePubHex: pub };
+const device = { userId: "bigglom:u1", deviceId: "00000000-0000-4000-8000-000000000001", secretHex: "11".repeat(32), identityKeyHex: "22".repeat(32) };
+const base = { gateBase: "https://enclave/", ledger: "community", scope: "bigglom/voting/p1", device, devicePubHex: pub };
 
 function enclave(answers) {
   const calls = [];
@@ -34,7 +36,13 @@ test("checkPresentation: 202 is pending, 200 returns the base64 attestation, 403
   assert.equal(await checkPresentation(o), null);
   assert.deepEqual(await checkPresentation(o), { identity_hash: "a".repeat(64), idv_attestation_sig: "AP8=", idvAttestationSigHex: "00ff", signed_scope: "p1" });
   await assert.rejects(checkPresentation(o), (err) => err.code === "revoked" && err.status === 403);
-  assert.equal(e.calls[0].body.presentation_id, "id");
+  const sent = e.calls[0].body;
+  assert.equal(sent.presentation_id, "id");
+  assert.equal(sent.user_id, "bigglom:u1"); assert.equal(sent.identity_key, "22".repeat(32));
+  const expected = crypto.createHmac("sha256", Buffer.from("11".repeat(32), "hex"))
+    .update(["shyware-ballot-key-request-v1", "bigglom:u1", device.deviceId, pub, "bigglom/voting/p1", sent.timestamp].join("\n")).digest("hex");
+  assert.equal(sent.mac, expected, "the Didit device proves itself for this key and scope");
+  await assert.rejects(checkPresentation({ ...o, device: null }), /Didit device credential/);
 });
 
 test("awaitPresentation polls until verified, and times out", async () => {

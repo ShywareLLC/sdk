@@ -75,19 +75,27 @@ export async function enrollDeviceSecret({ gateBase, sessionId, userId, enrollme
   return { userId, deviceId: enrolled.device_id, secretHex: enrolled.secret_hex, identityKeyHex: enrolled.identity_key_hex };
 }
 
-/// Attests one signing key for one scope with the device credential.
-/// ledger: the ledger's name at the enclave, required for "tenant/core/id"
-/// scopes (the enclave checks the tenant's on-chain provider is Didit).
-/// Returns { identity_hash, idv_attestation_sig (base64, as the chain takes it), idvAttestationSigHex }.
-export async function attestScope({ gateBase, device, devicePubHex, scope, ledger, fetchImpl }) {
+/// The Didit device's proof for one request: an HMAC with its credential over
+/// the key and scope, fresh for MAX_SKEW at the enclave. Sent with /attest and
+/// with /identus/attest (where the device must be enrolled for that tenant).
+export async function deviceProof({ device, devicePubHex, scope }) {
   if (!device?.secretHex || !device.deviceId) throw new Error("a Didit device credential is required (enrollDeviceSecret)");
   if (!HEX32.test(devicePubHex || "")) throw new Error("devicePubHex must be 32-byte hex");
   const timestamp = new Date().toISOString();
   const mac = await hmacSha256Hex(device.secretHex,
     ["shyware-ballot-key-request-v1", device.userId, device.deviceId, devicePubHex, scope, timestamp].join("\n"));
+  return { user_id: device.userId, device_id: device.deviceId, timestamp, mac, identity_key: device.identityKeyHex };
+}
+
+/// Attests one signing key for one scope with the device credential.
+/// ledger: the ledger's name at the enclave, required for "tenant/core/id"
+/// scopes (the enclave checks the tenant's on-chain provider is Didit).
+/// Returns { identity_hash, idv_attestation_sig (base64, as the chain takes it), idvAttestationSigHex }.
+export async function attestScope({ gateBase, device, devicePubHex, scope, ledger, fetchImpl }) {
+  const proof = await deviceProof({ device, devicePubHex, scope });
   const decoded = await enclavePost(gateBase, "/attest", {
-    user_id: device.userId, device_id: device.deviceId, voter_pub_key: devicePubHex, poll_id: scope,
-    timestamp, mac, identity_key: device.identityKeyHex, ...(ledger ? { ledger } : {}),
+    user_id: proof.user_id, device_id: proof.device_id, voter_pub_key: devicePubHex, poll_id: scope,
+    timestamp: proof.timestamp, mac: proof.mac, identity_key: proof.identity_key, ...(ledger ? { ledger } : {}),
   }, fetchImpl);
   return { identity_hash: decoded.identity_hash, idv_attestation_sig: hexToBase64(decoded.idv_attestation_sig), idvAttestationSigHex: decoded.idv_attestation_sig };
 }

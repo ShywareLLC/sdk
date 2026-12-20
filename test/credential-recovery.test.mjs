@@ -74,10 +74,10 @@ test("a new device for the same person revokes the old credential and gets a new
   assert.equal(o1[1].member, "bigglom-com");
   assert.match(o1[1].holder_ref, /^[0-9a-f]{64}$/);
   assert.equal(o2[1].holder_ref, o1[1].holder_ref, "a re-issue keeps the person's holder_ref");
-  assert.ok(!JSON.stringify(issuer.calls).includes(person), "identity_hash never reaches the credential");
+  assert.equal(o1[1].holder_ref, person, "holder_ref is the recovery-scope identity_hash, so the enclave can tie it to the person's device");
 });
 
-test("different people get unrelated holder_refs", async () => {
+test("different people get different holder_refs", async () => {
   const issuer = fakeIssuer();
   const records = memoryRecords();
   const call = harness({ tenant: "bigglom-com", authorityPubKeyHex: enclavePubHex, issuer, records });

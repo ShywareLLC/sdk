@@ -1,19 +1,24 @@
-// identusPresentation.js -- a device enrolls a key with a verifiable credential
-// (tenants whose on-chain identity provider is "identus").
+// identusPresentation.js -- a device enrolls a key on a tenant whose on-chain
+// identity provider is "identus": Didit plus the organization's credential.
 //
-// The enclave asks the tenant's Identus Cloud Agent for a connectionless proof
-// request whose challenge binds the tenant, the scope and this device's key.
-// The holder's wallet answers it; the enclave checks the presentation (issuer
-// on the tenant's manifest, holder_ref, revocation) and signs the same
-// statement as every other provider:
+// Both are required. The device must be Didit-enrolled for this tenant (the
+// same device credential as attestScope; new devices are approved by Didit),
+// and the person presents the tenant's membership credential, which must
+// have been issued to them (its holder_ref is their recovery-scope
+// identity_hash; clients/credentialRecovery). The enclave asks the tenant's
+// Identus Cloud Agent for a connectionless proof request whose challenge
+// binds the tenant, the scope and this device's key; the holder's wallet
+// answers it; the enclave checks the presentation (issuer on the tenant's
+// manifest, holder binding, revocation) and signs the same statement as for
+// Didit:
 //   idv_attestation_sig = Ed25519_enclave( sha256(device_pub || signed_scope || identity_hash) )
-// identity_hash comes from the credential's holder_ref, so it is the same on
-// every device and after every re-issue (clients/credentialRecovery).
+// identity_hash is the person's Didit one for the full scope, so it is the
+// same on every device.
 //
 // Scopes: "tenant/voting/<poll_id>" (the chain checks signed_scope = poll_id)
 // or "tenant/store/<id>" (signed_scope is the full scope).
 
-import { enclavePost, hexToBase64 } from "./enrollment.js";
+import { deviceProof, enclavePost, hexToBase64 } from "./enrollment.js";
 
 const HEX32 = /^[0-9a-f]{64}$/;
 
@@ -32,13 +37,16 @@ export async function requestPresentation({ gateBase, ledger, scope, devicePubHe
  * Checks once whether the wallet's presentation was verified.
  * @returns {Promise<null | {identity_hash:string, idv_attestation_sig:string, idvAttestationSigHex:string, signed_scope:string}>}
  *   null while the wallet hasn't answered; throws (error.code) when refused:
- *   not_verified, challenge_mismatch, holder_mismatch, no_credential, revoked, expired.
+ *   device_not_enrolled, credential_not_yours, not_verified, challenge_mismatch,
+ *   holder_mismatch, no_credential, revoked, expired.
+ * @param {object} o.device  the Didit device credential (enrollDeviceSecret), enrolled for this tenant
  */
-export async function checkPresentation({ gateBase, ledger, scope, devicePubHex, presentationId, fetchImpl = globalThis.fetch }) {
+export async function checkPresentation({ gateBase, ledger, scope, device, devicePubHex, presentationId, fetchImpl = globalThis.fetch }) {
   if (!gateBase) throw new Error("the enrollment authority's URL is not configured");
+  const proof = await deviceProof({ device, devicePubHex, scope });
   const res = await fetchImpl(`${gateBase.replace(/\/$/, "")}/identus/attest`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ledger, scope, voter_pub_key: devicePubHex, presentation_id: presentationId }),
+    body: JSON.stringify({ ledger, scope, voter_pub_key: devicePubHex, presentation_id: presentationId, ...proof }),
   });
   const body = await res.json().catch(() => ({}));
   if (res.status === 202) return null;
