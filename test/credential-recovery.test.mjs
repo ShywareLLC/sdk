@@ -69,8 +69,31 @@ test("a new device for the same person revokes the old credential and gets a new
   assert.deepEqual(first, { recordId: "rec-1", invitationUrl: "https://agent/oob?_oob=1", replaced: false });
   const second = await ask(); // lost phone, new device key, re-verified
   assert.deepEqual(second, { recordId: "rec-2", invitationUrl: "https://agent/oob?_oob=2", replaced: true });
-  assert.deepEqual(issuer.calls, [["offer", { member: "bigglom-com" }], ["revoke", "rec-1"], ["offer", { member: "bigglom-com" }]]);
+  const [o1, r, o2] = issuer.calls;
+  assert.deepEqual([o1[0], r, o2[0]], ["offer", ["revoke", "rec-1"], "offer"]);
+  assert.equal(o1[1].member, "bigglom-com");
+  assert.match(o1[1].holder_ref, /^[0-9a-f]{64}$/);
+  assert.equal(o2[1].holder_ref, o1[1].holder_ref, "a re-issue keeps the person's holder_ref");
   assert.ok(!JSON.stringify(issuer.calls).includes(person), "identity_hash never reaches the credential");
+});
+
+test("different people get unrelated holder_refs", async () => {
+  const issuer = fakeIssuer();
+  const records = memoryRecords();
+  const call = harness({ tenant: "bigglom-com", authorityPubKeyHex: enclavePubHex, issuer, records });
+  for (const who of ["77", "88"]) {
+    const ih = who.repeat(32);
+    const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+    const pub = publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
+    const timestamp = Date.now(), nonce = crypto.randomBytes(16).toString("hex");
+    const res = await call({ device_pub_key: pub, identity_hash: ih, timestamp, nonce,
+      idv_attestation_sig: crypto.sign(null, crypto.createHash("sha256").update(pub + SCOPE + ih).digest(), enclave.privateKey).toString("base64"),
+      device_sig: crypto.sign(null, Buffer.from(issueMessage(SCOPE, timestamp, nonce)), privateKey).toString("base64") });
+    assert.equal(res.status, 200);
+  }
+  const refs = issuer.calls.map(([, c]) => c.holder_ref);
+  assert.equal(new Set(refs).size, 2);
+  assert.equal((await records.get("77".repeat(32))).holderRef, refs[0]);
 });
 
 test("refuses unenrolled keys, other scopes, bad device signatures, stale and replayed requests", async () => {

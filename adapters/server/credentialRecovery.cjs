@@ -14,9 +14,15 @@
 //                           timestamp, nonce, device_sig }
 //                         -> { recordId, invitationUrl, replaced }
 //
+// Every credential carries a holder_ref claim: 32 random bytes, drawn at a
+// person's first issuance and kept on every re-issue. It is what the
+// enrollment authority derives the person's identity_hash from when they
+// present the credential, so a person keeps one identity across devices and
+// re-issues. It is random, so it links nothing outside this tenant.
+//
 // The issuer is pluggable; identusIssuer() drives a self-hosted Hyperledger
 // Identus Cloud Agent (the operator hosts the issuer's keys). The records
-// store maps identity_hash -> the live credential record. It is the issuer's
+// store maps identity_hash -> { recordId, holderRef }. It is the issuer's
 // off-chain linkage: never write it to a ledger, and never put identity_hash
 // into the credential's claims (verifiers would get a cross-tenant join key).
 
@@ -94,8 +100,8 @@ function identusIssuer({ agentUrl, apiKey, issuingDID, schemaId, validityPeriod,
  * @param {string}   o.tenant
  * @param {string}   o.authorityPubKeyHex  the enclave's Ed25519 key (hex)
  * @param {{offer:function, revoke:function}} o.issuer
- * @param {{get:function, put:function}} o.records  identity_hash -> { recordId }
- * @param {function}[o.claimsFor]   async () => claims (default { member: tenant })
+ * @param {{get:function, put:function}} o.records  identity_hash -> { recordId, holderRef }
+ * @param {function}[o.claimsFor]   async () => claims (default { member: tenant }); holder_ref is added
  * @param {string}  [o.prefix]      default "/api/credentials"
  * @param {function[]}[o.middleware]
  */
@@ -123,9 +129,10 @@ function mountCredentialRecovery(app, o) {
     const run = prev.catch(() => {}).then(async () => {
       const prior = await records.get(ih);
       if (prior?.recordId) await issuer.revoke(prior.recordId);
-      const claims = claimsFor ? await claimsFor() : { member: tenant };
+      const holderRef = HEX32.test(prior?.holderRef || "") ? prior.holderRef : crypto.randomBytes(32).toString("hex");
+      const claims = { ...(claimsFor ? await claimsFor() : { member: tenant }), holder_ref: holderRef };
       const offer = await issuer.offer({ claims });
-      await records.put(ih, { recordId: offer.recordId, issuedAt: new Date(t).toISOString() });
+      await records.put(ih, { recordId: offer.recordId, holderRef, issuedAt: new Date(t).toISOString() });
       return { recordId: offer.recordId, invitationUrl: offer.invitationUrl, replaced: !!prior?.recordId };
     });
     locks.set(ih, run);
