@@ -136,6 +136,15 @@ test("identusIssuer speaks the Cloud Agent's connectionless offer and revoke API
   ]);
 });
 
+test("identusIssuer.revoke treats a never-issued record as nothing to revoke", async () => {
+  const fetchImpl = async (url) => url.endsWith("/never")
+    ? new Response(JSON.stringify({ status: 404, detail: "Status List Not Found For Issue Credential Record never" }), { status: 404 })
+    : new Response(JSON.stringify({ status: 404, detail: "Credential record not found" }), { status: 404 });
+  const issuer = identusIssuer({ agentUrl: "http://agent", apiKey: "k", issuingDID: "did:prism:abc", fetchImpl });
+  assert.equal(await issuer.revoke("never"), false);
+  await assert.rejects(issuer.revoke("other"), /HTTP 404/);
+});
+
 test("sqlRecords creates its table once and upserts by identity_hash", async () => {
   const rows = new Map(); const sql = [];
   const db = { async query(text, p = []) {

@@ -121,7 +121,12 @@ function identusIssuer({ agentUrl, apiKey, issuingDID, schemaId, validityPeriod,
       body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15000),
     });
     const json = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`Identus ${method} ${path}: HTTP ${r.status} ${json.detail || json.title || ""}`.trim());
+    if (!r.ok) {
+      const err = new Error(`Identus ${method} ${path}: HTTP ${r.status} ${json.detail || json.title || ""}`.trim());
+      err.status = r.status;
+      err.detail = String(json.detail || json.title || "");
+      throw err;
+    }
     return json;
   }
   return {
@@ -132,8 +137,18 @@ function identusIssuer({ agentUrl, apiKey, issuingDID, schemaId, validityPeriod,
       });
       return { recordId: rec.recordId, invitationUrl: rec.invitation?.invitationUrl || null };
     },
+    // A record whose issuance never finished (the holder refused it, or the
+    // request failed) has no status-list entry, so the agent answers 404
+    // "Status List Not Found". There is no credential to revoke; treat it as
+    // done so the person can be issued a fresh one instead of being stuck.
     async revoke(recordId) {
-      await call("PATCH", `/credential-status/revoke-credential/${encodeURIComponent(recordId)}`);
+      try {
+        await call("PATCH", `/credential-status/revoke-credential/${encodeURIComponent(recordId)}`);
+        return true;
+      } catch (e) {
+        if (e.status === 404 && /status list not found/i.test(e.detail)) return false;
+        throw e;
+      }
     },
   };
 }
