@@ -26,6 +26,7 @@
 
 const crypto = require("node:crypto");
 const { enrollmentDigest } = require("./twoListRoutes.cjs");
+const { createTenantPolls, openScopeMessage, TenantPollError } = require("./tenantPolls.cjs");
 
 const GRANT_CONTRACT = "shyware-grant-v1";
 const GRANT_TTL_S = 10 * 60;
@@ -43,13 +44,6 @@ const domainDigest = (domain, payload) => crypto.createHash("sha256").update(dom
 const pubHex = (key) => crypto.createPublicKey(key).export({ format: "der", type: "spki" }).subarray(12).toString("hex");
 const edKey = (hex) => crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(hex, "hex")]), format: "der", type: "spki" });
 const sigBytes = (v) => Buffer.from(String(v || ""), /^[0-9a-f]{128}$/.test(String(v || "")) ? "hex" : "base64");
-
-/** The core's open-scope message (embodiments/shyware/app OpenScopeMessage). */
-// protocol is the envelope's protocol name ("shyvoting"), not the URL's core
-// name ("voting"): the chain binds the signature to the envelope it routes.
-function openScopeMessage(tenant, protocol, dataJSON) {
-  return Buffer.from(`shyware-open-scope:v1:${tenant}:${protocol}:` + crypto.createHash("sha256").update(dataJSON).digest("hex"));
-}
 
 /** What the device signs to ask which of its person's ballots to recover. */
 const recoveryTargetMessage = (scope, identityHash, timestamp) => `shyware-recovery-target:v1:${scope}:${identityHash}:${timestamp}`;
@@ -101,6 +95,7 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
   if (ra && pubHex(ra) === pubHex(authority)) throw new Error("createTenantGovernance: the RA key must differ from the tenant authority key (Claim 56)");
   const enclaveKey = edKey(enclavePubKeyHex);
   const root = apiBase.replace(/\/$/, "") + "/v1";
+  const polls = createTenantPolls({ tenant, authorityKey: authority, apiBase, fetchImpl, now });
   const T = { proposals: `${table}_proposals`, linkage: `${table}_ra_linkage` };
 
   let ready;
@@ -142,17 +137,16 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     if (preset.weighted && votingMethod === "ranked") refuse(400, "Ranked proposals can't be weighted", "invalid_proposal");
     const duration = Math.min(Math.max(Number(durationSeconds) || 0, 300), 365 * 24 * 3600);
     await ensure();
-    const pollId = `${orgId}-${crypto.randomBytes(5).toString("hex")}`;
-    const start = now() + 15;
-    const data = { scoping_id: pollId, ...(displayName ? { display_name: String(displayName).slice(0, 240) } : {}), question: q, options: opts,
-      voting_method: votingMethod, start_time: start, end_time: start + duration, ...(preset.weighted ? { weighted: true } : {}) };
-    const dataJSON = JSON.stringify(data);
-    const signature = crypto.sign(null, openScopeMessage(tenant, "shyvoting", dataJSON), authority).toString("base64");
-    const { status, body } = await ledger(`/${tenant}/voting/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: `{"type":1,"signature":${JSON.stringify(signature)},"data":${dataJSON}}` });
-    if (status !== 200 || !body.ok) refuse(status === 422 ? 422 : 503, body.error || "The ledger refused the proposal", "ledger_refused");
-    await db.query(`INSERT INTO ${T.proposals} (tenant, poll_id, org_id, created_at) VALUES ($1, $2, $3, $4)`, [tenant, pollId, orgId, now()]);
-    return { poll_id: pollId, scope: `${tenant}/voting/${pollId}`, start_time: start, end_time: start + duration, weighted: !!preset.weighted, height: body.height };
+    let opened;
+    try {
+      opened = await polls.open({ pollId: `${orgId}-${crypto.randomBytes(5).toString("hex")}`, question: q, options: opts, votingMethod,
+        durationSeconds: duration, displayName, weighted: !!preset.weighted });
+    } catch (e) {
+      if (e instanceof TenantPollError) refuse(e.status, e.code === "ledger_refused" && e.message === "The ledger refused the poll" ? "The ledger refused the proposal" : e.message, e.code);
+      throw e;
+    }
+    await db.query(`INSERT INTO ${T.proposals} (tenant, poll_id, org_id, created_at) VALUES ($1, $2, $3, $4)`, [tenant, opened.poll_id, orgId, now()]);
+    return opened;
   }
 
   async function listProposals(uid, orgId) {

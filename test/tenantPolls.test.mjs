@@ -1,0 +1,35 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const { createTenantPolls, openScopeMessage } = require("../adapters/server/tenantPolls.cjs");
+
+test("a tenant poll is signed by the tenant authority over the exact JSON the chain receives", async () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  let url, sent;
+  const fetchImpl = async (u, init) => { url = u; sent = init.body; return new Response(JSON.stringify({ ok: true, height: "40" }), { status: 200 }); };
+  const polls = createTenantPolls({ tenant: "seda-haqq", authorityKey: privateKey, apiBase: "http://ledger", fetchImpl, now: () => 1000 });
+  const out = await polls.open({ pollId: "p1", question: "Who?", options: ["A", "B"], durationSeconds: 3600 });
+  assert.equal(url, "http://ledger/v1/seda-haqq/voting/tx");
+  const tx = JSON.parse(sent);
+  assert.equal(tx.type, 1);
+  const dataJSON = sent.slice(sent.indexOf(',"data":') + 8, -1);
+  assert.deepEqual(JSON.parse(dataJSON), tx.data);
+  assert.ok(crypto.verify(null, openScopeMessage("seda-haqq", "shyvoting", dataJSON), publicKey, Buffer.from(tx.signature, "base64")));
+  assert.ok(!crypto.verify(null, openScopeMessage("bigglom", "shyvoting", dataJSON), publicKey, Buffer.from(tx.signature, "base64")), "bound to the tenant");
+  assert.deepEqual(out, { poll_id: "p1", scope: "seda-haqq/voting/p1", start_time: 1015, end_time: 4615, weighted: false, height: "40" });
+});
+
+test("bad polls are refused before anything is signed, and a ledger refusal is reported", async () => {
+  const { privateKey } = crypto.generateKeyPairSync("ed25519");
+  let calls = 0;
+  const polls = createTenantPolls({ tenant: "t", authorityKey: privateKey, fetchImpl: async () => { calls++; return new Response(JSON.stringify({ ok: false, error: "nope" }), { status: 422 }); } });
+  for (const bad of [{ question: "", options: ["a", "b"] }, { question: "q", options: ["a"] }, { question: "q", options: ["a", "a"] },
+    { question: "q", options: ["a", "b"], votingMethod: "borda" }, { question: "q", options: ["a", "b"], votingMethod: "ranked", weighted: true }]) {
+    await assert.rejects(polls.open(bad), (e) => e.status === 400);
+  }
+  assert.equal(calls, 0);
+  await assert.rejects(polls.open({ question: "q", options: ["a", "b"] }), (e) => e.status === 422 && e.message === "nope");
+});

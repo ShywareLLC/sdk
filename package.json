@@ -58,6 +58,10 @@
       "require": "./adapters/server/ohttpGateway.cjs",
       "default": "./adapters/server/ohttpGateway.cjs"
     },
+    "./adapters/server/tenantPolls": {
+      "require": "./adapters/server/tenantPolls.cjs",
+      "default": "./adapters/server/tenantPolls.cjs"
+    },
     "./adapters/server/twoListRoutes": {
       "require": "./adapters/server/twoListRoutes.cjs",
       "default": "./adapters/server/twoListRoutes.cjs"
