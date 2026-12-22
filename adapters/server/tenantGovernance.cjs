@@ -45,6 +45,8 @@ const edKey = (hex) => crypto.createPublicKey({ key: Buffer.concat([Buffer.from(
 const sigBytes = (v) => Buffer.from(String(v || ""), /^[0-9a-f]{128}$/.test(String(v || "")) ? "hex" : "base64");
 
 /** The core's open-scope message (embodiments/shyware/app OpenScopeMessage). */
+// protocol is the envelope's protocol name ("shyvoting"), not the URL's core
+// name ("voting"): the chain binds the signature to the envelope it routes.
 function openScopeMessage(tenant, protocol, dataJSON) {
   return Buffer.from(`shyware-open-scope:v1:${tenant}:${protocol}:` + crypto.createHash("sha256").update(dataJSON).digest("hex"));
 }
@@ -145,7 +147,7 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     const data = { scoping_id: pollId, ...(displayName ? { display_name: String(displayName).slice(0, 240) } : {}), question: q, options: opts,
       voting_method: votingMethod, start_time: start, end_time: start + duration, ...(preset.weighted ? { weighted: true } : {}) };
     const dataJSON = JSON.stringify(data);
-    const signature = crypto.sign(null, openScopeMessage(tenant, "voting", dataJSON), authority).toString("base64");
+    const signature = crypto.sign(null, openScopeMessage(tenant, "shyvoting", dataJSON), authority).toString("base64");
     const { status, body } = await ledger(`/${tenant}/voting/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
       body: `{"type":1,"signature":${JSON.stringify(signature)},"data":${dataJSON}}` });
     if (status !== 200 || !body.ok) refuse(status === 422 ? 422 : 503, body.error || "The ledger refused the proposal", "ledger_refused");

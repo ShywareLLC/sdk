@@ -87,7 +87,7 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   assert.equal(tx.type, 1);
   assert.equal(tx.data.weighted, true);
   const dataJSON = posted.slice(posted.indexOf(',"data":') + 8, -1);
-  assert.ok(crypto.verify(null, openScopeMessage("bigglom", "voting", dataJSON), authority.publicKey, Buffer.from(tx.signature, "base64")));
+  assert.ok(crypto.verify(null, openScopeMessage("bigglom", "shyvoting", dataJSON), authority.publicKey, Buffer.from(tx.signature, "base64")));
 
   const holder = "ab".repeat(32);
   const g = await gov.grant("carol", o.org_id, p.poll_id, { holderRef: holder });
