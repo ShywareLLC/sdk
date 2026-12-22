@@ -11,19 +11,11 @@
 //
 // Run with:  npm test   (from this directory; run `npm install` here first)
 //
-// Node resolution note: ../ethereum.js dynamically imports 'ethers' from its
-// OWN location (adapters/ledger/), so 'ethers' must be resolvable from an
-// ancestor of that path — exactly the shape a real consumer gets for free
-// (ethers installed at the consumer app's root, with @shyware/sdk nested
-// under its node_modules). In this bare dev checkout there is no such
-// ancestor install, so 'ethers' installed only under
-// adapters/ledger/ethereum/node_modules (a *sibling* of ethereum.js, not an
-// ancestor) is NOT sufficient on its own — Node's resolver never looks into
-// sibling/child directories. To run this file standalone, either install
-// ethers at ShywareLLC/sdk/ (or higher) as well, or temporarily mirror
-// adapters/ledger/ethereum/node_modules/{ethers,@noble,@adraffy,aes-js,tslib,ws}
-// into adapters/ledger/node_modules/ before running, then remove it — do not
-// commit that directory.
+// Node resolution note: ../ethereum.js would import 'ethers' from its own
+// location (adapters/ledger/), where this dev checkout has no install, so
+// each EthereumLedgerInterface here is given this directory's ethers through
+// the constructor's `ethers` option. A real consumer installs ethers at its
+// app root and needs neither.
 
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -123,6 +115,7 @@ after(async () => {
 
 test('submitTwoListWrite succeeds and returns countMatch shape', async () => {
   const ledger = new EthereumLedgerInterface({
+    ethers,
     rpcUrl: RPC_URL,
     contractAddress,
     privateKey: devKeys[1],
@@ -149,6 +142,7 @@ test('submitTwoListWrite succeeds and returns countMatch shape', async () => {
 
 test('replay protection: same submissionId in same scope reverts', async () => {
   const ledger = new EthereumLedgerInterface({
+    ethers,
     rpcUrl: RPC_URL,
     contractAddress,
     privateKey: devKeys[2],
@@ -177,6 +171,7 @@ test('replay protection: same submissionId in same scope reverts', async () => {
 
 test('sybil resistance: same identityHash in same scope reverts', async () => {
   const ledger = new EthereumLedgerInterface({
+    ethers,
     rpcUrl: RPC_URL,
     contractAddress,
     privateKey: devKeys[3],
@@ -205,6 +200,7 @@ test('sybil resistance: same identityHash in same scope reverts', async () => {
 
 test('join-key rejection predicate: sha256(submissionId) == identityHash reverts', async () => {
   const ledger = new EthereumLedgerInterface({
+    ethers,
     rpcUrl: RPC_URL,
     contractAddress,
     privateKey: devKeys[4],
@@ -231,6 +227,7 @@ test('join-key rejection predicate: sha256(submissionId) == identityHash reverts
 
 test('rescindTwoListWrite removes the record and decrements count', async () => {
   const ledger = new EthereumLedgerInterface({
+    ethers,
     rpcUrl: RPC_URL,
     contractAddress,
     privateKey: devKeys[5],

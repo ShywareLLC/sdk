@@ -23,6 +23,8 @@ import { LedgerInterface } from './interface.js';
  * already hold an ethers Provider/Signer — e.g. a browser wallet):
  *   { provider }  — an ethers.Provider; used for read-only calls
  *   { signer }    — an ethers.Signer; used for all state-changing calls
+ *   { ethers }    — the ethers v6 module itself, for callers whose ethers is
+ *                   not resolvable from this file (bundlers, sibling installs)
  *
  * Peer dependency (optional — loaded via dynamic import so it is not a hard
  * dependency of @shyware/sdk itself): ethers ^6
@@ -66,6 +68,7 @@ export class EthereumLedgerInterface extends LedgerInterface {
     provider = null,
     signer   = null,
     tracer   = null,
+    ethers   = null,
   } = {}) {
     super();
     if (!contractAddress) throw new Error('ETHEREUM_CONTRACT_ADDRESS is required (or pass contractAddress)');
@@ -76,6 +79,7 @@ export class EthereumLedgerInterface extends LedgerInterface {
     this._providerOverride = provider;
     this._signerOverride = signer;
     this._tracer = tracer;
+    this._ethersOverride = ethers;
     this._ethers = null;
     this._provider = null;
     this._signer = null;
@@ -91,7 +95,7 @@ export class EthereumLedgerInterface extends LedgerInterface {
 
   async _getContract() {
     if (this._contract) return this._contract;
-    const { ethers } = await import('ethers');
+    const ethers = this._ethersOverride || (await import('ethers')).ethers;
     this._ethers = ethers;
     this._provider = this._providerOverride || new ethers.JsonRpcProvider(this._cfg.rpcUrl);
     // Wrapped in ethers' NonceManager so back-to-back writes from the same

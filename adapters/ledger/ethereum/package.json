@@ -3,13 +3,13 @@
   "version": "0.0.0",
   "private": true,
   "description": "Dev-only Hardhat project for compiling ShywareTwoList.sol and end-to-end testing ../ethereum.js (EthereumLedgerInterface). Not part of the published @shyware/sdk package.",
-  "type": "commonjs",
+  "type": "module",
   "scripts": {
     "compile": "hardhat compile",
     "test": "node --test test/ethereum.e2e.test.mjs"
   },
   "devDependencies": {
     "ethers": "^6.18.0",
-    "hardhat": "^2.30.0"
+    "hardhat": "^3.25.0"
   }
 }
