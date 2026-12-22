@@ -11,7 +11,7 @@ import { CoverTrafficDispatcher, DISPATCH_BYTES } from "../../adapters/ledger/co
 import { createIdentityResolver } from "../../protocol/identity/identityClient.js";
 import { enrollDeviceSecret as sharedEnrollDeviceSecret, attestScope } from "../utilities/enrollment.js";
 
-export { createBrowserKey, openDelegatedCredential, sealDelegatedCredential, encodeApprovalQr, parseApprovalQr, delegationReceipt } from "./browserDelegation.js";
+export { createBrowserKey, openDelegatedCredential, sealDelegatedCredential, encodeApprovalQr, parseApprovalQr, delegationReceipt, browserKeyCommitment } from "./browserDelegation.js";
 
 export const SUBMISSION_MANIFEST_CONTRACT_VERSION = "shyvoting-v1"; // For compatibility, but protocol is general
 export const VOTING_MANIFEST_CONTRACT_VERSION = "shyvoting-v1";
@@ -1170,7 +1170,9 @@ export function createVotingClient({
     // The browser's key never goes to the relay: the browser shows it in its
     // QR code (encodeApprovalQr) and the phone seals its delegated credential
     // to it; status then carries the sealed credential as `credential`.
-    openWebSession: () => post("/web-sessions", {}),
+    // browserKeyXWing: a v2 browser key's publicKey (createBrowserKey({postQuantum: true})),
+    // which the relay carries to the phone; the QR code carries its commitment.
+    openWebSession: ({ browserKeyXWing } = {}) => post("/web-sessions", browserKeyXWing ? { browser_key_xwing: browserKeyXWing } : {}),
     // The browser's proof that it opened the credential (delegationReceipt),
     // which the approving phone checks.
     webSessionReceipt: ({ id, secret, receipt }) => post("/web-sessions/receipt", { session_id: id, secret, receipt }),
