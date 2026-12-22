@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 
-import { buildEnvelope, createDeviceKey, deviceMessage, enrollWithWallet, ownerHash, scopeString, submissionId, walletEnrollmentMessage } from "../clients/utilities/twoListClient.js";
+import { buildEnvelope, createDeviceKey, deviceMessage, enrollWithWallet, walletHolderRef, ownerHash, scopeString, submissionId, walletEnrollmentMessage } from "../clients/utilities/twoListClient.js";
 
 const require = createRequire(import.meta.url);
 const { mountTwoListRoutes } = require("../adapters/server/twoListRoutes.cjs");
@@ -55,6 +55,24 @@ test("wallet enrollment sends the wallet's signature over the enclave's message"
   assert.equal(sent.url, "https://gate.test/enroll/wallet");
   assert.equal(sent.body.wallet_sig, "sig:" + walletEnrollmentMessage("keybox/store/vault-1", "33".repeat(32), 1_700_000_000));
   assert.equal(sent.body.issued_at, 1_700_000_000);
+});
+
+test("a wallet poll enrollment carries the tenant's grant and returns the weight it binds; refusals keep their code", async () => {
+  const sent = [];
+  const reply = (status, body) => async (url, init) => { sent.push({ url, body: JSON.parse(init.body) }); return { ok: status === 200, status, json: async () => body }; };
+  const base = { gateBase: "https://gate.test", ledger: "community", devicePubHex: "33".repeat(32), address: "0x" + "ab".repeat(20), personalSign: async (m) => "sig:" + m, now: () => 1_700_000_000_000 };
+  const grant = { payload: { contract: "shyware-grant-v1", scope: "dao/voting/p1", weight: 40 }, authority_key: "44".repeat(32), signature: "55".repeat(64) };
+
+  const got = await enrollWithWallet({ ...base, scope: "dao/voting/p1", grant, fetchImpl: reply(200, { ...enrollment, weight: 40 }) });
+  assert.deepEqual(got, { ...enrollment, weight: 40 });
+  assert.deepEqual(sent[0].body.grant, grant);
+
+  await assert.rejects(enrollWithWallet({ ...base, scope: "dao/voting/p1", fetchImpl: reply(403, { error: "This poll needs a grant from the tenant", code: "grant_refused" }) }),
+    (e) => e.code === "grant_refused" && e.status === 403);
+
+  assert.equal(await walletHolderRef({ ...base, tenant: "dao", fetchImpl: reply(200, enrollment) }), enrollment.identity_hash);
+  assert.equal(sent.at(-1).body.scope, "dao/recovery/holder");
+  assert.equal(sent.at(-1).body.grant, undefined);
 });
 
 function fakeApp() {

@@ -20,7 +20,7 @@
 // supersedes it (old_submission_id), "withdraw" removes it and its identity.
 
 // Enrollment (wallet, Didit) is shared with every core: enrollment.js.
-export { walletEnrollmentMessage, enrollWithWallet, createEnrollmentCommitment, enrollDeviceSecret, attestScope } from "./enrollment.js";
+export { walletEnrollmentMessage, enrollWithWallet, walletHolderRef, createEnrollmentCommitment, enrollDeviceSecret, attestScope } from "./enrollment.js";
 
 const encoder = new TextEncoder();
 

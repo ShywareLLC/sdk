@@ -110,16 +110,33 @@ export function walletEnrollmentMessage(scope, devicePubHex, issuedAt) {
 /**
  * personalSign: async (message) => "0x..." EIP-191 signature (the browser
  * wallet's personal_sign). Only for tenants whose on-chain manifest names the
- * wallet provider. Returns { identity_hash, idv_attestation_sig (base64) }.
+ * wallet provider. Returns { identity_hash, idv_attestation_sig (base64) },
+ * plus `weight` on a weighted poll.
+ *
+ * Polls follow the Identus tenant flow (checkPresentation): pass the `grant`
+ * the tenant's server signed for this poll (tenantGovernance grant, to your
+ * walletHolderRef); a weighted poll's enrollment binds the grant's weight.
+ * Errors carry `.code` (scope_refused, grant_refused, grant_not_yours).
  */
-export async function enrollWithWallet({ gateBase, ledger, scope, devicePubHex, address, personalSign, now = Date.now, fetchImpl }) {
+export async function enrollWithWallet({ gateBase, ledger, scope, devicePubHex, address, personalSign, grant, now = Date.now, fetchImpl }) {
   if (!HEX32.test(devicePubHex || "")) throw new Error("devicePubHex must be 32-byte hex");
   if (!/^0x[0-9a-fA-F]{40}$/.test(address || "")) throw new Error("address must be a 0x wallet address");
   const issuedAt = Math.floor(now() / 1000);
   const walletSig = await personalSign(walletEnrollmentMessage(scope, devicePubHex, issuedAt));
   const body = await enclavePost(gateBase, "/enroll/wallet", {
-    ledger, scope, device_pub_key: devicePubHex, wallet_address: address, wallet_sig: walletSig, issued_at: issuedAt,
-  }, fetchImpl).catch((e) => { throw new Error(e.message || "wallet enrollment refused"); });
+    ledger, scope, device_pub_key: devicePubHex, wallet_address: address, wallet_sig: walletSig, issued_at: issuedAt, ...(grant ? { grant } : {}),
+  }, fetchImpl);
   if (!HEX32.test(body.identity_hash || "") || typeof body.idv_attestation_sig !== "string") throw new Error("unexpected enrollment response");
-  return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig };
+  return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig, ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}) };
+}
+
+/**
+ * The holder_ref a tenant's grant names for this wallet: its identity for
+ * "<tenant>/recovery/holder" (as an Identus credential's holder_ref is). Send
+ * it to the tenant's grant endpoint; the enclave refuses a grant naming any
+ * other holder. One wallet signature.
+ */
+export async function walletHolderRef({ gateBase, ledger, tenant, devicePubHex, address, personalSign, now, fetchImpl }) {
+  const { identity_hash } = await enrollWithWallet({ gateBase, ledger, scope: `${tenant}/recovery/holder`, devicePubHex, address, personalSign, now, fetchImpl });
+  return identity_hash;
 }
