@@ -21,7 +21,7 @@ No join key between List 1 and List 2 is ever written to canonical state. The re
 | `@shyware/sdk/clients/wire` | `shywire-v1` | Private value transfer |
 | `@shyware/sdk/clients/custody` | `shycustody-v1` | Commodity custody |
 | `@shyware/sdk/clients/contracts` | `shycontracts-v1` | Revenue financing |
-| `@shyware/sdk/clients/shares` | `shyshares-v1` | DAO governance |
+| `@shyware/sdk/clients/shares` | `shyshares-v1` | Manifest check only (REST client retired; DAO governance uses `createOrgClient`, see governance docs) |
 | `@shyware/sdk/clients/chat` | `shychat-v1` | Private messaging |
 | `@shyware/sdk/clients/store` | `shystore-v1` | Credential vault / EHR |
 | `@shyware/sdk/clients/browser` | `shybrowser-v1` | Anonymous analytics |
