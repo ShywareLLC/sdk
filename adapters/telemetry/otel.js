@@ -32,12 +32,17 @@ export class OtelTelemetryInterface extends TelemetryInterface {
     if (this._tracer) return;
     const { NodeSDK }                      = await import('@opentelemetry/sdk-node');
     const { OTLPTraceExporter }            = await import('@opentelemetry/exporter-trace-otlp-grpc');
-    const { Resource }                     = await import('@opentelemetry/resources');
-    const { SEMRESATTRS_SERVICE_NAME }     = await import('@opentelemetry/semantic-conventions');
+    const resources                        = await import('@opentelemetry/resources');
     const { trace }                        = await import('@opentelemetry/api');
+    // resources 2.x replaced `new Resource(...)` with resourceFromAttributes();
+    // accept either so consumers on 1.x keep working.
+    const attrs = { 'service.name': this._serviceName };
+    const resource = typeof resources.resourceFromAttributes === 'function'
+      ? resources.resourceFromAttributes(attrs)
+      : new resources.Resource(attrs);
 
     this._sdk = new NodeSDK({
-      resource: new Resource({ [SEMRESATTRS_SERVICE_NAME]: this._serviceName }),
+      resource,
       traceExporter: new OTLPTraceExporter({ url: this._endpoint }),
       instrumentations: [],
     });

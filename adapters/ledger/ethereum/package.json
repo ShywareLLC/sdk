@@ -9,7 +9,7 @@
     "test": "node --test test/ethereum.e2e.test.mjs"
   },
   "devDependencies": {
-    "ethers": "^6.17.0",
-    "hardhat": "^2.29.1"
+    "ethers": "^6.18.0",
+    "hardhat": "^2.30.0"
   }
 }
