@@ -112,6 +112,9 @@ function sqlRecords(db, table = "credential_recovery_records") {
  * @param {number}[o.validityPeriod] seconds
  * @param {string}[o.goal]         shown by the holder's wallet
  */
+// The agent's 404 for a record that never issued a credential, in both of its wordings.
+const NEVER_ISSUED = /status list not found|no credential status record/i;
+
 function identusIssuer({ agentUrl, apiKey, issuingDID, schemaId, validityPeriod, goal, fetchImpl = globalThis.fetch } = {}) {
   if (!agentUrl || !apiKey || !issuingDID) throw new Error("identusIssuer: agentUrl, apiKey and issuingDID are required");
   const base = agentUrl.replace(/\/$/, "");
@@ -146,7 +149,7 @@ function identusIssuer({ agentUrl, apiKey, issuingDID, schemaId, validityPeriod,
         await call("PATCH", `/credential-status/revoke-credential/${encodeURIComponent(recordId)}`);
         return true;
       } catch (e) {
-        if (e.status === 404 && /status list not found/i.test(e.detail)) return false;
+        if (e.status === 404 && NEVER_ISSUED.test(e.detail)) return false;
         throw e;
       }
     },
@@ -197,7 +200,10 @@ function mountCredentialRecovery(app, o) {
     locks.set(ih, run);
     try {
       res.json(await run);
-    } catch {
+    } catch (e) {
+      // The cause goes to the operator's log, never to the client. It names
+      // agent paths and record ids, not the person.
+      console.error(`credentialRecovery ${req.path}: ${e?.message || e}`);
       res.status(502).json({ error: "issuer unavailable" });
     } finally {
       if (locks.get(ih) === run) locks.delete(ih);
@@ -226,7 +232,10 @@ function mountCredentialRecovery(app, o) {
     locks.set(ih, run);
     try {
       res.json(await run);
-    } catch {
+    } catch (e) {
+      // The cause goes to the operator's log, never to the client. It names
+      // agent paths and record ids, not the person.
+      console.error(`credentialRecovery ${req.path}: ${e?.message || e}`);
       res.status(502).json({ error: "issuer unavailable" });
     } finally {
       if (locks.get(ih) === run) locks.delete(ih);

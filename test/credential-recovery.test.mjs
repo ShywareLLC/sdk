@@ -142,6 +142,9 @@ test("identusIssuer.revoke treats a never-issued record as nothing to revoke", a
     : new Response(JSON.stringify({ status: 404, detail: "Credential record not found" }), { status: 404 });
   const issuer = identusIssuer({ agentUrl: "http://agent", apiKey: "k", issuingDID: "did:prism:abc", fetchImpl });
   assert.equal(await issuer.revoke("never"), false);
+  const issuer2 = identusIssuer({ agentUrl: "http://agent", apiKey: "k", issuingDID: "did:prism:abc", fetchImpl: async () =>
+    new Response(JSON.stringify({ status: 404, detail: "There is no credential status record matching the provided issue credential record identifier: id=x" }), { status: 404 }) });
+  assert.equal(await issuer2.revoke("x"), false);
   await assert.rejects(issuer.revoke("other"), /HTTP 404/);
 });
 
