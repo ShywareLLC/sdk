@@ -105,6 +105,24 @@ wallet/identus/didit) and has no HTTP knowledge of any specific provider.
 
 Full documentation: [docs.shyware.fyi](https://docs.shyware.fyi)
 
+### Organizations, roles and proposals on a shared ledger
+
+Users create organizations inside a tenant and invite each other; there is always an author, and
+admins manage members, roles and (on weighted presets) weights. Proposals are the tenant's own polls,
+opened with its `governance.authority_keys` key; ballots go through the admission gate like Thumbprint's.
+
+- `@shyware/sdk/adapters/server/orgRoles`: `createOrgRoles({db, tenant})`, `mountOrgRoutes(app, {orgs, uidOf})`.
+  Contract presets as data: `shares` (weighted votes) and `rbf` (lender / borrower / remittance approver).
+- `@shyware/sdk/adapters/server/tenantGovernance`: `createTenantGovernance({db, tenant, orgs, authorityKey,
+  reconcileKey, enclavePubKeyHex})` opens proposals, signs grants, keeps the RA linkage and co-signs recovery;
+  `mountGovernanceRoutes(app, {gov, uidOf})`. The RA key must differ from the authority key.
+- `mountTwoListRoutes(app, {core: "voting", prefix: "/api/ledger/voting", onQueued: gov.onQueued, ...})`.
+- Device: `@shyware/sdk/clients/tenantBallot` (`buildBallot`, `createOrgClient`, `recoverAndChangeVote`).
+
+An erase doesn't disenroll a ballot: it stays counted, and after verifying again the person changes it
+through a recovery update (enclave identity half + tenant RA half). A weighted ballot's weight is
+public; keep weights coarse so a rare weight doesn't single out a member.
+
 ## License
 
 Evaluation use only. Production deployment requires a Commercial License.

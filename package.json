@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.25",
+  "version": "0.13.26",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -58,6 +58,14 @@
       "require": "./adapters/server/twoListRoutes.cjs",
       "default": "./adapters/server/twoListRoutes.cjs"
     },
+    "./adapters/server/orgRoles": {
+      "require": "./adapters/server/orgRoles.cjs",
+      "default": "./adapters/server/orgRoles.cjs"
+    },
+    "./adapters/server/tenantGovernance": {
+      "require": "./adapters/server/tenantGovernance.cjs",
+      "default": "./adapters/server/tenantGovernance.cjs"
+    },
     "./adapters/server/utils": {
       "require": "./adapters/server/utils.cjs",
       "default": "./adapters/server/utils.cjs"
@@ -86,6 +94,7 @@
     "./clients/contracts": "./clients/embodiments/contractsClient.js",
     "./clients/store": "./clients/embodiments/storeClient.js",
     "./clients/twoList": "./clients/utilities/twoListClient.js",
+    "./clients/tenantBallot": "./clients/utilities/tenantBallot.js",
     "./clients/enrollment": "./clients/utilities/enrollment.js",
     "./clients/credentialRecovery": "./clients/utilities/credentialRecovery.js",
     "./clients/identusPresentation": "./clients/utilities/identusPresentation.js",

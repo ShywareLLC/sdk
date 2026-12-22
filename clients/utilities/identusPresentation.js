@@ -15,8 +15,11 @@
 // identity_hash is the person's Didit one for the full scope, so it is the
 // same on every device.
 //
-// Scopes: "tenant/voting/<poll_id>" (the chain checks signed_scope = poll_id)
-// or "tenant/store/<id>" (signed_scope is the full scope).
+// Scopes: "tenant/voting/<poll_id>" or "tenant/store/<id>"; signed_scope is
+// the full scope for both. On a tenant whose manifest names
+// governance.authority_keys, a poll also needs a grant from that authority
+// (tenantBallot.js fetchGrant); on a weighted poll the enrollment binds the
+// grant's weight: sha256(device_pub || scope || identity_hash || ":weight:" || w).
 
 import { deviceProof, enclavePost, hexToBase64 } from "./enrollment.js";
 
@@ -41,12 +44,12 @@ export async function requestPresentation({ gateBase, ledger, scope, devicePubHe
  *   holder_mismatch, no_credential, revoked, expired.
  * @param {object} o.device  the Didit device credential (enrollDeviceSecret), enrolled for this tenant
  */
-export async function checkPresentation({ gateBase, ledger, scope, device, devicePubHex, presentationId, fetchImpl = globalThis.fetch }) {
+export async function checkPresentation({ gateBase, ledger, scope, device, devicePubHex, presentationId, grant, fetchImpl = globalThis.fetch }) {
   if (!gateBase) throw new Error("the enrollment authority's URL is not configured");
   const proof = await deviceProof({ device, devicePubHex, scope });
   const res = await fetchImpl(`${gateBase.replace(/\/$/, "")}/identus/attest`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ledger, scope, voter_pub_key: devicePubHex, presentation_id: presentationId, ...proof }),
+    body: JSON.stringify({ ledger, scope, voter_pub_key: devicePubHex, presentation_id: presentationId, ...proof, ...(grant ? { grant } : {}) }),
   });
   const body = await res.json().catch(() => ({}));
   if (res.status === 202) return null;
@@ -61,6 +64,7 @@ export async function checkPresentation({ gateBase, ledger, scope, device, devic
     idv_attestation_sig: hexToBase64(body.idv_attestation_sig),
     idvAttestationSigHex: body.idv_attestation_sig,
     signed_scope: body.signed_scope,
+    ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}),
   };
 }
 
