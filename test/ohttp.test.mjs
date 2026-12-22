@@ -116,3 +116,26 @@ test("the gateway serves only the routes it is given", async () => {
   assert.equal(route({ authority: "other.example", path: "/" }, {}), null);
   assert.throws(() => server.installOhttpGateway({ post() {} }, { keys: [{ keyId: 1 }] }), /route/);
 });
+
+test("mountEnclaveRelay forwards ciphertext to the enclave's /ohttp and back", async () => {
+  const { mountEnclaveRelay } = require("../adapters/server/ohttpGateway.cjs");
+  const routes = {};
+  const app = { post: (path, ...handlers) => { routes[path] = handlers.at(-1); } };
+  const express = { raw: () => (_q, _s, next) => next() };
+  const seen = [];
+  const fetchImpl = async (url, init) => { seen.push({ url, body: init.body }); return new Response(Buffer.from("sealed-reply"), { status: 200, headers: { "content-type": "message/ohttp-res" } }); };
+  assert.throws(() => mountEnclaveRelay(app, { enclaveBase: "http://enclave", express }), /https/);
+  mountEnclaveRelay(app, { enclaveBase: "https://enclave.example:8443/", express, limiter: (_q, _s, n) => n(), fetchImpl });
+  const reply = () => { const r = { headers: {}, set(k, v) { r.headers[k] = v; return r; }, status(c) { r.code = c; return r; }, type(t) { r.ctype = t; return r; }, send(b) { r.body = b; return r; } }; return r; };
+  const short = reply(); await routes["/api/enclave/ohttp"]({ body: Buffer.alloc(10) }, short);
+  assert.equal(short.code, 400);
+  assert.equal(seen.length, 0);
+  const ok = reply(); const body = Buffer.alloc(80, 7);
+  await routes["/api/enclave/ohttp"]({ body }, ok);
+  assert.equal(seen[0].url, "https://enclave.example:8443/ohttp");
+  assert.deepEqual(seen[0].body, body);
+  assert.equal(ok.code, 200);
+  assert.equal(ok.ctype, "message/ohttp-res");
+  assert.equal(String(ok.body), "sealed-reply");
+  assert.equal(ok.headers["Cache-Control"], "no-store");
+});

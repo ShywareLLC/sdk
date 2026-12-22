@@ -331,6 +331,29 @@ function installOhttpGateway(app, {keys, express, limiter, route, log = (m) => c
 }
 
 /**
+ * POST <path>: relays a request the browser sealed to the IDV enclave's own
+ * key (identity.attestation_service_ohttp_key_configs_hex) to the enclave's
+ * /ohttp, as Thumbprint's server does. Browsers can't reach the enclave across
+ * origins; this server forwards ciphertext only and can't read either way.
+ * enclaveBase: identity.attestation_service_base_url.
+ */
+function mountEnclaveRelay(app, {enclaveBase, express, limiter, path = "/api/enclave/ohttp", fetchImpl = globalThis.fetch, log = (m) => console.warn(m)}) {
+  if (!/^https:\/\//.test(enclaveBase || "")) throw new Error("mountEnclaveRelay needs an https enclaveBase");
+  const target = enclaveBase.replace(/\/$/, "") + "/ohttp";
+  app.post(path, limiter, express.raw({type: "message/ohttp-req", limit: "64kb"}), async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    if (!Buffer.isBuffer(req.body) || req.body.length < 7 + 32 + 16) return res.status(400).type("text/plain").send("Bad encapsulated request");
+    try {
+      const relayed = await fetchImpl(target, {method: "POST", headers: {"Content-Type": "message/ohttp-req"}, body: req.body, signal: AbortSignal.timeout(30000)});
+      res.status(relayed.status).type(relayed.headers.get("content-type") || "message/ohttp-res").send(Buffer.from(await relayed.arrayBuffer()));
+    } catch (error) {
+      log(`enclave relay failed: ${error.message}`);
+      res.status(502).type("text/plain").send("The verification service is unreachable");
+    }
+  });
+}
+
+/**
  * OHTTP_KEYS: JSON [{"keyId": 1, "privateKey": "<base64 32-byte secret>", "kem": "x25519" | "xwing"}];
  * kem defaults to x25519 (an X-Wing private key is its 32-byte seed).
  */
@@ -345,5 +368,5 @@ function keysFromEnv(value = process.env.OHTTP_KEYS) {
   return keys;
 }
 
-module.exports = {installOhttpGateway, keysFromEnv, replay, localRoute, relayRoute, firstRoute, cloudflare, writeVarint, encodeRequest, decodeRequest, encodeResponse, decodeResponse, keyConfig, generateKeyPair,
+module.exports = {installOhttpGateway, mountEnclaveRelay, keysFromEnv, replay, localRoute, relayRoute, firstRoute, cloudflare, writeVarint, encodeRequest, decodeRequest, encodeResponse, decodeResponse, keyConfig, generateKeyPair,
   createGateway, encapsulate, parseKeyConfig, preferredConfig, SUITES};
