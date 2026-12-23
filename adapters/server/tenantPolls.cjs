@@ -84,7 +84,36 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
     return { poll_id: pollId, height: body.height };
   }
 
-  return { open, close };
+  /**
+   * Reopens a closed (or ended) poll: voting resumes. With `durationSeconds`
+   * it ends that long from now; without, it runs until close(). The last
+   * close's tally stays on the chain in the poll's tally history. Closing only
+   * pauses a poll; nothing is erased by a close.
+   */
+  async function reopen(pollId, { durationSeconds } = {}) {
+    if (!POLL_ID.test(pollId || "")) throw new TenantPollError(400, "Invalid poll id", "invalid_poll");
+    const duration = durationSeconds == null ? 0 : Number(durationSeconds);
+    if (!Number.isSafeInteger(duration) || duration < 0) throw new TenantPollError(400, "durationSeconds must be a whole number of seconds", "invalid_poll");
+    const end = duration ? now() + duration : 0;
+    const body = await send(13, JSON.stringify({ scoping_id: pollId, end_time: end }), "The ledger refused the reopen");
+    return { poll_id: pollId, end_time: end, height: body.height };
+  }
+
+  /**
+   * Deletes a poll with every record it has on the chain: ballots,
+   * participants, tallies and their history, all at once (never some of
+   * them). A tombstone remains, with no ballot or identity, and the id can't
+   * be reused. Off-chain records (the RA's linkage, the enclave's) must be
+   * erased with it: tenantGovernance.deleteProposal does its part, and the
+   * enclave erases its own when it sees the tombstone.
+   */
+  async function remove(pollId) {
+    if (!POLL_ID.test(pollId || "")) throw new TenantPollError(400, "Invalid poll id", "invalid_poll");
+    const body = await send(14, JSON.stringify({ scoping_id: pollId }), "The ledger refused the delete");
+    return { poll_id: pollId, deleted: true, height: body.height };
+  }
+
+  return { open, close, reopen, delete: remove };
 }
 
 module.exports = { createTenantPolls, openScopeMessage, TenantPollError };

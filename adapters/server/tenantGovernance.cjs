@@ -150,6 +150,40 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
 
   // Closes a proposal: an open-ended one, or a deadline one early. The
   // same members who may propose may close; the tenant authority signs.
+  async function reopenProposal(uid, orgId, pollId, { durationSeconds } = {}) {
+    await orgs.authorize(uid, orgId, "propose");
+    if ((await proposalOrg(pollId)) !== orgId) refuse(404, "No such proposal", "not_found");
+    try {
+      return await polls.reopen(pollId, { durationSeconds });
+    } catch (e) {
+      if (e instanceof TenantPollError) refuse(e.status, e.message, e.code);
+      throw e;
+    }
+  }
+
+  // Deletes a proposal and everything it has, on the chain and here (the RA's
+  // linkage), all or nothing. If the chain already shows it deleted (an
+  // earlier attempt that failed here), the off-chain part runs again.
+  async function deleteProposal(uid, orgId, pollId) {
+    await orgs.authorize(uid, orgId, "propose");
+    if ((await proposalOrg(pollId)) !== orgId) refuse(404, "No such proposal", "not_found");
+    let out;
+    try {
+      out = await polls.delete(pollId);
+    } catch (e) {
+      const { status, body } = await ledger(`/${tenant}/voting/query/poll/${encodeURIComponent(pollId)}`).catch(() => ({}));
+      if (!(status === 200 && body?.status === "deleted")) {
+        if (e instanceof TenantPollError) refuse(e.status, e.message, e.code);
+        throw e;
+      }
+      out = { poll_id: pollId, deleted: true };
+    }
+    await db.query(`DELETE FROM ${T.linkage} WHERE tenant = $1 AND scoping_id = $2`, [tenant, `${tenant}/voting/${pollId}`]);
+    await db.query(`DELETE FROM ${T.linkage} WHERE tenant = $1 AND scoping_id = $2`, [tenant, pollId]);
+    await db.query(`DELETE FROM ${T.proposals} WHERE tenant = $1 AND poll_id = $2`, [tenant, pollId]);
+    return out;
+  }
+
   async function closeProposal(uid, orgId, pollId) {
     await orgs.authorize(uid, orgId, "propose");
     if ((await proposalOrg(pollId)) !== orgId) refuse(404, "No such proposal", "not_found");
@@ -250,7 +284,7 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     return { reconciliation_signature: crypto.sign(null, domainDigest("shyvoting-reconcile-v1", payload), ra).toString("base64") };
   }
 
-  return { openProposal, closeProposal, listProposals, records, grant, onQueued, recoveryTarget, cosign, isProposal: async (id) => !!(await proposalOrg(id)),
+  return { openProposal, closeProposal, reopenProposal, deleteProposal, listProposals, records, grant, onQueued, recoveryTarget, cosign, isProposal: async (id) => !!(await proposalOrg(id)),
     authorityPubKeyHex: pubHex(authority), reconcilePubKeyHex: ra ? pubHex(ra) : null };
 }
 
@@ -282,6 +316,8 @@ function mountGovernanceRoutes(app, { gov, uidOf, prefix = "/api/orgs", ledgerPr
   app.post(`${prefix}/:orgId/proposals`, ...middleware, handle((req, uid) => gov.openProposal(uid, req.params.orgId, {
     question: b(req).question, options: b(req).options, votingMethod: b(req).voting_method, durationSeconds: b(req).duration_seconds, displayName: b(req).display_name })));
   app.post(`${prefix}/:orgId/proposals/:pollId/close`, ...middleware, handle((req, uid) => gov.closeProposal(uid, req.params.orgId, req.params.pollId)));
+  app.post(`${prefix}/:orgId/proposals/:pollId/reopen`, ...middleware, handle((req, uid) => gov.reopenProposal(uid, req.params.orgId, req.params.pollId, { durationSeconds: b(req).duration_seconds })));
+  app.delete(`${prefix}/:orgId/proposals/:pollId`, ...middleware, handle((req, uid) => gov.deleteProposal(uid, req.params.orgId, req.params.pollId)));
   app.get(`${prefix}/:orgId/proposals/:pollId/records`, ...middleware, handle((req, uid) => gov.records(uid, req.params.orgId, req.params.pollId)));
   app.post(`${prefix}/:orgId/proposals/:pollId/grant`, ...middleware, handle((req, uid) => gov.grant(uid, req.params.orgId, req.params.pollId, { holderRef: b(req).holder_ref })));
   app.post(`${ledgerPrefix}/recovery/target`, ...middleware, handle((req) => gov.recoveryTarget(b(req))));

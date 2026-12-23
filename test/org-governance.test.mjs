@@ -124,6 +124,26 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   assert.ok(crypto.verify(null, crypto.createHash("sha256").update("shyvoting-reconcile-v1\0" + a.payload).digest(), ra.publicKey, Buffer.from(reconciliation_signature, "base64")));
   await assert.rejects(gov.cosign(approve("55".repeat(32))), /isn't this person's/);
   await assert.rejects(gov.cosign(approve(ballot, authority.privateKey)), /enrollment authority/);
+
+  // Closing pauses: the linkage stays. Reopen resumes. Delete erases it all.
+  const linkageRows = async () => (await db.query("SELECT count(*) AS n FROM shy_org_ra_linkage WHERE scoping_id = $1", [p.poll_id])).rows[0].n;
+  await gov.closeProposal("alice", o.org_id, p.poll_id);
+  assert.equal(JSON.parse(posted).type, 3);
+  assert.equal(await linkageRows(), 2, "a close erases nothing");
+  await assert.rejects(gov.reopenProposal("carol", o.org_id, p.poll_id), /role can't/);
+  const reopened = await gov.reopenProposal("alice", o.org_id, p.poll_id);
+  assert.equal(JSON.parse(posted).type, 13);
+  assert.equal(reopened.end_time, 0);
+  assert.equal(await linkageRows(), 2);
+  await assert.rejects(gov.deleteProposal("carol", o.org_id, p.poll_id), /role can't/);
+  const deleted = await gov.deleteProposal("alice", o.org_id, p.poll_id);
+  const del = JSON.parse(posted);
+  assert.equal(del.type, 14);
+  assert.deepEqual(del.data, { scoping_id: p.poll_id });
+  assert.ok(crypto.verify(null, openScopeMessage("bigglom", "shyvoting", JSON.stringify(del.data)), authority.publicKey, Buffer.from(del.signature, "base64")));
+  assert.equal(deleted.deleted, true);
+  assert.equal(await linkageRows(), 0, "delete erases the RA linkage");
+  assert.deepEqual(await gov.listProposals("alice", o.org_id), []);
 });
 
 test("tally: weights on weighted polls only; ranked counts first choices", () => {

@@ -137,6 +137,9 @@ export function createOrgClient({ base = "/api/orgs", ledgerBase = "/api/ledger/
     listProposals: (orgId) => o(`/${id(orgId)}/proposals`),
     openProposal: (orgId, { question, options, votingMethod, durationSeconds, displayName }) => o(`/${id(orgId)}/proposals`, post({ question, options, voting_method: votingMethod, duration_seconds: durationSeconds, display_name: displayName })),
     closeProposal: (orgId, pollId) => o(`/${id(orgId)}/proposals/${id(pollId)}/close`, post()),
+    reopenProposal: (orgId, pollId, { durationSeconds } = {}) => o(`/${id(orgId)}/proposals/${id(pollId)}/reopen`, post({ duration_seconds: durationSeconds })),
+    /** Deletes the proposal and all its records, on the chain and off it. */
+    deleteProposal: (orgId, pollId) => o(`/${id(orgId)}/proposals/${id(pollId)}`, { method: "DELETE" }),
     records: (orgId, pollId) => o(`/${id(orgId)}/proposals/${id(pollId)}/records`),
     fetchGrant: (orgId, pollId, holderRef) => o(`/${id(orgId)}/proposals/${id(pollId)}/grant`, post({ holder_ref: holderRef })),
     beacon: () => l("/beacon"),
