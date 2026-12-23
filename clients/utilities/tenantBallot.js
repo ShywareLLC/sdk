@@ -136,6 +136,7 @@ export function createOrgClient({ base = "/api/orgs", ledgerBase = "/api/ledger/
     transferAuthorship: (orgId, memberId) => o(`/${id(orgId)}/author`, post({ member_id: memberId })),
     listProposals: (orgId) => o(`/${id(orgId)}/proposals`),
     openProposal: (orgId, { question, options, votingMethod, durationSeconds, displayName }) => o(`/${id(orgId)}/proposals`, post({ question, options, voting_method: votingMethod, duration_seconds: durationSeconds, display_name: displayName })),
+    closeProposal: (orgId, pollId) => o(`/${id(orgId)}/proposals/${id(pollId)}/close`, post()),
     records: (orgId, pollId) => o(`/${id(orgId)}/proposals/${id(pollId)}/records`),
     fetchGrant: (orgId, pollId, holderRef) => o(`/${id(orgId)}/proposals/${id(pollId)}/grant`, post({ holder_ref: holderRef })),
     beacon: () => l("/beacon"),

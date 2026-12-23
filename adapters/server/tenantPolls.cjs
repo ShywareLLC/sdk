@@ -39,9 +39,11 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
   /**
    * Opens a poll. Returns {poll_id, scope, start_time, end_time, weighted, height}.
    * options: 2 to 10 different strings; votingMethod plurality | approval | ranked;
-   * the poll opens `delaySeconds` from now and runs `durationSeconds`.
+   * the poll opens `delaySeconds` from now. With `durationSeconds` it ends
+   * that long after it opens; without, it is open-ended (end_time 0) and runs
+   * until close() (the chain allows this from --open-ended-polls-from-height).
    */
-  async function open({ pollId = crypto.randomUUID(), question, options, votingMethod = "plurality", durationSeconds = 7 * 24 * 3600,
+  async function open({ pollId = crypto.randomUUID(), question, options, votingMethod = "plurality", durationSeconds,
     delaySeconds = 15, displayName, weighted = false } = {}) {
     const q = String(question ?? "").trim().slice(0, 500);
     const opts = (Array.isArray(options) ? options : []).map((o) => String(o).trim().slice(0, 120)).filter(Boolean);
@@ -49,23 +51,40 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
     if (!q || opts.length < 2 || opts.length > 10 || new Set(opts).size !== opts.length) throw new TenantPollError(400, "A poll needs a question and 2 to 10 different options", "invalid_poll");
     if (!["plurality", "approval", "ranked"].includes(votingMethod)) throw new TenantPollError(400, "Unknown voting method", "invalid_poll");
     if (weighted && votingMethod === "ranked") throw new TenantPollError(400, "Ranked polls can't be weighted", "invalid_poll");
-    const duration = Math.min(Math.max(Number(durationSeconds) || 0, 300), 365 * 24 * 3600);
+    const duration = durationSeconds == null ? 0 : Number(durationSeconds);
+    if (!Number.isSafeInteger(duration) || duration < 0) throw new TenantPollError(400, "durationSeconds must be a whole number of seconds", "invalid_poll");
     const start = now() + Math.max(0, Number(delaySeconds) || 0);
     const data = { scoping_id: pollId, ...(displayName ? { display_name: String(displayName).slice(0, 240) } : {}), question: q, options: opts,
-      voting_method: votingMethod, start_time: start, end_time: start + duration, ...(weighted ? { weighted: true } : {}) };
+      voting_method: votingMethod, start_time: start, end_time: duration ? start + duration : 0, ...(weighted ? { weighted: true } : {}) };
     const dataJSON = JSON.stringify(data);
+    const body = await send(1, dataJSON, "The ledger refused the poll");
+    return { poll_id: pollId, scope: `${tenant}/voting/${pollId}`, start_time: start, end_time: duration ? start + duration : 0, weighted: !!weighted, height: body.height };
+  }
+
+  async function send(type, dataJSON, refused) {
     const signature = crypto.sign(null, openScopeMessage(tenant, "shyvoting", dataJSON), authority).toString("base64");
     let r;
     try {
       r = await fetchImpl(`${root}/${tenant}/voting/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: `{"type":1,"signature":${JSON.stringify(signature)},"data":${dataJSON}}`, signal: AbortSignal.timeout(15000) });
+        body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}`, signal: AbortSignal.timeout(15000) });
     } catch { throw new TenantPollError(503, "Ledger unavailable", "ledger_unavailable"); }
     const body = await r.json().catch(() => ({}));
-    if (r.status !== 200 || !body.ok) throw new TenantPollError(r.status === 422 ? 422 : 503, body.error || "The ledger refused the poll", "ledger_refused");
-    return { poll_id: pollId, scope: `${tenant}/voting/${pollId}`, start_time: start, end_time: start + duration, weighted: !!weighted, height: body.height };
+    if (r.status !== 200 || !body.ok) throw new TenantPollError(r.status === 422 ? 422 : 503, body.error || refused, "ledger_refused");
+    return body;
   }
 
-  return { open };
+  /**
+   * Closes a poll with the tenant's authority: an open-ended poll, or a
+   * deadline poll before its end. Returns {poll_id, height}. After the end
+   * time anyone may close a deadline poll; this works then too.
+   */
+  async function close(pollId) {
+    if (!POLL_ID.test(pollId || "")) throw new TenantPollError(400, "Invalid poll id", "invalid_poll");
+    const body = await send(3, JSON.stringify({ scoping_id: pollId, closing_height: 0 }), "The ledger refused the close");
+    return { poll_id: pollId, height: body.height };
+  }
+
+  return { open, close };
 }
 
 module.exports = { createTenantPolls, openScopeMessage, TenantPollError };

@@ -33,3 +33,21 @@ test("bad polls are refused before anything is signed, and a ledger refusal is r
   assert.equal(calls, 0);
   await assert.rejects(polls.open({ question: "q", options: ["a", "b"] }), (e) => e.status === 422 && e.message === "nope");
 });
+
+test("without a duration a poll is open-ended, and close() is signed by the tenant authority", async () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const sent = [];
+  const fetchImpl = async (u, init) => { sent.push(init.body); return new Response(JSON.stringify({ ok: true, height: "41" }), { status: 200 }); };
+  const polls = createTenantPolls({ tenant: "seda-haqq", authorityKey: privateKey, apiBase: "http://ledger", fetchImpl, now: () => 1000 });
+  const out = await polls.open({ pollId: "p2", question: "Who?", options: ["A", "B"] });
+  assert.equal(out.end_time, 0);
+  assert.equal(JSON.parse(sent[0]).data.end_time, 0);
+  await assert.rejects(polls.open({ question: "q", options: ["a", "b"], durationSeconds: -5 }), (e) => e.status === 400);
+  assert.deepEqual(await polls.close("p2"), { poll_id: "p2", height: "41" });
+  const tx = JSON.parse(sent[1]);
+  assert.equal(tx.type, 3);
+  const dataJSON = sent[1].slice(sent[1].indexOf(',"data":') + 8, -1);
+  assert.deepEqual(JSON.parse(dataJSON), { scoping_id: "p2", closing_height: 0 });
+  assert.ok(crypto.verify(null, openScopeMessage("seda-haqq", "shyvoting", dataJSON), publicKey, Buffer.from(tx.signature, "base64")));
+  await assert.rejects(polls.close("bad id!"), (e) => e.status === 400);
+});

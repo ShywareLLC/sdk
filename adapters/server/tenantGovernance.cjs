@@ -128,25 +128,37 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     return rows[0]?.org_id || null;
   }
 
-  async function openProposal(uid, orgId, { question, options, votingMethod = "plurality", durationSeconds = 7 * 24 * 3600, displayName } = {}) {
+  async function openProposal(uid, orgId, { question, options, votingMethod = "plurality", durationSeconds, displayName } = {}) {
     const { preset } = await orgs.authorize(uid, orgId, "propose");
     const q = String(question ?? "").trim().slice(0, 500);
     const opts = (Array.isArray(options) ? options : []).map((o) => String(o).trim().slice(0, 120)).filter(Boolean);
     if (!q || opts.length < 2 || opts.length > 10 || new Set(opts).size !== opts.length) refuse(400, "A proposal needs a question and 2 to 10 different options", "invalid_proposal");
     if (!["plurality", "approval", "ranked"].includes(votingMethod)) refuse(400, "Unknown voting method", "invalid_proposal");
     if (preset.weighted && votingMethod === "ranked") refuse(400, "Ranked proposals can't be weighted", "invalid_proposal");
-    const duration = Math.min(Math.max(Number(durationSeconds) || 0, 300), 365 * 24 * 3600);
     await ensure();
     let opened;
     try {
       opened = await polls.open({ pollId: `${orgId}-${crypto.randomBytes(5).toString("hex")}`, question: q, options: opts, votingMethod,
-        durationSeconds: duration, displayName, weighted: !!preset.weighted });
+        durationSeconds, displayName, weighted: !!preset.weighted });
     } catch (e) {
       if (e instanceof TenantPollError) refuse(e.status, e.code === "ledger_refused" && e.message === "The ledger refused the poll" ? "The ledger refused the proposal" : e.message, e.code);
       throw e;
     }
     await db.query(`INSERT INTO ${T.proposals} (tenant, poll_id, org_id, created_at) VALUES ($1, $2, $3, $4)`, [tenant, opened.poll_id, orgId, now()]);
     return opened;
+  }
+
+  // Closes a proposal: an open-ended one, or a deadline one early. The
+  // same members who may propose may close; the tenant authority signs.
+  async function closeProposal(uid, orgId, pollId) {
+    await orgs.authorize(uid, orgId, "propose");
+    if ((await proposalOrg(pollId)) !== orgId) refuse(404, "No such proposal", "not_found");
+    try {
+      return await polls.close(pollId);
+    } catch (e) {
+      if (e instanceof TenantPollError) refuse(e.status, e.message, e.code);
+      throw e;
+    }
   }
 
   async function listProposals(uid, orgId) {
@@ -161,7 +173,7 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
         const p = parsed.poll;
         return { poll_id: r.poll_id, scope: `${tenant}/voting/${r.poll_id}`, question: p.question, display_name: p.display_name || null, options: p.options,
           voting_method: p.voting_method, weighted: !!p.weighted, start_time: p.start_time, end_time: p.end_time,
-          open: p.status !== "closed" && t >= p.start_time && t < p.end_time, tally: tallyOf(parsed), records_root };
+          open: p.status !== "closed" && t >= p.start_time && (!p.end_time || t < p.end_time), tally: tallyOf(parsed), records_root };
       } catch {
         return { poll_id: r.poll_id, scope: `${tenant}/voting/${r.poll_id}`, unavailable: true };
       }
@@ -238,7 +250,7 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     return { reconciliation_signature: crypto.sign(null, domainDigest("shyvoting-reconcile-v1", payload), ra).toString("base64") };
   }
 
-  return { openProposal, listProposals, records, grant, onQueued, recoveryTarget, cosign, isProposal: async (id) => !!(await proposalOrg(id)),
+  return { openProposal, closeProposal, listProposals, records, grant, onQueued, recoveryTarget, cosign, isProposal: async (id) => !!(await proposalOrg(id)),
     authorityPubKeyHex: pubHex(authority), reconcilePubKeyHex: ra ? pubHex(ra) : null };
 }
 
@@ -269,6 +281,7 @@ function mountGovernanceRoutes(app, { gov, uidOf, prefix = "/api/orgs", ledgerPr
   app.get(`${prefix}/:orgId/proposals`, ...middleware, handle((req, uid) => gov.listProposals(uid, req.params.orgId)));
   app.post(`${prefix}/:orgId/proposals`, ...middleware, handle((req, uid) => gov.openProposal(uid, req.params.orgId, {
     question: b(req).question, options: b(req).options, votingMethod: b(req).voting_method, durationSeconds: b(req).duration_seconds, displayName: b(req).display_name })));
+  app.post(`${prefix}/:orgId/proposals/:pollId/close`, ...middleware, handle((req, uid) => gov.closeProposal(uid, req.params.orgId, req.params.pollId)));
   app.get(`${prefix}/:orgId/proposals/:pollId/records`, ...middleware, handle((req, uid) => gov.records(uid, req.params.orgId, req.params.pollId)));
   app.post(`${prefix}/:orgId/proposals/:pollId/grant`, ...middleware, handle((req, uid) => gov.grant(uid, req.params.orgId, req.params.pollId, { holderRef: b(req).holder_ref })));
   app.post(`${ledgerPrefix}/recovery/target`, ...middleware, handle((req) => gov.recoveryTarget(b(req))));
