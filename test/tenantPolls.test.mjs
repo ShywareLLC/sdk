@@ -37,7 +37,10 @@ test("bad polls are refused before anything is signed, and a ledger refusal is r
 test("without a duration a poll is open-ended, and close() is signed by the tenant authority", async () => {
   const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
   const sent = [];
-  const fetchImpl = async (u, init) => { sent.push(init.body); return new Response(JSON.stringify({ ok: true, height: "41" }), { status: 200 }); };
+  const fetchImpl = async (u, init) => {
+    if (!init.method) return new Response(JSON.stringify({ poll_id: "p2", status: "open" }), { status: 200 });
+    sent.push(init.body); return new Response(JSON.stringify({ ok: true, height: "41" }), { status: 200 });
+  };
   const polls = createTenantPolls({ tenant: "seda-haqq", authorityKey: privateKey, apiBase: "http://ledger", fetchImpl, now: () => 1000 });
   const out = await polls.open({ pollId: "p2", question: "Who?", options: ["A", "B"] });
   assert.equal(out.end_time, 0);
@@ -47,7 +50,7 @@ test("without a duration a poll is open-ended, and close() is signed by the tena
   const tx = JSON.parse(sent[1]);
   assert.equal(tx.type, 3);
   const dataJSON = sent[1].slice(sent[1].indexOf(',"data":') + 8, -1);
-  assert.deepEqual(JSON.parse(dataJSON), { scoping_id: "p2", closing_height: 0 });
+  assert.deepEqual(JSON.parse(dataJSON), { scoping_id: "p2", closing_height: 0, round: 0 });
   assert.ok(crypto.verify(null, openScopeMessage("seda-haqq", "shyvoting", dataJSON), publicKey, Buffer.from(tx.signature, "base64")));
   await assert.rejects(polls.close("bad id!"), (e) => e.status === 400);
 });
@@ -57,4 +60,24 @@ test("pause comes before delete: a running poll's delete is refused as not_pause
   const polls = createTenantPolls({ tenant: "t", authorityKey: privateKey,
     fetchImpl: async () => new Response(JSON.stringify({ ok: false, error: "tx validation failed: pause the poll before deleting it" }), { status: 422 }) });
   await assert.rejects(polls.delete("p1"), (e) => e.status === 409 && e.code === "not_paused" && /Pause the poll/.test(e.message));
+});
+
+test("a pause or resume signs the poll's lifecycle round, so it can't be replayed", async () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const sent = [], read = [];
+  let round = 4;
+  const fetchImpl = async (u, init) => {
+    if (!init.method) { read.push(u); return new Response(JSON.stringify({ poll_id: "p3", lifecycle_round: round }), { status: 200 }); }
+    sent.push(init.body); round++; return new Response(JSON.stringify({ ok: true, height: "50" }), { status: 200 });
+  };
+  const polls = createTenantPolls({ tenant: "seda-haqq", authorityKey: privateKey, apiBase: "http://ledger", fetchImpl, now: () => 1000 });
+  await polls.close("p3");
+  await polls.reopen("p3");
+  assert.equal(read[0], "http://ledger/v1/seda-haqq/voting/query/poll/p3");
+  const data = sent.map((b) => b.slice(b.indexOf(',"data":') + 8, -1));
+  assert.deepEqual(JSON.parse(data[0]), { scoping_id: "p3", closing_height: 0, round: 4 });
+  assert.deepEqual(JSON.parse(data[1]), { scoping_id: "p3", end_time: 0, round: 5 });
+  for (let i = 0; i < 2; i++) assert.ok(crypto.verify(null, openScopeMessage("seda-haqq", "shyvoting", data[i]), publicKey, Buffer.from(JSON.parse(sent[i]).signature, "base64")));
+  const missing = createTenantPolls({ tenant: "t", authorityKey: privateKey, fetchImpl: async () => new Response("{}", { status: 404 }) });
+  await assert.rejects(missing.close("nope"), (e) => e.status === 404 && e.code === "not_found");
 });

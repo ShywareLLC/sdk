@@ -74,13 +74,28 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
   }
 
   /**
+   * The poll's lifecycle round (0 before the chain counts rounds). A pause or
+   * resume names it, so the chain accepts each signature once: no one can
+   * replay a pause or resume they have seen.
+   */
+  async function round(pollId) {
+    let r;
+    try { r = await fetchImpl(`${root}/${tenant}/voting/query/poll/${encodeURIComponent(pollId)}`, { signal: AbortSignal.timeout(15000) }); }
+    catch { throw new TenantPollError(503, "Ledger unavailable", "ledger_unavailable"); }
+    const body = await r.json().catch(() => ({}));
+    if (r.status === 404) throw new TenantPollError(404, "No such poll", "not_found");
+    if (r.status !== 200) throw new TenantPollError(503, "Ledger unavailable", "ledger_unavailable");
+    return Number.isSafeInteger(body.lifecycle_round) ? body.lifecycle_round : 0;
+  }
+
+  /**
    * Closes a poll with the tenant's authority: an open-ended poll, or a
    * deadline poll before its end. Returns {poll_id, height}. After the end
    * time anyone may close a deadline poll; this works then too.
    */
   async function close(pollId) {
     if (!POLL_ID.test(pollId || "")) throw new TenantPollError(400, "Invalid poll id", "invalid_poll");
-    const body = await send(3, JSON.stringify({ scoping_id: pollId, closing_height: 0 }), "The ledger refused the close");
+    const body = await send(3, JSON.stringify({ scoping_id: pollId, closing_height: 0, round: await round(pollId) }), "The ledger refused the close");
     return { poll_id: pollId, height: body.height };
   }
 
@@ -95,7 +110,7 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
     const duration = durationSeconds == null ? 0 : Number(durationSeconds);
     if (!Number.isSafeInteger(duration) || duration < 0) throw new TenantPollError(400, "durationSeconds must be a whole number of seconds", "invalid_poll");
     const end = duration ? now() + duration : 0;
-    const body = await send(13, JSON.stringify({ scoping_id: pollId, end_time: end }), "The ledger refused the reopen");
+    const body = await send(13, JSON.stringify({ scoping_id: pollId, end_time: end, round: await round(pollId) }), "The ledger refused the reopen");
     return { poll_id: pollId, end_time: end, height: body.height };
   }
 
