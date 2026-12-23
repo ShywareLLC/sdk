@@ -218,7 +218,9 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     const ids = await linked(pollId, ih);
     const live = (parsed.votes || []).filter((v) => ids.has(v.ballot_id));
     if (live.length !== 1) refuse(404, "No ballot of yours to change on this proposal", "no_ballot");
-    return { old_submission_id: live[0].ballot_id, choices: live[0].choices, ...(live[0].weight ? { weight: live[0].weight } : {}) };
+    // The ballot id only: the reconciling authority never returns direction
+    // (claim 56), and the device already knows its enrolled weight.
+    return { old_submission_id: live[0].ballot_id };
   }
 
   /** The RA's half of a recovery update: only for an old id in this identity's linkage. */

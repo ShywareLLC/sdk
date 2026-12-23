@@ -111,7 +111,7 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   const body = { poll_id: p.poll_id, identity_hash: ih, voter_pub_key: pub(fresh), weight: 4, timestamp: t,
     idv_attestation_sig: crypto.sign(null, enrollmentDigest(pub(fresh), scope, ih, 4), enclave.privateKey).toString("hex"),
     device_sig: crypto.sign(null, Buffer.from(recoveryTargetMessage(scope, ih, t)), fresh.privateKey).toString("base64") };
-  assert.equal((await gov.recoveryTarget(body)).old_submission_id, ballot);
+  assert.deepEqual(await gov.recoveryTarget(body), { old_submission_id: ballot }); // the id only, never direction (claim 56)
   await assert.rejects(gov.recoveryTarget({ ...body, weight: 9 }), /isn't enrolled/);
   await assert.rejects(gov.recoveryTarget({ ...body, timestamp: t - 500 }), /stale/);
 
