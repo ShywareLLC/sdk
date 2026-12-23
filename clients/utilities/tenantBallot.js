@@ -74,6 +74,9 @@ export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enro
     beacon_block_height: Number(beacon.height),
     voter_sig: toBase64(sig),
     ...(Number.isSafeInteger(enrollment.weight) ? { weight: enrollment.weight } : {}),
+    // Hybrid key (keypair.pq, voteKeys) the enclave bound: both halves.
+    ...(keypair.pq && enrollment.idv_attestation_sig_pq ? { voter_pub_key_pq: keypair.pq.publicKeyHex,
+      voter_sig_pq: keypair.pq.sign(encoder.encode(ballotMessage(type, nonce, pollId, choices))), idv_attestation_sig_pq: enrollment.idv_attestation_sig_pq } : {}),
   };
   if (type === 2) Object.assign(data, { submission_nonce: nonce, choices: [...choices] });
   else Object.assign(data, { old_submission_id: oldSubmissionId, new_submission_nonce: nonce, new_choices: [...choices], ...(recoveryAuthorization ? { recovery_authorization: recoveryAuthorization } : {}) });

@@ -159,10 +159,18 @@ export async function enrollDeviceSecret({ manifest, sessionId, userId, enrollme
 // credential. identityHash is the enclave's person-stable
 // sha256(document_key || poll_id); it goes on the wire as data.identity_hash
 // so the chain can verify the enclave's signature, which covers it.
-async function attestWithEnclave({ manifest, device, voterPubKeyHex, pollId }) {
+async function attestWithEnclave({ manifest, device, voterPubKeyHex, pollId, keypair = null }) {
   if (!device || !enclaveBase(manifest)) return null;
-  const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: voterPubKeyHex, scope: pollId });
-  return { idvAttestationSigHex: a.idvAttestationSigHex, identityHash: a.identity_hash };
+  const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: voterPubKeyHex, devicePqPubHex: keypair?.pq?.publicKeyHex, scope: pollId });
+  return { idvAttestationSigHex: a.idvAttestationSigHex, identityHash: a.identity_hash, idvAttestationSigPq: a.idv_attestation_sig_pq };
+}
+
+// The hybrid halves of a ballot (voter_pub_key_pq, voter_sig_pq over the same
+// device message, idv_attestation_sig_pq) when the key is hybrid (keypair.pq,
+// clients/utilities/voteKeys) and the enclave bound it; otherwise nothing.
+function pqFields(keypair, attestation, deviceMsg) {
+  if (!keypair?.pq || !attestation?.idvAttestationSigPq) return {};
+  return { voter_pub_key_pq: keypair.pq.publicKeyHex, voter_sig_pq: keypair.pq.sign(deviceMsg), idv_attestation_sig_pq: attestation.idvAttestationSigPq };
 }
 
 function hexToBase64(hexStr) {
@@ -292,11 +300,12 @@ async function buildVoteEnvelope({
   // this value itself. Also used for local receipt bookkeeping, same value.
   let identityHash = null;
   // No didit_session_id on the ballot: it would be public on the ledger.
-  const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
+  const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId, keypair });
   if (attestation?.idvAttestationSigHex) {
     data.idv_attestation_sig = hexToBase64(attestation.idvAttestationSigHex);
     data.identity_hash = attestation.identityHash;
     identityHash = attestation.identityHash;
+    Object.assign(data, pqFields(keypair, attestation, deviceMsg));
   }
 
   return {
@@ -940,10 +949,11 @@ export function createVotingClient({
 
     // identity_hash is enclave-attested -- see buildVoteEnvelope's identical
     // comment above.
-    const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
+    const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId, keypair });
     if (attestation?.idvAttestationSigHex) {
       data.idv_attestation_sig = hexToBase64(attestation.idvAttestationSigHex);
       data.identity_hash = attestation.identityHash;
+      Object.assign(data, pqFields(keypair, attestation, deviceMsg));
     }
 
     return {
@@ -1133,7 +1143,7 @@ export function createVotingClient({
       const votes = await get(`/polls/${encodeURIComponent(scopingId)}/votes`);
       const mine = pickOwnBallot(votes, await ballotOwnerCommitment(voterPubKeyHex, scopingId));
       if (mine || !device) return mine;
-      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
+      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId, keypair });
       if (!attestation?.idvAttestationSigHex) return null;
       const timestamp = Math.floor(Date.now() / 1000);
       const deviceSig = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey,
@@ -1167,7 +1177,7 @@ export function createVotingClient({
       const voterPubKeyHex = bufToHex(await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey));
       const voterSig = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey,
         updateSigMessage(nonceHex, scopingId, newChoices));
-      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
+      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId, keypair });
       if (!attestation?.idvAttestationSigHex) throw new Error("Reconciled update needs an attesting device credential.");
       const beacon = await fetchBeacon(get);
       await post("/ballots/update", {
@@ -1181,6 +1191,7 @@ export function createVotingClient({
         voter_pub_key: voterPubKeyHex,
         voter_sig: bufToBase64(voterSig),
         idv_attestation_sig: hexToBase64(attestation.idvAttestationSigHex),
+        ...pqFields(keypair, attestation, updateSigMessage(nonceHex, scopingId, newChoices)),
         ...webSessionField(webSession),
       });
       return { submissionId: newChoices.length ? await deriveSubmissionIdHex(beacon.hash, nonceHex) : null };

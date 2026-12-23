@@ -78,26 +78,34 @@ export async function enrollDeviceSecret({ gateBase, sessionId, userId, enrollme
 /// The Didit device's proof for one request: an HMAC with its credential over
 /// the key and scope, fresh for MAX_SKEW at the enclave. Sent with /attest and
 /// with /identus/attest (where the device must be enrolled for that tenant).
-export async function deviceProof({ device, devicePubHex, scope }) {
+/// devicePqPubHex: a hybrid key's ML-DSA-65 half (1952 bytes, hex); the MAC
+/// then covers its SHA-256 too, so it can't be swapped on the way in.
+export async function deviceProof({ device, devicePubHex, scope, devicePqPubHex }) {
   if (!device?.secretHex || !device.deviceId) throw new Error("a Didit device credential is required (enrollDeviceSecret)");
   if (!HEX32.test(devicePubHex || "")) throw new Error("devicePubHex must be 32-byte hex");
+  if (devicePqPubHex !== undefined && !/^[0-9a-f]{3904}$/.test(devicePqPubHex)) throw new Error("devicePqPubHex must be a 1952-byte ML-DSA-65 key in hex");
   const timestamp = new Date().toISOString();
+  const pqLine = devicePqPubHex === undefined ? [] : ["pq:" + toHex(await webCrypto().subtle.digest("SHA-256", Uint8Array.from(devicePqPubHex.match(/../g), (h) => parseInt(h, 16))))];
   const mac = await hmacSha256Hex(device.secretHex,
-    ["shyware-ballot-key-request-v1", device.userId, device.deviceId, devicePubHex, scope, timestamp].join("\n"));
+    ["shyware-ballot-key-request-v1", device.userId, device.deviceId, devicePubHex, scope, timestamp, ...pqLine].join("\n"));
   return { user_id: device.userId, device_id: device.deviceId, timestamp, mac, identity_key: device.identityKeyHex };
 }
 
 /// Attests one signing key for one scope with the device credential.
 /// ledger: the ledger's name at the enclave, required for "tenant/core/id"
 /// scopes (the enclave checks the tenant's on-chain provider is Didit).
-/// Returns { identity_hash, idv_attestation_sig (base64, as the chain takes it), idvAttestationSigHex }.
-export async function attestScope({ gateBase, device, devicePubHex, scope, ledger, fetchImpl }) {
-  const proof = await deviceProof({ device, devicePubHex, scope });
+/// devicePqPubHex: the key's ML-DSA-65 half, for a hybrid attestation.
+/// Returns { identity_hash, idv_attestation_sig (base64, as the chain takes it), idvAttestationSigHex },
+/// plus idv_attestation_sig_pq (base64) when the enclave bound a hybrid key.
+export async function attestScope({ gateBase, device, devicePubHex, devicePqPubHex, scope, ledger, fetchImpl }) {
+  const proof = await deviceProof({ device, devicePubHex, scope, devicePqPubHex });
   const decoded = await enclavePost(gateBase, "/attest", {
     user_id: proof.user_id, device_id: proof.device_id, voter_pub_key: devicePubHex, poll_id: scope,
+    ...(devicePqPubHex ? { voter_pub_key_pq: devicePqPubHex } : {}),
     timestamp: proof.timestamp, mac: proof.mac, identity_key: proof.identity_key, ...(ledger ? { ledger } : {}),
   }, fetchImpl);
-  return { identity_hash: decoded.identity_hash, idv_attestation_sig: hexToBase64(decoded.idv_attestation_sig), idvAttestationSigHex: decoded.idv_attestation_sig };
+  return { identity_hash: decoded.identity_hash, idv_attestation_sig: hexToBase64(decoded.idv_attestation_sig), idvAttestationSigHex: decoded.idv_attestation_sig,
+    ...(decoded.idv_attestation_sig_pq ? { idv_attestation_sig_pq: decoded.idv_attestation_sig_pq } : {}) };
 }
 
 // ---- wallet ------------------------------------------------------------
