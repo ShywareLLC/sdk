@@ -43,3 +43,39 @@ test("findMyBallot reads the public ledger with the device's own key and sends n
   assert.equal(calls[0].init.method ?? "GET", "GET");
   assert.equal(JSON.stringify(calls[0].init).includes(pub), false, "the key never leaves the device");
 });
+
+test("with no ballot under this key, findMyBallot asks the RA for the id only and reads the choices from the ledger", async () => {
+  const keypair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const pub = Buffer.from(await crypto.subtle.exportKey("raw", keypair.publicKey)).toString("hex");
+  const identityHash = "e".repeat(64);
+  let target = null, targetStatus = 200;
+  const fetchStub = async (url, init = {}) => {
+    const path = new URL(String(url)).pathname;
+    const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
+    if (path === "/attest") return reply(200, { idv_attestation_sig: "11".repeat(64), identity_hash: identityHash });
+    if (path === "/recovery/target") { target = JSON.parse(init.body); return reply(targetStatus, targetStatus === 200 ? { submission_id: "b2" } : { error: "no live ballot" }); }
+    return reply(200, {
+      b1: { ballot_id: "b1", choices: ["no"], voter_pub_key_hash: "00".repeat(32), superseded: true },
+      b2: { ballot_id: "b2", choices: ["yes"], voter_pub_key_hash: "11".repeat(32) }
+    });
+  };
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchStub;
+  try {
+    const manifest = { contract_version: "shyvoting-v1", identity: { attestation_service_base_url: "https://enclave.test" } };
+    const client = createVotingClient({ defaultBase: "https://relay.test", fetchImpl: fetchStub, manifest });
+    const device = { userId: "u1", deviceId: "d1", secretHex: "ab".repeat(32), identityKeyHex: "cd".repeat(32) };
+    assert.equal(await client.findMyBallot({ scopingId: "P1", keypair }), null, "no device credential: no RA read");
+    assert.equal(target, null);
+    assert.deepEqual(await client.findMyBallot({ scopingId: "P1", keypair, device }), { submissionId: "b2", choices: ["yes"] });
+    assert.equal(target.identity_hash, identityHash);
+    assert.equal(target.voter_pub_key, pub);
+    const key = await crypto.subtle.importKey("raw", Buffer.from(pub, "hex"), { name: "Ed25519" }, false, ["verify"]);
+    assert.ok(await crypto.subtle.verify("Ed25519", key, Buffer.from(target.device_sig, "base64"),
+      new TextEncoder().encode(`shyware-recovery-target:v1:P1:${identityHash}:${target.timestamp}`)));
+    targetStatus = 404;
+    assert.equal(await client.findMyBallot({ scopingId: "P1", keypair, device }), null, "no live ballot");
+  } finally {
+    globalThis.fetch = original;
+  }
+});

@@ -885,7 +885,7 @@ export function createVotingClient({
     }
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.error ?? `HTTP ${res.status}`);
+      throw Object.assign(new Error(err.error ?? `HTTP ${res.status}`), { status: res.status });
     }
     return res.json();
   }
@@ -1119,16 +1119,38 @@ export function createVotingClient({
       return envelope;
     },
 
-    // Your own current ballot on the ledger, read with the per-poll key that
-    // cast it: {submissionId, choices}, or null when this key has no current
-    // ballot here (never cast, withdrawn, still queued for the next block, or
-    // cast from another device). Deployments decide when a client may show it
-    // (write-only posture reads nothing back).
-    async findMyBallot({ scopingId, keypair }) {
-      if (!keypair) throw new Error("findMyBallot requires the per-poll keypair the ballot was cast with.");
+    // Your own current ballot on the ledger: {submissionId, choices}, or null.
+    // First by the per-poll key (a read-cache device still holds the key that
+    // cast it). With no ballot under that key and a Didit device credential
+    // (`device`), the reconciled read: the enclave attests this key, the
+    // relay's POST /recovery/target answers the submission id only (the RA
+    // never returns choices, claim 56), and the choices are read from the
+    // public ledger. Write-only polls are refused by the relay (404 -> null).
+    // Deployments decide when a client may show it.
+    async findMyBallot({ scopingId, keypair, device = null }) {
+      if (!keypair) throw new Error("findMyBallot requires a per-poll keypair (the one that cast, or a fresh one with `device`).");
       const voterPubKeyHex = bufToHex(await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey));
       const votes = await get(`/polls/${encodeURIComponent(scopingId)}/votes`);
-      return pickOwnBallot(votes, await ballotOwnerCommitment(voterPubKeyHex, scopingId));
+      const mine = pickOwnBallot(votes, await ballotOwnerCommitment(voterPubKeyHex, scopingId));
+      if (mine || !device) return mine;
+      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
+      if (!attestation?.idvAttestationSigHex) return null;
+      const timestamp = Math.floor(Date.now() / 1000);
+      const deviceSig = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey,
+        new TextEncoder().encode(`shyware-recovery-target:v1:${scopingId}:${attestation.identityHash}:${timestamp}`));
+      let target;
+      try {
+        target = await post("/recovery/target", {
+          poll_id: scopingId, identity_hash: attestation.identityHash, voter_pub_key: voterPubKeyHex,
+          idv_attestation_sig: attestation.idvAttestationSigHex, timestamp, device_sig: bufToBase64(deviceSig)
+        });
+      } catch (error) {
+        if (error?.status === 404) return null;
+        throw error;
+      }
+      const id = target?.submission_id;
+      const record = id ? Object.values(Array.isArray(votes?.votes) ? votes.votes : votes || {}).find((v) => v?.ballot_id === id && !v.superseded) : null;
+      return record ? { submissionId: id, choices: record.choices } : null;
     },
 
     // Reconciled update (the relay's other /ballots/update path): the client
