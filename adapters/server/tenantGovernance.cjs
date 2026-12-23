@@ -161,8 +161,9 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     }
   }
 
-  // Deletes a proposal and everything it has, on the chain and here (the RA's
-  // linkage), all or nothing. If the chain already shows it deleted (an
+  // Deletes a paused proposal and everything it has, on the chain and here
+  // (the RA's linkage), all or nothing. A running one is refused (409
+  // not_paused): pause it first; it may stay paused indefinitely. If the chain already shows it deleted (an
   // earlier attempt that failed here), the off-chain part runs again.
   async function deleteProposal(uid, orgId, pollId) {
     await orgs.authorize(uid, orgId, "propose");
@@ -207,7 +208,9 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
         const p = parsed.poll;
         return { poll_id: r.poll_id, scope: `${tenant}/voting/${r.poll_id}`, question: p.question, display_name: p.display_name || null, options: p.options,
           voting_method: p.voting_method, weighted: !!p.weighted, start_time: p.start_time, end_time: p.end_time,
-          open: p.status !== "closed" && t >= p.start_time && (!p.end_time || t < p.end_time), tally: tallyOf(parsed), records_root };
+          open: p.status !== "closed" && t >= p.start_time && (!p.end_time || t < p.end_time),
+          // Paused (by its authority or its end time): it can be resumed, or deleted for good.
+          paused: p.status === "closed" || (p.end_time > 0 && t >= p.end_time), tally: tallyOf(parsed), records_root };
       } catch {
         return { poll_id: r.poll_id, scope: `${tenant}/voting/${r.poll_id}`, unavailable: true };
       }

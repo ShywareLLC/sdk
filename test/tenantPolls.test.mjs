@@ -51,3 +51,10 @@ test("without a duration a poll is open-ended, and close() is signed by the tena
   assert.ok(crypto.verify(null, openScopeMessage("seda-haqq", "shyvoting", dataJSON), publicKey, Buffer.from(tx.signature, "base64")));
   await assert.rejects(polls.close("bad id!"), (e) => e.status === 400);
 });
+
+test("pause comes before delete: a running poll's delete is refused as not_paused", async () => {
+  const { privateKey } = crypto.generateKeyPairSync("ed25519");
+  const polls = createTenantPolls({ tenant: "t", authorityKey: privateKey,
+    fetchImpl: async () => new Response(JSON.stringify({ ok: false, error: "tx validation failed: pause the poll before deleting it" }), { status: 422 }) });
+  await assert.rejects(polls.delete("p1"), (e) => e.status === 409 && e.code === "not_paused" && /Pause the poll/.test(e.message));
+});

@@ -100,6 +100,12 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
   }
 
   /**
+   * Pause comes before delete: only a paused poll can be deleted (from the
+   * ledger's delete-requires-pause height). A paused poll may stay paused
+   * indefinitely; nothing counts down. Pause with close(), then resume with
+   * reopen() or delete for good with this. A running poll is refused with
+   * status 409, code "not_paused".
+   *
    * Deletes a poll with every record it has on the chain: ballots,
    * participants, tallies and their history, all at once (never some of
    * them). A tombstone remains, with no ballot or identity, and the id can't
@@ -109,7 +115,13 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
    */
   async function remove(pollId) {
     if (!POLL_ID.test(pollId || "")) throw new TenantPollError(400, "Invalid poll id", "invalid_poll");
-    const body = await send(14, JSON.stringify({ scoping_id: pollId }), "The ledger refused the delete");
+    let body;
+    try {
+      body = await send(14, JSON.stringify({ scoping_id: pollId }), "The ledger refused the delete");
+    } catch (e) {
+      if (e instanceof TenantPollError && /pause the poll before deleting it/.test(e.message)) throw new TenantPollError(409, "Pause the poll before deleting it", "not_paused");
+      throw e;
+    }
     return { poll_id: pollId, deleted: true, height: body.height };
   }
 
