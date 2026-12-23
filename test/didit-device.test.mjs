@@ -38,7 +38,7 @@ test("start keeps the pending secret in this tab; finish enrolls and stores", as
   const device = await dd.finish("u1", { checkStatus: async () => "approved" });
   assert.equal(enrolledWith.userId, "bigglom:u1");
   assert.equal(enrolledWith.sessionId, "s1");
-  assert.match(device.voteSeedHex, /^[0-9a-f]{64}$/);
+  assert.equal(device.voteSeedHex, undefined); // write-only by default: no signing seed is stored
   assert.ok(!dd.hasPending("u1"));
   assert.equal(dd.get("u1").deviceId, "d1");
   assert.ok(!dd.isTabOnly("u1"));
@@ -82,7 +82,7 @@ test("session_used clears the pending secret and rethrows", async () => {
 
 test("adopt keeps the tab's seed; voteKeypair is stable and needs a credential", async () => {
   let t = 1000;
-  const dd = createDiditDevice({ env: env(), now: () => t, keys: { device: (o) => `app_device:${o}`, pending: (o) => `app_pending:${o}` }, voteKeyInfo: "populist-web-vote-key-v1" });
+  const dd = createDiditDevice({ env: env(), now: () => t, keys: { device: (o) => `app_device:${o}`, pending: (o) => `app_pending:${o}` }, voteKeyInfo: "populist-web-vote-key-v1", persistVoteKeys: true });
   await assert.rejects(dd.voteKeypair("u1", "p"), (e) => e.code === "not_enrolled");
   const first = dd.adopt("u1", { ...DEVICE, expiresAt: 5000 }, 3000);
   assert.equal(first.expiresAt, 3000);
@@ -94,4 +94,31 @@ test("adopt keeps the tab's seed; voteKeypair is stable and needs a credential",
   assert.equal(k1.publicKeyHex, expected.publicKeyHex);
   t = 9000;
   assert.equal(dd.get("u1"), null); // expired
+});
+
+test("by default the signing seed lives in memory for this page only", async () => {
+  const e = env();
+  const dd = createDiditDevice({ env: e, enroll: async () => DEVICE });
+  await dd.start("u1", { openSession: async () => ({ sessionId: "s", url: "u" }) });
+  await dd.finish("u1", { checkStatus: async () => "approved" });
+  const k1 = await dd.voteKeypair("u1", "p");
+  assert.equal((await dd.voteKeypair("u1", "p")).publicKeyHex, k1.publicKeyHex); // same voter within the page
+  for (const store of [e.localStorage, e.sessionStorage]) {
+    for (let i = 0; i < store.length; i++) assert.ok(!String(store.getItem(store.key(i))).includes("voteSeedHex"));
+  }
+  const reloaded = createDiditDevice({ env: e, enroll: async () => DEVICE });
+  assert.notEqual((await reloaded.voteKeypair("u1", "p")).publicKeyHex, k1.publicKeyHex); // a new page holds nothing that finds the ballot
+  dd.adopt("u1", { ...DEVICE, expiresAt: Date.now() + 60000 }, Date.now() + 60000);
+  assert.equal(JSON.parse(e.sessionStorage.getItem("shyware_didit_device:u1")).voteSeedHex, undefined);
+});
+
+test("persistVoteKeys keeps the seed with the credential", async () => {
+  const e = env();
+  const dd = createDiditDevice({ env: e, enroll: async () => DEVICE, persistVoteKeys: true });
+  await dd.start("u1", { openSession: async () => ({ sessionId: "s", url: "u" }) });
+  const device = await dd.finish("u1", { checkStatus: async () => "approved" });
+  assert.match(device.voteSeedHex, /^[0-9a-f]{64}$/);
+  const k1 = await dd.voteKeypair("u1", "p");
+  const reloaded = createDiditDevice({ env: e, enroll: async () => DEVICE, persistVoteKeys: true });
+  assert.equal((await reloaded.voteKeypair("u1", "p")).publicKeyHex, k1.publicKeyHex);
 });

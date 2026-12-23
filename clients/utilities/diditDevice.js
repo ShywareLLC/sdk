@@ -11,8 +11,11 @@
 //   get / forget / isTabOnly       the stored credential
 //   adopt(owner, device, until)    a credential another device sealed to this
 //                                  tab (delegation), kept until `until`
-//   voteKeypair(owner, pollId)     per-poll signing key from a seed kept with
-//                                  the credential (clients/voteKeys)
+//   voteKeypair(owner, pollId)     per-poll signing key from a seed
+//                                  (clients/voteKeys): in memory for this page
+//                                  only (write-only, the default), or kept with
+//                                  the credential when persistVoteKeys is set
+//                                  (the manifest's receipts.local_key_persistence)
 //
 // Storage: on a shared or public computer (`tabOnly`) the credential lives in
 // sessionStorage and the next session verifies again; otherwise localStorage,
@@ -36,10 +39,16 @@ const SEED = /^[0-9a-f]{64}$/;
  * @param {{device:(owner:string)=>string, pending:(owner:string)=>string}} [o.keys]
  *                                storage key names (keep your existing ones)
  * @param {string} [o.voteKeyInfo] HKDF info prefix for voteKeypair (clients/voteKeys)
+ * @param {boolean} [o.persistVoteKeys] keep the signing seed with the credential, so this
+ *                                browser can find and change its votes later (opt-in:
+ *                                pass shyconfig receipts.local_key_persistence). Off, the
+ *                                seed lives in memory for this page and nothing stored
+ *                                finds a ballot on the public ledger.
  * @param {{sessionStorage?:Storage, localStorage?:Storage}} [o.env]  default globalThis
  * @param {function} [o.now]
  */
-export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, env = globalThis, now = Date.now } = {}) {
+export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, persistVoteKeys = false, env = globalThis, now = Date.now } = {}) {
+  const pageSeeds = new Map();
   const K = keys ?? { device: (o) => `shyware_didit_device:${o}`, pending: (o) => `shyware_didit_pending:${o}` };
   const session = () => env.sessionStorage;
   const local = () => env.localStorage;
@@ -69,6 +78,7 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, env = g
 
   /** Forgets the credential, its signing seed and any unfinished verification. */
   function forget(owner) {
+    pageSeeds.delete(owner);
     for (const store of stores()) {
       try { store.removeItem(K.device(owner)); store.removeItem(K.pending(owner)); } catch { /* private mode */ }
     }
@@ -77,9 +87,9 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, env = g
   /** Keeps a credential another device sealed to this tab, until `until` (ms). Keeps this tab's seed. */
   function adopt(owner, device, until) {
     const prior = read(session(), K.device(owner));
-    const voteSeedHex = SEED.test(prior?.voteSeedHex || "") ? prior.voteSeedHex : newSeedHex();
+    const voteSeedHex = SEED.test(prior?.voteSeedHex || "") ? prior.voteSeedHex : persistVoteKeys ? newSeedHex() : null;
     const expiresAt = device.expiresAt ? Math.min(device.expiresAt, until) : until;
-    const record = { ...device, expiresAt, delegated: true, voteSeedHex };
+    const record = { ...device, expiresAt, delegated: true, ...(voteSeedHex ? { voteSeedHex } : {}) };
     session().setItem(K.device(owner), JSON.stringify(record));
     return record;
   }
@@ -128,16 +138,24 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, env = g
       throw e;
     }
     session().removeItem(K.pending(owner));
-    const record = { ...device, voteSeedHex: newSeedHex() };
+    const record = persistVoteKeys ? { ...device, voteSeedHex: newSeedHex() } : { ...device };
     (pending.tabOnly ? session() : local()).setItem(K.device(owner), JSON.stringify(record));
     return record;
   }
 
-  /** The signing seed kept with the credential, created if missing. */
+  /**
+   * The signing seed: one already kept with the credential (so a retry is the
+   * same voter), else, by default, one for this page only; with
+   * persistVoteKeys, created and kept with the credential.
+   */
   function voteSeed(owner) {
     const store = storeOf(owner);
     if (!store) throw Object.assign(new Error("Verify in this browser first."), { code: "not_enrolled" });
     const device = read(store, K.device(owner));
+    if (!SEED.test(device.voteSeedHex || "") && !persistVoteKeys) {
+      if (!pageSeeds.has(owner)) pageSeeds.set(owner, newSeedHex());
+      return Uint8Array.from(pageSeeds.get(owner).match(/../g), (h) => parseInt(h, 16));
+    }
     if (!SEED.test(device.voteSeedHex || "")) {
       device.voteSeedHex = newSeedHex();
       store.setItem(K.device(owner), JSON.stringify(device));
