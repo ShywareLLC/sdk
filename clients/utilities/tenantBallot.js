@@ -77,7 +77,10 @@ export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enro
   };
   if (type === 2) Object.assign(data, { submission_nonce: nonce, choices: [...choices] });
   else Object.assign(data, { old_submission_id: oldSubmissionId, new_submission_nonce: nonce, new_choices: [...choices], ...(recoveryAuthorization ? { recovery_authorization: recoveryAuthorization } : {}) });
-  return { envelope: { type, data }, submissionId: await submissionId(beaconHash, nonce) };
+  // The outer signature is a placeholder, as in the Android and iOS clients:
+  // the relay authenticates voter_sig inside data, and the admission gate
+  // ignores the field.
+  return { envelope: { type, signature: "AQ==", data }, submissionId: await submissionId(beaconHash, nonce) };
 }
 
 /** The signed body for the server's POST <ledger>/recovery/target. */
