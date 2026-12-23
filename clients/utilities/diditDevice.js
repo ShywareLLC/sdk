@@ -14,8 +14,13 @@
 //   voteKeypair(owner, pollId)     per-poll signing key from a seed
 //                                  (clients/voteKeys): in memory for this page
 //                                  only (write-only, the default), or kept with
-//                                  the credential when persistVoteKeys is set
-//                                  (the manifest's receipts.local_key_persistence)
+//                                  the credential when the read cache is on
+//   readCache / setReadCache       the persistent read cache, a switch: on keeps
+//                                  the seed so this browser can show and change
+//                                  its votes; off is the wipe (the seed goes and
+//                                  the browser is write-only again). The choice
+//                                  is kept with the credential; without one,
+//                                  persistVoteKeys (receipts.local_key_persistence)
 //
 // Storage: on a shared or public computer (`tabOnly`) the credential lives in
 // sessionStorage and the next session verifies again; otherwise localStorage,
@@ -30,6 +35,7 @@ import { deriveVoteKeypair, newSeedHex } from "./voteKeys.js";
 
 const HEX = /^[0-9a-f]+$/i;
 const SEED = /^[0-9a-f]{64}$/;
+const CHOICES = ["on", "off"];
 
 /**
  * @param {object} [o]
@@ -87,11 +93,46 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, persist
   /** Keeps a credential another device sealed to this tab, until `until` (ms). Keeps this tab's seed. */
   function adopt(owner, device, until) {
     const prior = read(session(), K.device(owner));
-    const voteSeedHex = SEED.test(prior?.voteSeedHex || "") ? prior.voteSeedHex : persistVoteKeys ? newSeedHex() : null;
+    const choice = CHOICES.includes(prior?.readCache) ? prior.readCache : undefined;
+    const voteSeedHex = SEED.test(prior?.voteSeedHex || "") ? prior.voteSeedHex : cacheOn(prior) ? newSeedHex() : null;
     const expiresAt = device.expiresAt ? Math.min(device.expiresAt, until) : until;
-    const record = { ...device, expiresAt, delegated: true, ...(voteSeedHex ? { voteSeedHex } : {}) };
+    const { voteSeedHex: _sealed, readCache: _choice, ...rest } = device;
+    const record = { ...rest, expiresAt, delegated: true, ...(voteSeedHex ? { voteSeedHex } : {}), ...(choice ? { readCache: choice } : {}) };
     session().setItem(K.device(owner), JSON.stringify(record));
     return record;
+  }
+
+  /** Whether this browser keeps its signing seed (the person's choice, else the default). */
+  function cacheOn(record) {
+    if (record?.readCache === "on") return true;
+    if (record?.readCache === "off") return false;
+    return persistVoteKeys;
+  }
+
+  /** The persistent read cache for `owner`: true when this browser keeps its signing seed. */
+  const readCache = (owner) => cacheOn(get(owner));
+
+  /**
+   * Turns the read cache on or off. On keeps this page's seed (so votes cast
+   * this session can be shown and changed later) and every later one. Off is
+   * the wipe: the seed goes from storage and memory, the credential stays,
+   * and this browser is write-only again; a vote cast before is found again
+   * through the reconciled read.
+   */
+  function setReadCache(owner, enabled) {
+    const store = storeOf(owner);
+    if (!store) throw Object.assign(new Error("Verify in this browser first."), { code: "not_enrolled" });
+    const device = read(store, K.device(owner));
+    if (enabled) {
+      if (!SEED.test(device.voteSeedHex || "") && pageSeeds.has(owner)) device.voteSeedHex = pageSeeds.get(owner);
+      device.readCache = "on";
+    } else {
+      delete device.voteSeedHex;
+      device.readCache = "off";
+    }
+    pageSeeds.delete(owner);
+    store.setItem(K.device(owner), JSON.stringify(device));
+    return enabled;
   }
 
   const hasPending = (owner) => Boolean(owner && read(session(), K.pending(owner))?.secretHex);
@@ -145,14 +186,14 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, persist
 
   /**
    * The signing seed: one already kept with the credential (so a retry is the
-   * same voter), else, by default, one for this page only; with
-   * persistVoteKeys, created and kept with the credential.
+   * same voter), else, by default, one for this page only; with the read
+   * cache on, created and kept with the credential.
    */
   function voteSeed(owner) {
     const store = storeOf(owner);
     if (!store) throw Object.assign(new Error("Verify in this browser first."), { code: "not_enrolled" });
     const device = read(store, K.device(owner));
-    if (!SEED.test(device.voteSeedHex || "") && !persistVoteKeys) {
+    if (!SEED.test(device.voteSeedHex || "") && !cacheOn(device)) {
       if (!pageSeeds.has(owner)) pageSeeds.set(owner, newSeedHex());
       return Uint8Array.from(pageSeeds.get(owner).match(/../g), (h) => parseInt(h, 16));
     }
@@ -166,5 +207,5 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, persist
   /** The Ed25519 keypair this browser signs `pollId` with: the same every time. */
   const voteKeypair = async (owner, pollId) => deriveVoteKeypair(voteSeed(owner), pollId, voteKeyInfo ? { infoPrefix: voteKeyInfo } : {});
 
-  return { get, isTabOnly, forget, adopt, hasPending, start, finish, voteSeed, voteKeypair };
+  return { get, isTabOnly, forget, adopt, hasPending, start, finish, voteSeed, voteKeypair, readCache, setReadCache };
 }

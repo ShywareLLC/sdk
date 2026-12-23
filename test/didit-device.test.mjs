@@ -122,3 +122,26 @@ test("persistVoteKeys keeps the seed with the credential", async () => {
   const reloaded = createDiditDevice({ env: e, enroll: async () => DEVICE, persistVoteKeys: true });
   assert.equal((await reloaded.voteKeypair("u1", "p")).publicKeyHex, k1.publicKeyHex);
 });
+
+// The wipe is the read-cache switch: on keeps the seed, off erases it.
+test("setReadCache(true) keeps this page's seed; off is the wipe", async () => {
+  const e = env();
+  const dd = createDiditDevice({ env: e, enroll: async () => DEVICE });
+  await dd.start("u1", { openSession: async () => ({ sessionId: "s", url: "u" }) });
+  await dd.finish("u1", { checkStatus: async () => "approved" });
+  assert.equal(dd.readCache("u1"), false);
+  const k1 = await dd.voteKeypair("u1", "p");
+  dd.setReadCache("u1", true);
+  const reloaded = createDiditDevice({ env: e, enroll: async () => DEVICE });
+  assert.equal(reloaded.readCache("u1"), true);
+  assert.equal((await reloaded.voteKeypair("u1", "p")).publicKeyHex, k1.publicKeyHex); // the vote cast before turning it on is still findable
+  reloaded.setReadCache("u1", false);
+  assert.equal(reloaded.readCache("u1"), false);
+  assert.ok(reloaded.get("u1"), "the credential stays");
+  assert.ok(!e.localStorage.getItem("shyware_didit_device:u1").includes("voteSeedHex"));
+  assert.notEqual((await reloaded.voteKeypair("u1", "p")).publicKeyHex, k1.publicKeyHex);
+  const again = createDiditDevice({ env: e, enroll: async () => DEVICE, persistVoteKeys: true });
+  assert.equal(again.readCache("u1"), false, "the person's off wins over the deployment's default");
+  await again.voteKeypair("u1", "p");
+  assert.ok(!e.localStorage.getItem("shyware_didit_device:u1").includes("voteSeedHex"));
+});
