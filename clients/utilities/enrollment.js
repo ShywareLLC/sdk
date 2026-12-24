@@ -115,6 +115,12 @@ export function walletEnrollmentMessage(scope, devicePubHex, issuedAt) {
   return `Shyware enrollment\nscope: ${scope}\ndevice: ${devicePubHex}\nissued: ${issuedAt}`;
 }
 
+/** The same message for a hybrid device key: a last line with the SHA-256 of its ML-DSA-65 half (hex). */
+export async function walletEnrollmentMessagePq(scope, devicePubHex, issuedAt, devicePqPubHex) {
+  const digest = await webCrypto().subtle.digest("SHA-256", fromHex(devicePqPubHex));
+  return `${walletEnrollmentMessage(scope, devicePubHex, issuedAt)}\ndevice_pq: ${toHex(digest)}`;
+}
+
 /**
  * personalSign: async (message) => "0x..." EIP-191 signature (the browser
  * wallet's personal_sign). Only for tenants whose on-chain manifest names the
@@ -126,16 +132,18 @@ export function walletEnrollmentMessage(scope, devicePubHex, issuedAt) {
  * walletHolderRef); a weighted poll's enrollment binds the grant's weight.
  * Errors carry `.code` (scope_refused, grant_refused, grant_not_yours).
  */
-export async function enrollWithWallet({ gateBase, ledger, scope, devicePubHex, address, personalSign, grant, now = Date.now, fetchImpl }) {
+export async function enrollWithWallet({ gateBase, ledger, scope, devicePubHex, devicePqPubHex, address, personalSign, grant, now = Date.now, fetchImpl }) {
   if (!HEX32.test(devicePubHex || "")) throw new Error("devicePubHex must be 32-byte hex");
+  if (devicePqPubHex !== undefined && !/^[0-9a-f]{3904}$/.test(devicePqPubHex)) throw new Error("devicePqPubHex must be a 1952-byte ML-DSA-65 key in hex");
   if (!/^0x[0-9a-fA-F]{40}$/.test(address || "")) throw new Error("address must be a 0x wallet address");
   const issuedAt = Math.floor(now() / 1000);
-  const walletSig = await personalSign(walletEnrollmentMessage(scope, devicePubHex, issuedAt));
+  const walletSig = await personalSign(devicePqPubHex === undefined ? walletEnrollmentMessage(scope, devicePubHex, issuedAt) : await walletEnrollmentMessagePq(scope, devicePubHex, issuedAt, devicePqPubHex));
   const body = await enclavePost(gateBase, "/enroll/wallet", {
-    ledger, scope, device_pub_key: devicePubHex, wallet_address: address, wallet_sig: walletSig, issued_at: issuedAt, ...(grant ? { grant } : {}),
+    ledger, scope, device_pub_key: devicePubHex, ...(devicePqPubHex ? { device_pub_key_pq: devicePqPubHex } : {}), wallet_address: address, wallet_sig: walletSig, issued_at: issuedAt, ...(grant ? { grant } : {}),
   }, fetchImpl);
   if (!HEX32.test(body.identity_hash || "") || typeof body.idv_attestation_sig !== "string") throw new Error("unexpected enrollment response");
-  return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig, ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}) };
+  return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig, ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}),
+    ...(body.idv_attestation_sig_pq ? { idv_attestation_sig_pq: body.idv_attestation_sig_pq } : {}) };
 }
 
 /**

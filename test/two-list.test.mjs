@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 
-import { buildEnvelope, createDeviceKey, deviceMessage, enrollWithWallet, walletHolderRef, ownerHash, scopeString, submissionId, walletEnrollmentMessage } from "../clients/utilities/twoListClient.js";
+import { buildEnvelope, createDeviceKey, deviceMessage, enrollWithWallet, walletHolderRef, ownerHash, scopeString, submissionId, walletEnrollmentMessage, walletEnrollmentMessagePq } from "../clients/utilities/twoListClient.js";
 
 const require = createRequire(import.meta.url);
 const { mountTwoListRoutes } = require("../adapters/server/twoListRoutes.cjs");
@@ -156,4 +156,20 @@ test("a consumer's Didit session names the tenant's account and carries only the
   assert.equal(sent.headers["x-api-key"], "k");
   assert.equal((await call(handlers, { uid: null, body: { deviceCommitment: "ab".repeat(32) } })).code, 401);
   assert.equal((await call(handlers, { uid: "sub-1", body: {} })).code, 400);
+});
+
+test("a hybrid device key: the wallet signs its ML-DSA-65 hash and the enrollment carries the PQ signature", async () => {
+  const { createHash } = await import("node:crypto");
+  const pq = "ab".repeat(1952);
+  const msg = await walletEnrollmentMessagePq("bigglom/voting/p1", "33".repeat(32), 1_700_000_000, pq);
+  assert.equal(msg, walletEnrollmentMessage("bigglom/voting/p1", "33".repeat(32), 1_700_000_000) + "\ndevice_pq: " + createHash("sha256").update(Buffer.from(pq, "hex")).digest("hex"));
+  let sent;
+  const fetchImpl = async (url, init) => { sent = JSON.parse(init.body); return new Response(JSON.stringify({ identity_hash: "44".repeat(32), idv_attestation_sig: "c2ln", idv_attestation_sig_pq: "cHE=" }), { status: 200 }); };
+  const out = await enrollWithWallet({ gateBase: "https://e.example", ledger: "community", scope: "bigglom/voting/p1", devicePubHex: "33".repeat(32), devicePqPubHex: pq,
+    address: "0x" + "11".repeat(20), personalSign: async (m) => "sig:" + m, now: () => 1_700_000_000_000, fetchImpl });
+  assert.equal(sent.device_pub_key_pq, pq);
+  assert.equal(sent.wallet_sig, "sig:" + msg);
+  assert.equal(out.idv_attestation_sig_pq, "cHE=");
+  await assert.rejects(enrollWithWallet({ gateBase: "https://e.example", ledger: "community", scope: "bigglom/voting/p1", devicePubHex: "33".repeat(32), devicePqPubHex: "ab",
+    address: "0x" + "11".repeat(20), personalSign: async (m) => m, fetchImpl }), /ML-DSA-65/);
 });

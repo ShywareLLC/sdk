@@ -43,13 +43,15 @@ export async function requestPresentation({ gateBase, ledger, scope, devicePubHe
  *   device_not_enrolled, credential_not_yours, not_verified, challenge_mismatch,
  *   holder_mismatch, no_credential, revoked, expired.
  * @param {object} o.device  the Didit device credential (enrollDeviceSecret), enrolled for this tenant
+ * @param {string}[o.devicePqPubHex] a hybrid key's ML-DSA-65 half (hex): the device proof covers it and
+ *   the result carries idv_attestation_sig_pq (base64) for buildBallot
  */
-export async function checkPresentation({ gateBase, ledger, scope, device, devicePubHex, presentationId, grant, fetchImpl = globalThis.fetch }) {
+export async function checkPresentation({ gateBase, ledger, scope, device, devicePubHex, devicePqPubHex, presentationId, grant, fetchImpl = globalThis.fetch }) {
   if (!gateBase) throw new Error("the enrollment authority's URL is not configured");
-  const proof = await deviceProof({ device, devicePubHex, scope });
+  const proof = await deviceProof({ device, devicePubHex, scope, devicePqPubHex });
   const res = await fetchImpl(`${gateBase.replace(/\/$/, "")}/identus/attest`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ledger, scope, voter_pub_key: devicePubHex, presentation_id: presentationId, ...proof, ...(grant ? { grant } : {}) }),
+    body: JSON.stringify({ ledger, scope, voter_pub_key: devicePubHex, ...(devicePqPubHex ? { voter_pub_key_pq: devicePqPubHex } : {}), presentation_id: presentationId, ...proof, ...(grant ? { grant } : {}) }),
   });
   const body = await res.json().catch(() => ({}));
   if (res.status === 202) return null;
@@ -65,6 +67,7 @@ export async function checkPresentation({ gateBase, ledger, scope, device, devic
     idvAttestationSigHex: body.idv_attestation_sig,
     signed_scope: body.signed_scope,
     ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}),
+    ...(body.idv_attestation_sig_pq ? { idv_attestation_sig_pq: body.idv_attestation_sig_pq } : {}),
   };
 }
 
