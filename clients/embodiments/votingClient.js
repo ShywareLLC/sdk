@@ -10,6 +10,7 @@ import { CoverTrafficDispatcher, DISPATCH_BYTES } from "../../adapters/ledger/co
 
 import { createIdentityResolver } from "../../protocol/identity/identityClient.js";
 import { enrollDeviceSecret as sharedEnrollDeviceSecret, attestScope } from "../utilities/enrollment.js";
+import { ledgerTenant, voteScope } from "../utilities/tenancy.js";
 
 export { createBrowserKey, openDelegatedCredential, sealDelegatedCredential, encodeApprovalQr, parseApprovalQr, delegationReceipt, browserKeyCommitment } from "./browserDelegation.js";
 
@@ -161,7 +162,9 @@ export async function enrollDeviceSecret({ manifest, sessionId, userId, enrollme
 // so the chain can verify the enclave's signature, which covers it.
 async function attestWithEnclave({ manifest, device, voterPubKeyHex, pollId, keypair = null }) {
   if (!device || !enclaveBase(manifest)) return null;
-  const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: voterPubKeyHex, devicePqPubHex: keypair?.pq?.publicKeyHex, scope: pollId });
+  // A tenant on a shared ledger attests "<tenant>/voting/<poll>" on it (tenancy.js).
+  const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: voterPubKeyHex, devicePqPubHex: keypair?.pq?.publicKeyHex,
+    scope: voteScope(manifest, pollId), ledger: ledgerTenant(manifest)?.ledger });
   return { idvAttestationSigHex: a.idvAttestationSigHex, identityHash: a.identity_hash, idvAttestationSigPq: a.idv_attestation_sig_pq };
 }
 
@@ -1147,7 +1150,7 @@ export function createVotingClient({
       if (!attestation?.idvAttestationSigHex) return null;
       const timestamp = Math.floor(Date.now() / 1000);
       const deviceSig = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey,
-        new TextEncoder().encode(`shyware-recovery-target:v1:${scopingId}:${attestation.identityHash}:${timestamp}`));
+        new TextEncoder().encode(`shyware-recovery-target:v1:${voteScope(manifest, scopingId)}:${attestation.identityHash}:${timestamp}`));
       let target;
       try {
         target = await post("/recovery/target", {

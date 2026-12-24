@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.37",
+  "version": "0.13.38",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -131,7 +131,12 @@
     "./protocol/idv": "./protocol/identity/shyIDVClient.js",
     "./protocol/zkp": "./protocol/zkp/zkpClient.js",
     "./utils/hostRouting": "./utils/hostRouting.js",
-    "./utils/hostRouting.js": "./utils/hostRouting.js"
+    "./utils/hostRouting.js": "./utils/hostRouting.js",
+    "./clients/tenancy": "./clients/utilities/tenancy.js",
+    "./adapters/server/pollAdminRoutes": {
+      "require": "./adapters/server/pollAdminRoutes.cjs",
+      "default": "./adapters/server/pollAdminRoutes.cjs"
+    }
   },
   "keywords": [
     "anonymous",
