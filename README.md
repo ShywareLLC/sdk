@@ -120,7 +120,7 @@ opened with its `governance.authority_keys` key; ballots go through the admissio
 - Device: `@shyware/sdk/clients/tenantBallot` (`buildBallot`, `createOrgClient`, `recoverAndChangeVote`).
 
 An erase doesn't disenroll a ballot: it stays counted, and after verifying again the person changes it
-through a recovery update (enclave identity half + tenant RA half). A weighted ballot's weight is
+through a recovery update (enclave identity approval + tenant RA co-signature). A weighted ballot's weight is
 public; keep weights coarse so a rare weight doesn't single out a member.
 
 ## License

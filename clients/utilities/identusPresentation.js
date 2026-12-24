@@ -43,7 +43,7 @@ export async function requestPresentation({ gateBase, ledger, scope, devicePubHe
  *   device_not_enrolled, credential_not_yours, not_verified, challenge_mismatch,
  *   holder_mismatch, no_credential, revoked, expired.
  * @param {object} o.device  the Didit device credential (enrollDeviceSecret), enrolled for this tenant
- * @param {string}[o.devicePqPubHex] a hybrid key's ML-DSA-65 half (hex): the device proof covers it and
+ * @param {string}[o.devicePqPubHex] a hybrid pair's ML-DSA-65 public key (hex): the device proof covers it and
  *   the result carries idv_attestation_sig_pq (base64) for buildBallot
  */
 export async function checkPresentation({ gateBase, ledger, scope, device, devicePubHex, devicePqPubHex, presentationId, grant, fetchImpl = globalThis.fetch }) {

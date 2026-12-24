@@ -78,7 +78,7 @@ export async function enrollDeviceSecret({ gateBase, sessionId, userId, enrollme
 /// The Didit device's proof for one request: an HMAC with its credential over
 /// the key and scope, fresh for MAX_SKEW at the enclave. Sent with /attest and
 /// with /identus/attest (where the device must be enrolled for that tenant).
-/// devicePqPubHex: a hybrid key's ML-DSA-65 half (1952 bytes, hex); the MAC
+/// devicePqPubHex: a hybrid pair's ML-DSA-65 public key (1952 bytes, hex); the MAC
 /// then covers its SHA-256 too, so it can't be swapped on the way in.
 export async function deviceProof({ device, devicePubHex, scope, devicePqPubHex }) {
   if (!device?.secretHex || !device.deviceId) throw new Error("a Didit device credential is required (enrollDeviceSecret)");
@@ -94,7 +94,7 @@ export async function deviceProof({ device, devicePubHex, scope, devicePqPubHex 
 /// Attests one signing key for one scope with the device credential.
 /// ledger: the ledger's name at the enclave, required for "tenant/core/id"
 /// scopes (the enclave checks the tenant's on-chain provider is Didit).
-/// devicePqPubHex: the key's ML-DSA-65 half, for a hybrid attestation.
+/// devicePqPubHex: the pair's ML-DSA-65 public key, for a hybrid attestation.
 /// Returns { identity_hash, idv_attestation_sig (base64, as the chain takes it), idvAttestationSigHex },
 /// plus idv_attestation_sig_pq (base64) when the enclave bound a hybrid key.
 export async function attestScope({ gateBase, device, devicePubHex, devicePqPubHex, scope, ledger, fetchImpl }) {
@@ -115,7 +115,7 @@ export function walletEnrollmentMessage(scope, devicePubHex, issuedAt) {
   return `Shyware enrollment\nscope: ${scope}\ndevice: ${devicePubHex}\nissued: ${issuedAt}`;
 }
 
-/** The same message for a hybrid device key: a last line with the SHA-256 of its ML-DSA-65 half (hex). */
+/** The same message for a hybrid device key: a last line with the SHA-256 of its ML-DSA-65 key (hex). */
 export async function walletEnrollmentMessagePq(scope, devicePubHex, issuedAt, devicePqPubHex) {
   const digest = await webCrypto().subtle.digest("SHA-256", fromHex(devicePqPubHex));
   return `${walletEnrollmentMessage(scope, devicePubHex, issuedAt)}\ndevice_pq: ${toHex(digest)}`;

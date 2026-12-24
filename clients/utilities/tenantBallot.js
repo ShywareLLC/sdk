@@ -9,7 +9,7 @@
 // Keep each poll's key (persist the CryptoKeyPair, e.g. in IndexedDB): it is
 // what owns the ballot, so "change my vote" works without asking anyone.
 // After an erase the key is gone; the ballot stays counted, and a new key
-// changes it through a recovery update: the enclave signs the identity half
+// changes it through a recovery update: the enclave signs the identity approval
 // (the person verifies again), the tenant's reconciling authority the other
 // (only for a ballot in that identity's linkage).
 
@@ -53,8 +53,8 @@ export const recoveryTargetMessage = (scope, identityHash, timestamp) => `shywar
  * Builds and signs one ballot. type 2 casts; type 6 updates oldSubmissionId
  * (choices [] withdraws). enrollment: {identity_hash, idv_attestation_sig,
  * weight?} from the enclave for this key and poll; weight is required on a
- * weighted poll and must be the enrolled one. recoveryAuthorization: both
- * halves, for an update from a key that doesn't own the ballot.
+ * weighted poll and must be the enrolled one. recoveryAuthorization: the
+ * enclave's identity approval and the RA's co-signature, for an update from a key that doesn't own the ballot.
  */
 export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enrollment, beacon, choices, oldSubmissionId, recoveryAuthorization }) {
   if (![2, 6].includes(type)) throw new Error("type is 2 (cast) or 6 (update)");
@@ -74,7 +74,7 @@ export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enro
     beacon_block_height: Number(beacon.height),
     voter_sig: toBase64(sig),
     ...(Number.isSafeInteger(enrollment.weight) ? { weight: enrollment.weight } : {}),
-    // Hybrid key (keypair.pq, voteKeys) the enclave bound: both halves.
+    // Hybrid key (keypair.pq, voteKeys) the enclave bound: both signatures.
     ...(keypair.pq && enrollment.idv_attestation_sig_pq ? { voter_pub_key_pq: keypair.pq.publicKeyHex,
       voter_sig_pq: keypair.pq.sign(encoder.encode(ballotMessage(type, nonce, pollId, choices))), idv_attestation_sig_pq: enrollment.idv_attestation_sig_pq } : {}),
   };
@@ -96,7 +96,7 @@ export async function recoveryTargetRequest({ tenant, pollId, keypair, voterPubH
 }
 
 /**
- * The enclave's identity half of a recovery update (/recovery/tenant/authorize),
+ * The enclave's identity approval of a recovery update (/recovery/tenant/authorize),
  * proven with the Didit device credential for the new key.
  * data: {scoping_id, identity_hash, old_submission_id, voter_pub_key, new_submission_nonce, new_choices}
  */

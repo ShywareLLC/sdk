@@ -6,7 +6,7 @@
 // (POST /device-secret/delegate) and seals it to a key only this browser
 // holds. The relay carries the sealed credential and can't open it. With it
 // the browser attests its own ballot keys (attestWithEnclave), whose private
-// halves never leave it.
+// keys never leave it.
 //
 // Wire format (identical in the iOS and Android SDKs):
 //   browser_key  base64url(uncompressed P-256 point, 65 bytes), no padding

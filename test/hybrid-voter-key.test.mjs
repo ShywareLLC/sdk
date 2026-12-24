@@ -7,7 +7,7 @@ import { deriveVoteKeypair, voterPqHalf } from "../clients/utilities/voteKeys.js
 
 const nodePqPublic = (hex) => createPublicKey({ key: { kty: "AKP", alg: "ML-DSA-65", pub: Buffer.from(hex, "hex").toString("base64url") }, format: "jwk" });
 
-test("the ML-DSA-65 half comes from HKDF over the Ed25519 seed: FIPS 204 keygen, verifiable by Node", async () => {
+test("the ML-DSA-65 key comes from HKDF over the Ed25519 seed: FIPS 204 keygen, verifiable by Node", async () => {
   const edSeed = new Uint8Array(32).fill(7);
   const pq = await voterPqHalf(edSeed);
   const pqSeed = Buffer.from(hkdfSync("sha256", edSeed, new Uint8Array(0), "shyware-voter-mldsa65-v1", 32));
@@ -21,7 +21,7 @@ test("the ML-DSA-65 half comes from HKDF over the Ed25519 seed: FIPS 204 keygen,
   assert.notEqual((await deriveVoteKeypair(new Uint8Array(32).fill(1), "OTHER")).pq.publicKeyHex, kp.pq.publicKeyHex, "one PQ key per poll");
 });
 
-test("a hybrid cast: the device MACs the PQ key's hash, sends it to /attest, and signs the ballot with both halves", async () => {
+test("a hybrid cast: the device MACs the PQ key's hash, sends it to /attest, and signs the ballot with both signatures", async () => {
   const calls = [];
   const fetchStub = async (url, init = {}) => {
     calls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : null });

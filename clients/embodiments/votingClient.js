@@ -168,7 +168,7 @@ async function attestWithEnclave({ manifest, device, voterPubKeyHex, pollId, key
   return { idvAttestationSigHex: a.idvAttestationSigHex, identityHash: a.identity_hash, idvAttestationSigPq: a.idv_attestation_sig_pq };
 }
 
-// The hybrid halves of a ballot (voter_pub_key_pq, voter_sig_pq over the same
+// The hybrid signatures of a ballot (voter_pub_key_pq, voter_sig_pq over the same
 // device message, idv_attestation_sig_pq) when the key is hybrid (keypair.pq,
 // clients/utilities/voteKeys) and the enclave bound it; otherwise nothing.
 function pqFields(keypair, attestation, deviceMsg) {

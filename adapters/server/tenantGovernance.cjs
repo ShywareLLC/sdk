@@ -282,13 +282,13 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     return { old_submission_id: live[0].ballot_id };
   }
 
-  /** The RA's half of a recovery update: only for an old id in this identity's linkage. */
+  /** The RA's co-signature on a recovery update: only for an old id in this identity's linkage. */
   async function cosign({ payload, identity_signature } = {}) {
     if (!ra) refuse(409, "This tenant has no reconciling authority, so it has no recovery", "no_reconciling_authority");
     if (typeof payload !== "string" || payload.length > 8192) refuse(400, "Invalid recovery approval", "invalid_request");
     let ok = false;
     try { ok = crypto.verify(null, domainDigest("shyvoting-reconcile-identity-v1", payload), enclaveKey, Buffer.from(identity_signature || "", "base64")); } catch { ok = false; }
-    if (!ok) refuse(403, "The identity half isn't the enrollment authority's", "invalid_identity_signature");
+    if (!ok) refuse(403, "The identity approval isn't the enrollment authority's", "invalid_identity_signature");
     let m;
     try { m = JSON.parse(Buffer.from(payload, "base64").toString("utf8")); } catch { refuse(400, "Invalid recovery approval", "invalid_request"); }
     if (m.contract !== "shyvoting-reconcile-v1" || !Number.isSafeInteger(m.expires_at) || m.expires_at < now()) refuse(403, "The recovery approval has expired", "expired");
