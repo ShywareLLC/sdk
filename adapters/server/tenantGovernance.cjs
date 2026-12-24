@@ -82,20 +82,29 @@ const refuse = (status, message, code) => { throw new GovernanceError(status, me
  * @param {object} o.orgs               createOrgRoles(...)
  * @param {crypto.KeyObject|string} o.authorityKey   Ed25519 private key (PEM or KeyObject)
  * @param {crypto.KeyObject|string} [o.reconcileKey] the RA's Ed25519 private key; omit for no recovery
+ * @param {crypto.KeyObject|string} [o.authorityKeyPq] the authority key's ML-DSA-65 partner (manifest
+ *   governance.authority_keys_pq): poll acts and grants carry signature_pq
+ * @param {crypto.KeyObject|string} [o.reconcileKeyPq] the RA key's ML-DSA-65 partner (manifest
+ *   deployment.reconcile_authority.public_key_pq_hex): co-signatures carry reconciliation_signature_pq
  * @param {string} o.enclavePubKeyHex   the enrollment authority's Ed25519 key (hex)
  * @param {string} [o.apiBase]          ledger API, default http://127.0.0.1:8095
  */
-function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, enclavePubKeyHex, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, table = "shy_org", now = () => Math.floor(Date.now() / 1000) } = {}) {
+function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, authorityKeyPq, reconcileKeyPq, enclavePubKeyHex, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, table = "shy_org", now = () => Math.floor(Date.now() / 1000) } = {}) {
   if (typeof db?.query !== "function" || !orgs) throw new Error("createTenantGovernance: db and orgs are required");
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("createTenantGovernance: tenant is required");
   if (!HEX32.test(enclavePubKeyHex || "")) throw new Error("createTenantGovernance: enclavePubKeyHex is required");
   const priv = (k) => (k instanceof crypto.KeyObject ? k : crypto.createPrivateKey(k));
   const authority = priv(authorityKey);
   const ra = reconcileKey ? priv(reconcileKey) : null;
+  const authorityPq = authorityKeyPq ? priv(authorityKeyPq) : null;
+  const raPq = reconcileKeyPq ? priv(reconcileKeyPq) : null;
+  for (const [name, k] of [["authorityKeyPq", authorityPq], ["reconcileKeyPq", raPq]]) {
+    if (k && k.asymmetricKeyType !== "ml-dsa-65") throw new Error(`createTenantGovernance: ${name} must be an ML-DSA-65 key`);
+  }
   if (ra && pubHex(ra) === pubHex(authority)) throw new Error("createTenantGovernance: the RA key must differ from the tenant authority key (Claim 56)");
   const enclaveKey = edKey(enclavePubKeyHex);
   const root = apiBase.replace(/\/$/, "") + "/v1";
-  const polls = createTenantPolls({ tenant, authorityKey: authority, apiBase, fetchImpl, now });
+  const polls = createTenantPolls({ tenant, authorityKey: authority, authorityKeyPq: authorityPq, apiBase, fetchImpl, now });
   const T = { proposals: `${table}_proposals`, linkage: `${table}_ra_linkage` };
 
   let ready;
@@ -231,7 +240,8 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     if (!HEX32.test(holderRef || "")) refuse(400, "holder_ref is required (from your credential)", "invalid_holder");
     const payload = { contract: GRANT_CONTRACT, tenant, org: orgId, holder_ref: holderRef, role: member.role,
       scope: `${tenant}/voting/${pollId}`, exp: now() + GRANT_TTL_S, ...(preset.weighted ? { weight: member.weight } : {}) };
-    return { payload, authority_key: pubHex(authority), signature: crypto.sign(null, grantDigest(payload), authority).toString("hex") };
+    return { payload, authority_key: pubHex(authority), signature: crypto.sign(null, grantDigest(payload), authority).toString("hex"),
+      ...(authorityPq ? { signature_pq: crypto.sign(null, grantDigest(payload), authorityPq).toString("base64") } : {}) };
   }
 
   /** onQueued for mountTwoListRoutes({core: "voting"}): the RA's linkage. */
@@ -284,7 +294,9 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     if (m.contract !== "shyvoting-reconcile-v1" || !Number.isSafeInteger(m.expires_at) || m.expires_at < now()) refuse(403, "The recovery approval has expired", "expired");
     if (!(await proposalOrg(m.scoping_id || ""))) refuse(404, "No such proposal", "no_proposal");
     if (!(await linked(m.scoping_id, m.identity_hash)).has(m.old_submission_id)) refuse(403, "That ballot isn't this person's", "not_linked");
-    return { reconciliation_signature: crypto.sign(null, domainDigest("shyvoting-reconcile-v1", payload), ra).toString("base64") };
+    const digest = domainDigest("shyvoting-reconcile-v1", payload);
+    return { reconciliation_signature: crypto.sign(null, digest, ra).toString("base64"),
+      ...(raPq ? { reconciliation_signature_pq: crypto.sign(null, digest, raPq).toString("base64") } : {}) };
   }
 
   return { openProposal, closeProposal, reopenProposal, deleteProposal, listProposals, records, grant, onQueued, recoveryTarget, cosign, isProposal: async (id) => !!(await proposalOrg(id)),

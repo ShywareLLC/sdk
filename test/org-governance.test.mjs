@@ -77,7 +77,11 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
     return new Response(JSON.stringify({ records, records_root: "r" }));
   };
   const t = 1_800_000_000;
-  const gov = createTenantGovernance({ db, tenant: "bigglom", orgs, authorityKey: authority.privateKey, reconcileKey: ra.privateKey, enclavePubKeyHex: pub(enclave), fetchImpl, now: () => t });
+  // Hybrid: both keys have ML-DSA-65 partners (governance.authority_keys_pq, reconcile_authority.public_key_pq_hex).
+  const authorityPq = crypto.generateKeyPairSync("ml-dsa-65"), raPq = crypto.generateKeyPairSync("ml-dsa-65");
+  assert.throws(() => createTenantGovernance({ db, tenant: "bigglom", orgs, authorityKey: authority.privateKey, authorityKeyPq: ra.privateKey, enclavePubKeyHex: pub(enclave) }), /ML-DSA-65/);
+  const gov = createTenantGovernance({ db, tenant: "bigglom", orgs, authorityKey: authority.privateKey, reconcileKey: ra.privateKey,
+    authorityKeyPq: authorityPq.privateKey, reconcileKeyPq: raPq.privateKey, enclavePubKeyHex: pub(enclave), fetchImpl, now: () => t });
   const o = await orgs.createOrg("alice", { name: "Co-op" });
   const inv = await orgs.createInvite("alice", o.org_id, { weight: 4 });
   await orgs.acceptInvite("carol", inv.token);
@@ -88,6 +92,7 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   assert.equal(tx.data.weighted, true);
   const dataJSON = posted.slice(posted.indexOf(',"data":') + 8, -1);
   assert.ok(crypto.verify(null, openScopeMessage("bigglom", "shyvoting", dataJSON), authority.publicKey, Buffer.from(tx.signature, "base64")));
+  assert.ok(crypto.verify(null, openScopeMessage("bigglom", "shyvoting", dataJSON), authorityPq.publicKey, Buffer.from(tx.signature_pq, "base64")), "the poll act's ML-DSA-65 half");
 
   const holder = "ab".repeat(32);
   const g = await gov.grant("carol", o.org_id, p.poll_id, { holderRef: holder });
@@ -95,6 +100,7 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   assert.equal(g.payload.scope, `bigglom/voting/${p.poll_id}`);
   assert.equal(g.payload.exp, t + 600);
   assert.ok(crypto.verify(null, grantDigest(g.payload), authority.publicKey, Buffer.from(g.signature, "hex")));
+  assert.ok(crypto.verify(null, grantDigest(g.payload), authorityPq.publicKey, Buffer.from(g.signature_pq, "base64")), "the grant's ML-DSA-65 half");
   assert.equal(canonical({ b: 1, a: [1, { d: 2, c: "x" }] }), '{"a":[1,{"c":"x","d":2}],"b":1}');
   await assert.rejects(gov.grant("mallory", o.org_id, p.poll_id, { holderRef: holder }), /aren't a member/);
 
@@ -120,7 +126,8 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
     return { payload, identity_signature: crypto.sign(null, crypto.createHash("sha256").update("shyvoting-reconcile-identity-v1\0" + payload).digest(), signer).toString("base64") };
   };
   const a = approve(ballot);
-  const { reconciliation_signature } = await gov.cosign(a);
+  const { reconciliation_signature, reconciliation_signature_pq } = await gov.cosign(a);
+  assert.ok(crypto.verify(null, crypto.createHash("sha256").update("shyvoting-reconcile-v1\0" + a.payload).digest(), raPq.publicKey, Buffer.from(reconciliation_signature_pq, "base64")), "the RA's ML-DSA-65 half");
   assert.ok(crypto.verify(null, crypto.createHash("sha256").update("shyvoting-reconcile-v1\0" + a.payload).digest(), ra.publicKey, Buffer.from(reconciliation_signature, "base64")));
   await assert.rejects(gov.cosign(approve("55".repeat(32))), /isn't this person's/);
   await assert.rejects(gov.cosign(approve(ballot, authority.privateKey)), /enrollment authority/);

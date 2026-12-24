@@ -167,8 +167,8 @@ export async function recoverAndChangeVote({ org, gateBase, ledger, tenant, orgI
   const d = draft.envelope.data;
   const approval = await authorizeRecovery({ gateBase, ledger, tenant, device,
     data: { scoping_id: pollId, identity_hash: d.identity_hash, old_submission_id: d.old_submission_id, voter_pub_key: voterPubHex, new_submission_nonce: d.new_submission_nonce, new_choices: d.new_choices } });
-  const { reconciliation_signature } = await org.cosignRecovery(approval);
-  d.recovery_authorization = { ...approval, reconciliation_signature };
+  const { reconciliation_signature, reconciliation_signature_pq } = await org.cosignRecovery(approval);
+  d.recovery_authorization = { ...approval, reconciliation_signature, ...(reconciliation_signature_pq ? { reconciliation_signature_pq } : {}) };
   return { ...(await org.submitBallot(draft.envelope)), submissionId: draft.submissionId, oldSubmissionId: target.old_submission_id };
 }
 

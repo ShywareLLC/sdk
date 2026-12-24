@@ -29,11 +29,17 @@ class TenantPollError extends Error {
 /**
  * createTenantPolls({tenant, authorityKey, apiBase?, fetchImpl?, now?}) -> {open}
  *   authorityKey: the tenant authority's Ed25519 private key (PEM, or a KeyObject).
+ *   authorityKeyPq: its ML-DSA-65 partner (PEM or KeyObject; Node 24+), whose
+ *     public key the manifest names in governance.authority_keys_pq: every act
+ *     then carries signature_pq over the same message (the chain requires it
+ *     from --pq-authority-from-height for a partnered key).
  *   apiBase: the chain's ledger API (shyware-api), default the local one.
  */
-function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, now = () => Math.floor(Date.now() / 1000) } = {}) {
+function createTenantPolls({ tenant, authorityKey, authorityKeyPq, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, now = () => Math.floor(Date.now() / 1000) } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createTenantPolls: tenant is required");
   const authority = authorityKey instanceof crypto.KeyObject ? authorityKey : crypto.createPrivateKey(authorityKey);
+  const authorityPq = authorityKeyPq ? (authorityKeyPq instanceof crypto.KeyObject ? authorityKeyPq : crypto.createPrivateKey(authorityKeyPq)) : null;
+  if (authorityPq && authorityPq.asymmetricKeyType !== "ml-dsa-65") throw new Error("createTenantPolls: authorityKeyPq must be an ML-DSA-65 key");
   const root = apiBase.replace(/\/$/, "") + "/v1";
 
   /**
@@ -62,11 +68,13 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
   }
 
   async function send(type, dataJSON, refused) {
-    const signature = crypto.sign(null, openScopeMessage(tenant, "shyvoting", dataJSON), authority).toString("base64");
+    const message = openScopeMessage(tenant, "shyvoting", dataJSON);
+    const signature = crypto.sign(null, message, authority).toString("base64");
+    const pq = authorityPq ? `,"signature_pq":${JSON.stringify(crypto.sign(null, message, authorityPq).toString("base64"))}` : "";
     let r;
     try {
       r = await fetchImpl(`${root}/${tenant}/voting/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}`, signal: AbortSignal.timeout(15000) });
+        body: `{"type":${type},"signature":${JSON.stringify(signature)}${pq},"data":${dataJSON}}`, signal: AbortSignal.timeout(15000) });
     } catch { throw new TenantPollError(503, "Ledger unavailable", "ledger_unavailable"); }
     const body = await r.json().catch(() => ({}));
     if (r.status !== 200 || !body.ok) throw new TenantPollError(r.status === 422 ? 422 : 503, body.error || refused, "ledger_refused");
