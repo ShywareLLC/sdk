@@ -3,7 +3,7 @@
 // The same flow Thumbprint's ballots use (votingClient.js), for any core whose
 // writes go through the admission gate (today: store):
 //
-//   1. The device holds an Ed25519 key that never leaves it.
+//   1. The device holds an ML-DSA-65 key that never leaves it.
 //   2. The enclave enrolls that key for one scope (tenant/core/scoping_id):
 //      idv_attestation_sig over sha256(device_pub || scope || identity_hash).
 //      Wallet tenants prove the wallet (enrollWithWallet); Didit tenants use
@@ -20,7 +20,9 @@
 // supersedes it (old_submission_id), "withdraw" removes it and its identity.
 
 // Enrollment (wallet, Didit) is shared with every core: enrollment.js.
-export { walletEnrollmentMessage, walletEnrollmentMessagePq, enrollWithWallet, walletHolderRef, createEnrollmentCommitment, enrollDeviceSecret, attestScope } from "./enrollment.js";
+export { walletEnrollmentMessage, enrollWithWallet, walletHolderRef, createEnrollmentCommitment, enrollDeviceSecret, attestScope } from "./enrollment.js";
+
+import { generateKey, keyFromSeed } from "./mldsa.js";
 
 const encoder = new TextEncoder();
 
@@ -75,13 +77,19 @@ export function ownerHash(devicePubHex, scope) {
 }
 
 /**
- * A device key for one scope. Non-extractable by default: keep the CryptoKeyPair
- * itself (IndexedDB stores CryptoKeys without exposing the private key).
+ * A device key for one scope: ML-DSA-65 (clients/utilities/mldsa.js). Keep
+ * seedHex on the device (it is the private key; browsers have no
+ * non-extractable ML-DSA key yet) and rebuild the key with deviceKeyFromSeed.
  */
-export async function createDeviceKey({ extractable = false } = {}) {
-  const keypair = await webCrypto().subtle.generateKey({ name: "Ed25519" }, extractable, ["sign", "verify"]);
-  const devicePubHex = toHex(await webCrypto().subtle.exportKey("raw", keypair.publicKey));
-  return { keypair, devicePubHex };
+export async function createDeviceKey() {
+  const keypair = await generateKey();
+  return { keypair, devicePubHex: keypair.publicKeyHex, seedHex: keypair.seedHex };
+}
+
+/** The device key createDeviceKey made, from its stored seed. */
+export async function deviceKeyFromSeed(seedHex) {
+  const keypair = await keyFromSeed(seedHex);
+  return { keypair, devicePubHex: keypair.publicKeyHex };
 }
 
 /**
@@ -98,7 +106,7 @@ export async function buildEnvelope({ op, scope, keypair, devicePubHex, enrollme
   const nonce = toHex(webCrypto().getRandomValues(new Uint8Array(32)));
   const beaconHash = String(beacon.hash).toLowerCase();
   const payloadJSON = op === "withdraw" ? null : JSON.stringify(payload);
-  const sig = await webCrypto().subtle.sign("Ed25519", keypair.privateKey, encoder.encode(await deviceMessage(op, nonce, scopeStr, payloadJSON)));
+  const sig = await keypair.sign(encoder.encode(await deviceMessage(op, nonce, scopeStr, payloadJSON)));
   const data = {
     scoping_id: scope.scopingId,
     device_pub_key: devicePubHex,

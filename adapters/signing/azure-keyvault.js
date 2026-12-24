@@ -31,6 +31,7 @@ export class AzureKeyVaultSigningInterface extends SigningInterface {
     keyVersion = process.env.AZURE_KEY_VERSION || '',
   } = {}) {
     super();
+    throw new Error('AzureKeyVaultSigningInterface is retired: Shyware signs with ML-DSA-65 only, from a portable seed (SoftwareSigningInterface). Cloud KMS keys are P-256 and would lock the key to one provider.');
     // Accept either a full key URI in keyId or separate vault/key/version parts.
     if (keyId) {
       // Parse vault URL, key name, and version from the full URI.

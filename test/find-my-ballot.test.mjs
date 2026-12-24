@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
 import { createVotingClient, ballotOwnerCommitment, pickOwnBallot } from "../clients/embodiments/votingClient.js";
+import { generateKey } from "../clients/utilities/mldsa.js";
+import { verifies } from "./_mldsa.mjs";
 
 const chainCommitment = (pub, poll) =>
   createHash("sha256").update(`partition-migration-auth:${pub}:${poll}`).digest("hex");
@@ -26,8 +28,8 @@ test("only this key's current ballot is picked", () => {
 });
 
 test("findMyBallot reads the public ledger with the device's own key and sends nothing identifying", async () => {
-  const keypair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
-  const pub = Buffer.from(await crypto.subtle.exportKey("raw", keypair.publicKey)).toString("hex");
+  const keypair = await generateKey();
+  const pub = keypair.publicKeyHex;
   const calls = [];
   const fetchStub = async (url, init = {}) => {
     calls.push({ url: String(url), init });
@@ -45,8 +47,8 @@ test("findMyBallot reads the public ledger with the device's own key and sends n
 });
 
 test("with no ballot under this key, findMyBallot asks the RA for the id only and reads the choices from the ledger", async () => {
-  const keypair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
-  const pub = Buffer.from(await crypto.subtle.exportKey("raw", keypair.publicKey)).toString("hex");
+  const keypair = await generateKey();
+  const pub = keypair.publicKeyHex;
   const identityHash = "e".repeat(64);
   let target = null, targetStatus = 200;
   const fetchStub = async (url, init = {}) => {
@@ -70,9 +72,7 @@ test("with no ballot under this key, findMyBallot asks the RA for the id only an
     assert.deepEqual(await client.findMyBallot({ scopingId: "P1", keypair, device }), { submissionId: "b2", choices: ["yes"] });
     assert.equal(target.identity_hash, identityHash);
     assert.equal(target.voter_pub_key, pub);
-    const key = await crypto.subtle.importKey("raw", Buffer.from(pub, "hex"), { name: "Ed25519" }, false, ["verify"]);
-    assert.ok(await crypto.subtle.verify("Ed25519", key, Buffer.from(target.device_sig, "base64"),
-      new TextEncoder().encode(`shyware-recovery-target:v1:P1:${identityHash}:${target.timestamp}`)));
+    assert.ok(verifies(pub, new TextEncoder().encode(`shyware-recovery-target:v1:P1:${identityHash}:${target.timestamp}`), target.device_sig));
     targetStatus = 404;
     assert.equal(await client.findMyBallot({ scopingId: "P1", keypair, device }), null, "no live ballot");
   } finally {

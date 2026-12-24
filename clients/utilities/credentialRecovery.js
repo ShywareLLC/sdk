@@ -24,7 +24,7 @@ async function signedPost({ apiBase, gateBase, ledger, tenant, device, keypair, 
   const { identity_hash, idv_attestation_sig } = await attestScope({ gateBase, device, devicePubHex, scope, ledger, fetchImpl });
   const timestamp = Date.now();
   const nonce = toHex(globalThis.crypto.getRandomValues(new Uint8Array(16)));
-  const sig = await globalThis.crypto.subtle.sign({ name: "Ed25519" }, keypair.privateKey, encoder.encode(message(scope, timestamp, nonce)));
+  const sig = await keypair.sign(encoder.encode(message(scope, timestamp, nonce)));
   const r = await fetchImpl(apiBase.replace(/\/$/, "") + prefix + path, {
     method: "POST", headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({ device_pub_key: devicePubHex, identity_hash, idv_attestation_sig, timestamp, nonce, device_sig: toBase64(sig) }),
@@ -41,7 +41,7 @@ async function signedPost({ apiBase, gateBase, ledger, tenant, device, keypair, 
  * @param {string} o.ledger         the tenant's ledger name at the enclave (e.g. "community")
  * @param {string} o.tenant
  * @param {object} o.device         from enrollDeviceSecret
- * @param {CryptoKeyPair} o.keypair Ed25519 (createDeviceKey)
+ * @param {object} o.keypair       ML-DSA-65 key (createDeviceKey)
  * @param {string} o.devicePubHex
  * @param {string}[o.prefix]        default "/api/credentials"
  * @param {object}[o.headers]       e.g. the consumer's auth header

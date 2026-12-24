@@ -5,12 +5,14 @@ import { createRequire } from "node:module";
 
 import { issueMessage as clientMessage, recoveryScope as clientScope, requestCredential, revokeCredential } from "../clients/utilities/credentialRecovery.js";
 import { createDeviceKey } from "../clients/utilities/twoListClient.js";
+import { mldsaKey } from "./_mldsa.mjs";
+const rawHex = (k) => mldsaKey.rawPublicHex(k);
 
 const require = createRequire(import.meta.url);
 const { mountCredentialRecovery, identusIssuer, memoryRecords, sqlRecords, recoveryScope, issueMessage } = require("../adapters/server/credentialRecovery.cjs");
 
-const enclave = crypto.generateKeyPairSync("ed25519");
-const enclavePubHex = enclave.publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
+const enclave = crypto.generateKeyPairSync("ml-dsa-65");
+const enclavePubHex = rawHex(enclave.publicKey);
 const SCOPE = "bigglom-com/recovery/holder";
 const person = "77".repeat(32);
 
@@ -84,8 +86,8 @@ test("different people get different holder_refs", async () => {
   const call = harness({ tenant: "bigglom-com", authorityPubKeyHex: enclavePubHex, issuer, records });
   for (const who of ["77", "88"]) {
     const ih = who.repeat(32);
-    const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
-    const pub = publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
+    const { privateKey, publicKey } = crypto.generateKeyPairSync("ml-dsa-65");
+    const pub = rawHex(publicKey);
     const timestamp = Date.now(), nonce = crypto.randomBytes(16).toString("hex");
     const res = await call({ device_pub_key: pub, identity_hash: ih, timestamp, nonce,
       idv_attestation_sig: crypto.sign(null, crypto.createHash("sha256").update(pub + SCOPE + ih).digest(), enclave.privateKey).toString("base64"),
@@ -101,8 +103,8 @@ test("refuses unenrolled keys, other scopes, bad device signatures, stale and re
   const issuer = fakeIssuer();
   let t = 1_000_000;
   const call = harness({ tenant: "bigglom-com", authorityPubKeyHex: enclavePubHex, issuer, records: memoryRecords(), now: () => t });
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
-  const pub = publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ml-dsa-65");
+  const pub = rawHex(publicKey);
   const attest = (scope) => crypto.sign(null, crypto.createHash("sha256").update(pub + scope + person).digest(), enclave.privateKey).toString("base64");
   const req = (o = {}) => {
     const timestamp = o.timestamp ?? t, nonce = o.nonce ?? crypto.randomBytes(16).toString("hex");
@@ -110,7 +112,7 @@ test("refuses unenrolled keys, other scopes, bad device signatures, stale and re
       device_sig: crypto.sign(null, Buffer.from(issueMessage(o.signScope ?? SCOPE, timestamp, nonce)), privateKey).toString("base64") };
   };
   assert.equal((await call(req({ att: attest("keybox/store/vault-1") }))).status, 403);
-  assert.equal((await call(req({ att: crypto.randomBytes(64).toString("base64") }))).status, 403);
+  assert.equal((await call(req({ att: crypto.randomBytes(3309).toString("base64") }))).status, 403);
   assert.equal((await call(req({ signScope: "other/recovery/holder" }))).status, 403);
   assert.equal((await call(req({ timestamp: t - 10 * 60 * 1000 }))).status, 403);
   const ok = req();
@@ -180,8 +182,8 @@ test("revoke: the same person ends their credential; an issue signature can't be
   assert.equal(await records.get(person), null, "the issuer's record is gone");
 
   // an /issue request body, replayed at /revoke, fails the signature check
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
-  const pub = publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ml-dsa-65");
+  const pub = rawHex(publicKey);
   const timestamp = Date.now(), nonce = crypto.randomBytes(16).toString("hex");
   const body = { device_pub_key: pub, identity_hash: person, timestamp, nonce,
     idv_attestation_sig: crypto.sign(null, crypto.createHash("sha256").update(pub + SCOPE + person).digest(), enclave.privateKey).toString("base64"),

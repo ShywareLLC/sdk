@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 
-import { buildEnvelope, createDeviceKey, deviceMessage, enrollWithWallet, walletHolderRef, ownerHash, scopeString, submissionId, walletEnrollmentMessage, walletEnrollmentMessagePq } from "../clients/utilities/twoListClient.js";
+import { buildEnvelope, createDeviceKey, deviceMessage, enrollWithWallet, walletHolderRef, ownerHash, scopeString, submissionId, walletEnrollmentMessage } from "../clients/utilities/twoListClient.js";
+import { mldsaKey } from "./_mldsa.mjs";
+const rawHex = (k) => mldsaKey.rawPublicHex(k);
 
 const require = createRequire(import.meta.url);
 const { mountTwoListRoutes } = require("../adapters/server/twoListRoutes.cjs");
@@ -11,8 +13,8 @@ const { mountTwoListRoutes } = require("../adapters/server/twoListRoutes.cjs");
 const scope = { tenant: "keybox", core: "store", scopingId: "vault-1" };
 const beacon = { hash: "AB".repeat(32), height: "41" };
 const enrollment = { identity_hash: "11".repeat(32), idv_attestation_sig: "c2ln" };
-const authority = crypto.generateKeyPairSync("ed25519");
-const authorityPubKeyHex = authority.publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
+const authority = crypto.generateKeyPairSync("ml-dsa-65");
+const authorityPubKeyHex = rawHex(authority.publicKey);
 const enrolled = (devicePubHex) => ({ identity_hash: enrollment.identity_hash,
   idv_attestation_sig: crypto.sign(null, crypto.createHash("sha256").update(devicePubHex + "keybox/store/vault-1" + enrollment.identity_hash).digest(), authority.privateKey).toString("base64") });
 const sha = (v) => crypto.createHash("sha256").update(v).digest("hex");
@@ -30,8 +32,7 @@ test("an envelope carries the device's signature over op, nonce, scope and paylo
   assert.equal(id, sha(Buffer.from(d.beacon_block_hash + d.submission_nonce, "hex")));
   const msg = `submit:${d.submission_nonce}:keybox/store/vault-1:${sha(d.payload_json)}`;
   assert.equal(await deviceMessage("submit", d.submission_nonce, "keybox/store/vault-1", d.payload_json), msg);
-  const pub = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(devicePubHex, "hex")]), format: "der", type: "spki" });
-  assert.ok(crypto.verify(null, Buffer.from(msg), pub, Buffer.from(d.device_sig, "base64")));
+  assert.ok(mldsaKey.verify(devicePubHex, msg, d.device_sig));
   assert.equal(await ownerHash(devicePubHex, "keybox/store/vault-1"), sha(`two-list-owner:${devicePubHex}:keybox/store/vault-1`));
 });
 
@@ -49,19 +50,19 @@ test("withdraw signs an empty payload hash and replace and withdraw name the old
 test("wallet enrollment sends the wallet's signature over the enclave's message", async () => {
   let sent;
   const fetchImpl = async (url, init) => { sent = { url, body: JSON.parse(init.body) }; return { ok: true, json: async () => ({ ...enrollment }) }; };
-  const got = await enrollWithWallet({ gateBase: "https://gate.test/", ledger: "community", scope: "keybox/store/vault-1", devicePubHex: "33".repeat(32),
+  const got = await enrollWithWallet({ gateBase: "https://gate.test/", ledger: "community", scope: "keybox/store/vault-1", devicePubHex: "33".repeat(1952),
     address: "0x" + "ab".repeat(20), personalSign: async (m) => "sig:" + m, now: () => 1_700_000_000_000, fetchImpl });
   assert.deepEqual(got, enrollment);
   assert.equal(sent.url, "https://gate.test/enroll/wallet");
-  assert.equal(sent.body.wallet_sig, "sig:" + walletEnrollmentMessage("keybox/store/vault-1", "33".repeat(32), 1_700_000_000));
+  assert.equal(sent.body.wallet_sig, "sig:" + await walletEnrollmentMessage("keybox/store/vault-1", "33".repeat(1952), 1_700_000_000));
   assert.equal(sent.body.issued_at, 1_700_000_000);
 });
 
 test("a wallet poll enrollment carries the tenant's grant and returns the weight it binds; refusals keep their code", async () => {
   const sent = [];
   const reply = (status, body) => async (url, init) => { sent.push({ url, body: JSON.parse(init.body) }); return { ok: status === 200, status, json: async () => body }; };
-  const base = { gateBase: "https://gate.test", ledger: "community", devicePubHex: "33".repeat(32), address: "0x" + "ab".repeat(20), personalSign: async (m) => "sig:" + m, now: () => 1_700_000_000_000 };
-  const grant = { payload: { contract: "shyware-grant-v1", scope: "dao/voting/p1", weight: 40 }, authority_key: "44".repeat(32), signature: "55".repeat(64) };
+  const base = { gateBase: "https://gate.test", ledger: "community", devicePubHex: "33".repeat(1952), address: "0x" + "ab".repeat(20), personalSign: async (m) => "sig:" + m, now: () => 1_700_000_000_000 };
+  const grant = { payload: { contract: "shyware-grant-v1", scope: "dao/voting/p1", weight: 40 }, authority_key: "44".repeat(1952), signature: "55".repeat(3309) };
 
   const got = await enrollWithWallet({ ...base, scope: "dao/voting/p1", grant, fetchImpl: reply(200, { ...enrollment, weight: 40 }) });
   assert.deepEqual(got, { ...enrollment, weight: 40 });
@@ -125,16 +126,16 @@ test("the server routes fix the tenant, forward to the ledger API and record lin
 test("a Didit device credential attests a ledger scope with the enclave's HMAC request", async () => {
   const { attestScope } = await import("../clients/utilities/enrollment.js");
   let sent;
-  const sigHex = "ab".repeat(64);
+  const sigHex = "ab".repeat(3309);
   const fetchImpl = async (url, init) => { sent = { url, body: JSON.parse(init.body) }; return { ok: true, json: async () => ({ identity_hash: "44".repeat(32), idv_attestation_sig: sigHex }) }; };
   const device = { userId: "vaults-biz:sub-1", deviceId: "0f0e0d0c-0b0a-4908-8706-050403020100", secretHex: "55".repeat(32), identityKeyHex: "66".repeat(32) };
-  const out = await attestScope({ gateBase: "https://gate.test", device, devicePubHex: "77".repeat(32), scope: "vaults-biz/store/vault-1", ledger: "community", fetchImpl });
+  const out = await attestScope({ gateBase: "https://gate.test", device, devicePubHex: "77".repeat(1952), scope: "vaults-biz/store/vault-1", ledger: "community", fetchImpl });
   const b = sent.body;
   assert.equal(sent.url, "https://gate.test/attest");
   assert.equal(b.poll_id, "vaults-biz/store/vault-1");
   assert.equal(b.ledger, "community");
   const expected = crypto.createHmac("sha256", Buffer.from(device.secretHex, "hex"))
-    .update(["shyware-ballot-key-request-v1", device.userId, device.deviceId, "77".repeat(32), "vaults-biz/store/vault-1", b.timestamp].join("\n")).digest("hex");
+    .update(["shyware-ballot-key-request-v1", device.userId, device.deviceId, "77".repeat(1952), "vaults-biz/store/vault-1", b.timestamp].join("\n")).digest("hex");
   assert.equal(b.mac, expected);
   assert.equal(out.idv_attestation_sig, Buffer.from(sigHex, "hex").toString("base64"));
   assert.equal(out.identity_hash, "44".repeat(32));
@@ -158,18 +159,10 @@ test("a consumer's Didit session names the tenant's account and carries only the
   assert.equal((await call(handlers, { uid: "sub-1", body: {} })).code, 400);
 });
 
-test("a hybrid device key: the wallet signs its ML-DSA-65 hash and the enrollment carries the PQ signature", async () => {
-  const { createHash } = await import("node:crypto");
-  const pq = "ab".repeat(1952);
-  const msg = await walletEnrollmentMessagePq("bigglom/voting/p1", "33".repeat(32), 1_700_000_000, pq);
-  assert.equal(msg, walletEnrollmentMessage("bigglom/voting/p1", "33".repeat(32), 1_700_000_000) + "\ndevice_pq: " + createHash("sha256").update(Buffer.from(pq, "hex")).digest("hex"));
-  let sent;
-  const fetchImpl = async (url, init) => { sent = JSON.parse(init.body); return new Response(JSON.stringify({ identity_hash: "44".repeat(32), idv_attestation_sig: "c2ln", idv_attestation_sig_pq: "cHE=" }), { status: 200 }); };
-  const out = await enrollWithWallet({ gateBase: "https://e.example", ledger: "community", scope: "bigglom/voting/p1", devicePubHex: "33".repeat(32), devicePqPubHex: pq,
-    address: "0x" + "11".repeat(20), personalSign: async (m) => "sig:" + m, now: () => 1_700_000_000_000, fetchImpl });
-  assert.equal(sent.device_pub_key_pq, pq);
-  assert.equal(sent.wallet_sig, "sig:" + msg);
-  assert.equal(out.idv_attestation_sig_pq, "cHE=");
-  await assert.rejects(enrollWithWallet({ gateBase: "https://e.example", ledger: "community", scope: "bigglom/voting/p1", devicePubHex: "33".repeat(32), devicePqPubHex: "ab",
-    address: "0x" + "11".repeat(20), personalSign: async (m) => m, fetchImpl }), /ML-DSA-65/);
+test("the wallet signs the SHA-256 of the ML-DSA-65 device key, the line the enclave rebuilds", async () => {
+  const key = "ab".repeat(1952);
+  const msg = await walletEnrollmentMessage("bigglom/voting/p1", key, 1_700_000_000);
+  assert.equal(msg, "Shyware enrollment\nscope: bigglom/voting/p1\ndevice: " + sha(Buffer.from(key, "hex")) + "\nissued: 1700000000");
+  await assert.rejects(enrollWithWallet({ gateBase: "https://e.example", ledger: "community", scope: "bigglom/voting/p1", devicePubHex: "33".repeat(32),
+    address: "0x" + "11".repeat(20), personalSign: async (m) => m, fetchImpl: async () => { throw new Error("not reached"); } }), /ML-DSA-65/);
 });

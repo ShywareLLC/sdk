@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import { ledgerTenant, voteScope } from "../clients/utilities/tenancy.js";
 import { createVotingClient } from "../clients/embodiments/votingClient.js";
+import { generateKey } from "../clients/utilities/mldsa.js";
+import { verifies } from "./_mldsa.mjs";
 
 const seda = { contract_version: "shyvoting-v1", app: { id: "seda-haqq" },
   identity: { attestation_service_base_url: "https://enclave.test" },
@@ -20,8 +22,8 @@ test("a shared-ledger deployment is a tenant there; a dedicated chain is not", (
 });
 
 test("a tenant's keys are attested for its full scope on its ledger, and the RA read signs over it", async () => {
-  const keypair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
-  const pub = Buffer.from(await crypto.subtle.exportKey("raw", keypair.publicKey)).toString("hex");
+  const keypair = await generateKey();
+  const pub = keypair.publicKeyHex;
   const identityHash = "e".repeat(64);
   let attest = null, target = null;
   const fetchStub = async (url, init = {}) => {
@@ -40,9 +42,7 @@ test("a tenant's keys are attested for its full scope on its ledger, and the RA 
     assert.equal(attest.poll_id, "seda-haqq/voting/P1");
     assert.equal(attest.ledger, "community");
     assert.equal(target.poll_id, "P1", "the relay is the tenant's: it takes the poll id");
-    const key = await crypto.subtle.importKey("raw", Buffer.from(pub, "hex"), { name: "Ed25519" }, false, ["verify"]);
-    assert.ok(await crypto.subtle.verify("Ed25519", key, Buffer.from(target.device_sig, "base64"),
-      new TextEncoder().encode(`shyware-recovery-target:v1:seda-haqq/voting/P1:${identityHash}:${target.timestamp}`)));
+    assert.ok(verifies(pub, new TextEncoder().encode(`shyware-recovery-target:v1:seda-haqq/voting/P1:${identityHash}:${target.timestamp}`), target.device_sig));
   } finally {
     globalThis.fetch = original;
   }

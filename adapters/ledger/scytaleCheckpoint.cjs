@@ -186,7 +186,7 @@ function createSignedCheckpoint(checkpoint, privateKeyPem) {
     ...checkpoint,
     signature: signature.toString("base64"),
     signer: {
-      algorithm: "ed25519",
+      algorithm: keyObject.asymmetricKeyType,
       publicKeyPem: String(publicKeyPem),
       publicKeyFingerprint: signerFingerprint,
     },

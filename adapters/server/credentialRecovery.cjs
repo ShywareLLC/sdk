@@ -32,11 +32,11 @@
 // scope's identity_hash into a credential's claims (that would be a join key).
 
 const crypto = require("node:crypto");
+const mldsa = require("./mldsaKey.cjs");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const FRESH_MS = 5 * 60 * 1000;
 
-const edKey = (hex) => crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(hex, "hex")]), format: "der", type: "spki" });
 
 /** The scope a tenant's holders enroll under for recovery. */
 const recoveryScope = (tenant) => `${tenant}/recovery/holder`;
@@ -50,11 +50,11 @@ const revokeMessage = (scope, timestamp, nonce) => `credential-revoke:${scope}:$
 function enrolledAndSigned(body, scope, authorityKey, now, message = issueMessage) {
   try {
     const { device_pub_key: pub, identity_hash: ih, idv_attestation_sig: att, timestamp, nonce, device_sig: sig } = body || {};
-    if (!HEX32.test(pub || "") || !HEX32.test(ih || "") || !/^[0-9a-f]{32,64}$/.test(nonce || "")) return false;
+    if (!mldsa.PUB_HEX.test(pub || "") || !HEX32.test(ih || "") || !/^[0-9a-f]{32,64}$/.test(nonce || "")) return false;
     if (!Number.isFinite(timestamp) || Math.abs(now - timestamp) > FRESH_MS) return false;
-    if (!crypto.verify(null, Buffer.from(message(scope, timestamp, nonce)), edKey(pub), Buffer.from(sig || "", "base64"))) return false;
+    if (!mldsa.verify(pub, message(scope, timestamp, nonce), Buffer.from(sig || "", "base64"))) return false;
     const enrollment = crypto.createHash("sha256").update(pub + scope + ih).digest();
-    return crypto.verify(null, enrollment, authorityKey, Buffer.from(att || "", "base64"));
+    return mldsa.verify(authorityKey, enrollment, Buffer.from(att || "", "base64"));
   } catch {
     return false;
   }
@@ -160,7 +160,7 @@ function identusIssuer({ agentUrl, apiKey, issuingDID, schemaId, validityPeriod,
  * @param {import("express").Router} app
  * @param {object}   o
  * @param {string}   o.tenant
- * @param {string}   o.authorityPubKeyHex  the enclave's Ed25519 key (hex)
+ * @param {string}   o.authorityPubKeyHex  the enclave's ML-DSA-65 key (hex)
  * @param {{offer:function, revoke:function}} o.issuer
  * @param {{get:function, put:function, del?:function}} o.records  identity_hash -> { recordId, holderRef }
  * @param {function}[o.claimsFor]   async () => claims (default { member: tenant }); holder_ref is added
@@ -170,10 +170,10 @@ function identusIssuer({ agentUrl, apiKey, issuingDID, schemaId, validityPeriod,
 function mountCredentialRecovery(app, o) {
   const { tenant, authorityPubKeyHex, issuer, records, claimsFor, prefix = "/api/credentials", middleware = [], now = Date.now } = o || {};
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountCredentialRecovery: tenant is required");
-  if (!HEX32.test(authorityPubKeyHex || "")) throw new Error("mountCredentialRecovery: authorityPubKeyHex is required");
+  if (!mldsa.PUB_HEX.test(authorityPubKeyHex || "")) throw new Error("mountCredentialRecovery: authorityPubKeyHex (ML-DSA-65, hex) is required");
   if (!issuer?.offer || !issuer?.revoke) throw new Error("mountCredentialRecovery: issuer with offer() and revoke() is required");
   if (!records?.get || !records?.put) throw new Error("mountCredentialRecovery: records store is required");
-  const authorityKey = edKey(authorityPubKeyHex);
+  const authorityKey = mldsa.publicKeyFromHex(authorityPubKeyHex, "authorityPubKeyHex");
   const scope = recoveryScope(tenant);
   const seen = new Map(); // nonce -> expiry, so a captured request can't be replayed
   const locks = new Map(); // identity_hash -> pending promise, one issuance at a time per person

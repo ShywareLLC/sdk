@@ -22,17 +22,16 @@
 // authority's off-chain linkage store, which is this server's to keep.
 
 const crypto = require("node:crypto");
+const mldsa = require("./mldsaKey.cjs");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const SCOPE = /^[A-Za-z0-9._:-]{1,128}$/;
 
-const edKey = (hex) => crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(hex, "hex")]), format: "der", type: "spki" });
 const sha256 = (v) => crypto.createHash("sha256").update(v).digest("hex");
 
 // The checks the gate makes on the envelope itself (enrollment and device
 // signature), made here too so a forged envelope never reaches the linkage store.
-// /attest answers base64, /identus/attest hex.
-const sigBytes = (v) => Buffer.from(String(v || ""), /^[0-9a-f]{128}$/.test(String(v || "")) ? "hex" : "base64");
+// /attest answers base64, /identus/attest hex (mldsa.verify reads either).
 
 // Thumbprint's ballot signature (core ballotrules): "[update:]nonce:poll:" +
 // count, then each choice as "|<utf8 byte length>:<choice>".
@@ -48,13 +47,13 @@ function enrollmentDigest(pub, scope, identityHash, weight) {
 
 function ballotSigned({ type, data }, scope, authorityKey) {
   try {
-    if (!HEX32.test(data.voter_pub_key || "")) return false;
+    if (!mldsa.PUB_HEX.test(data.voter_pub_key || "")) return false;
     const nonce = type === 2 ? data.submission_nonce : data.new_submission_nonce;
     const choices = type === 2 ? data.choices : data.new_choices;
     if (!Array.isArray(choices) || choices.some((c) => typeof c !== "string")) return false;
     if (data.weight !== undefined && !(Number.isSafeInteger(data.weight) && data.weight >= 1)) return false;
-    if (!crypto.verify(null, Buffer.from(ballotMessage(type, nonce, data.scoping_id, choices)), edKey(data.voter_pub_key), Buffer.from(data.voter_sig || "", "base64"))) return false;
-    return crypto.verify(null, enrollmentDigest(data.voter_pub_key, scope, data.identity_hash, data.weight), authorityKey, sigBytes(data.idv_attestation_sig));
+    if (!mldsa.verify(data.voter_pub_key, ballotMessage(type, nonce, data.scoping_id, choices), Buffer.from(data.voter_sig || "", "base64"))) return false;
+    return mldsa.verify(authorityKey, enrollmentDigest(data.voter_pub_key, scope, data.identity_hash, data.weight), data.idv_attestation_sig);
   } catch {
     return false;
   }
@@ -62,13 +61,13 @@ function ballotSigned({ type, data }, scope, authorityKey) {
 
 function envelopeSigned({ op, data }, scope, authorityKey) {
   try {
-    if (!HEX32.test(data.device_pub_key || "")) return false;
+    if (!mldsa.PUB_HEX.test(data.device_pub_key || "")) return false;
     const payloadHash = op === "withdraw" ? "" : (typeof data.payload_json === "string" ? sha256(data.payload_json) : null);
     if (payloadHash === null) return false;
     const message = `${op}:${data.submission_nonce}:${scope}:${payloadHash}`;
-    if (!crypto.verify(null, Buffer.from(message), edKey(data.device_pub_key), Buffer.from(data.device_sig || "", "base64"))) return false;
+    if (!mldsa.verify(data.device_pub_key, message, Buffer.from(data.device_sig || "", "base64"))) return false;
     const enrollment = crypto.createHash("sha256").update(data.device_pub_key + scope + data.identity_hash).digest();
-    return crypto.verify(null, enrollment, authorityKey, sigBytes(data.idv_attestation_sig));
+    return mldsa.verify(authorityKey, enrollment, data.idv_attestation_sig);
   } catch {
     return false;
   }
@@ -89,16 +88,16 @@ function submissionId(beaconHex, nonceHex) {
  * @param {function}[o.onQueued]       async ({op, scoping_id, submission_id, identity_hash, old_submission_id});
  *                                   op is "cast" or "update" on voting
  * @param {function[]}[o.middleware]   e.g. [requireAuth] in front of submit
- * @param {string}   o.authorityPubKeyHex the admission gate's Ed25519 key (hex): envelopes
+ * @param {string}   o.authorityPubKeyHex the admission gate's ML-DSA-65 key (hex): envelopes
  *                                   it did not enroll, or not signed by their device, are refused
  * @param {function}[o.fetchImpl]
  */
 function mountTwoListRoutes(app, o) {
   const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], fetchImpl = globalThis.fetch } = o || {};
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountTwoListRoutes: tenant is required");
-  if (!HEX32.test(authorityPubKeyHex || "")) throw new Error("mountTwoListRoutes: authorityPubKeyHex is required");
+  if (!mldsa.PUB_HEX.test(authorityPubKeyHex || "")) throw new Error("mountTwoListRoutes: authorityPubKeyHex (ML-DSA-65, hex) is required");
   if (!["store", "voting"].includes(core)) throw new Error("mountTwoListRoutes: core must be store or voting");
-  const authorityKey = edKey(authorityPubKeyHex);
+  const authorityKey = mldsa.publicKeyFromHex(authorityPubKeyHex, "authorityPubKeyHex");
   const root = apiBase.replace(/\/$/, "") + "/v1";
   const served = (id) => SCOPE.test(id || "") && (!scopes || (typeof scopes === "function" ? scopes(id) : scopes.includes(id)));
 

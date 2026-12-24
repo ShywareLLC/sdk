@@ -204,7 +204,7 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, persist
     return Uint8Array.from(device.voteSeedHex.match(/../g), (h) => parseInt(h, 16));
   }
 
-  /** The Ed25519 keypair this browser signs `pollId` with: the same every time. */
+  /** The ML-DSA-65 key this browser signs `pollId` with: the same every time. */
   const voteKeypair = async (owner, pollId) => deriveVoteKeypair(voteSeed(owner), pollId, voteKeyInfo ? { infoPrefix: voteKeyInfo } : {});
 
   return { get, isTabOnly, forget, adopt, hasPending, start, finish, voteSeed, voteKeypair, readCache, setReadCache };

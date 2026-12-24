@@ -11,7 +11,7 @@
 // answers it; the enclave checks the presentation (issuer on the tenant's
 // manifest, holder binding, revocation) and signs the same statement as for
 // Didit:
-//   idv_attestation_sig = Ed25519_enclave( sha256(device_pub || signed_scope || identity_hash) )
+//   idv_attestation_sig = ML-DSA-65_enclave( sha256(device_pub || signed_scope || identity_hash) )
 // identity_hash is the person's Didit one for the full scope, so it is the
 // same on every device.
 //
@@ -23,7 +23,7 @@
 
 import { deviceProof, enclavePost, hexToBase64 } from "./enrollment.js";
 
-const HEX32 = /^[0-9a-f]{64}$/;
+const KEY_HEX = /^[0-9a-f]{3904}$/; // ML-DSA-65 public key
 
 /**
  * Asks the enclave for a proof request for one scope.
@@ -31,7 +31,7 @@ const HEX32 = /^[0-9a-f]{64}$/;
  *   DIDComm out-of-band request for the holder's wallet (link or QR code).
  */
 export async function requestPresentation({ gateBase, ledger, scope, devicePubHex, fetchImpl }) {
-  if (!HEX32.test(devicePubHex || "")) throw new Error("devicePubHex must be 32-byte hex");
+  if (!KEY_HEX.test(devicePubHex || "")) throw new Error("devicePubHex must be a 1952-byte ML-DSA-65 key in hex");
   const r = await enclavePost(gateBase, "/identus/presentation-request", { ledger, scope, voter_pub_key: devicePubHex }, fetchImpl);
   return { presentationId: r.presentation_id, invitationUrl: r.invitation_url };
 }
@@ -43,15 +43,13 @@ export async function requestPresentation({ gateBase, ledger, scope, devicePubHe
  *   device_not_enrolled, credential_not_yours, not_verified, challenge_mismatch,
  *   holder_mismatch, no_credential, revoked, expired.
  * @param {object} o.device  the Didit device credential (enrollDeviceSecret), enrolled for this tenant
- * @param {string}[o.devicePqPubHex] a hybrid pair's ML-DSA-65 public key (hex): the device proof covers it and
- *   the result carries idv_attestation_sig_pq (base64) for buildBallot
  */
-export async function checkPresentation({ gateBase, ledger, scope, device, devicePubHex, devicePqPubHex, presentationId, grant, fetchImpl = globalThis.fetch }) {
+export async function checkPresentation({ gateBase, ledger, scope, device, devicePubHex, presentationId, grant, fetchImpl = globalThis.fetch }) {
   if (!gateBase) throw new Error("the enrollment authority's URL is not configured");
-  const proof = await deviceProof({ device, devicePubHex, scope, devicePqPubHex });
+  const proof = await deviceProof({ device, devicePubHex, scope });
   const res = await fetchImpl(`${gateBase.replace(/\/$/, "")}/identus/attest`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ledger, scope, voter_pub_key: devicePubHex, ...(devicePqPubHex ? { voter_pub_key_pq: devicePqPubHex } : {}), presentation_id: presentationId, ...proof, ...(grant ? { grant } : {}) }),
+    body: JSON.stringify({ ledger, scope, voter_pub_key: devicePubHex, presentation_id: presentationId, ...proof, ...(grant ? { grant } : {}) }),
   });
   const body = await res.json().catch(() => ({}));
   if (res.status === 202) return null;
@@ -67,7 +65,6 @@ export async function checkPresentation({ gateBase, ledger, scope, device, devic
     idvAttestationSigHex: body.idv_attestation_sig,
     signed_scope: body.signed_scope,
     ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}),
-    ...(body.idv_attestation_sig_pq ? { idv_attestation_sig_pq: body.idv_attestation_sig_pq } : {}),
   };
 }
 

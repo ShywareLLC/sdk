@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createDiditDevice } from "../clients/utilities/diditDevice.js";
 import { deriveVoteKeypair } from "../clients/utilities/voteKeys.js";
+import { verify as mldsaVerify } from "../clients/utilities/mldsa.js";
 
 class MemStorage {
   constructor() { this.m = new Map(); }
@@ -16,12 +17,12 @@ test("voteKeys: same key per poll, different across polls and prefixes", async (
   const seed = new Uint8Array(32).fill(7);
   const a = await deriveVoteKeypair(seed, "p1"), b = await deriveVoteKeypair(seed, "p1");
   const c = await deriveVoteKeypair(seed, "p2"), d = await deriveVoteKeypair(seed, "p1", { infoPrefix: "populist-web-vote-key-v1" });
-  assert.match(a.publicKeyHex, /^[0-9a-f]{64}$/);
+  assert.match(a.publicKeyHex, /^[0-9a-f]{3904}$/);
   assert.equal(a.publicKeyHex, b.publicKeyHex);
   assert.notEqual(a.publicKeyHex, c.publicKeyHex);
   assert.notEqual(a.publicKeyHex, d.publicKeyHex);
-  const sig = await crypto.subtle.sign("Ed25519", a.privateKey, new Uint8Array([1, 2]));
-  assert.ok(await crypto.subtle.verify("Ed25519", b.publicKey, sig, new Uint8Array([1, 2])));
+  const sig = await a.sign(new Uint8Array([1, 2]));
+  assert.ok(await mldsaVerify(b.publicKeyHex, new Uint8Array([1, 2]), sig));
   await assert.rejects(deriveVoteKeypair(new Uint8Array(8), "p1"));
 });
 

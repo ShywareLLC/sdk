@@ -4,17 +4,20 @@ import crypto from "node:crypto";
 import { createRequire } from "node:module";
 
 import { buildBallot, ballotMessage, ballotOwnerHash, recoveryTargetRequest, pollScope } from "../clients/utilities/tenantBallot.js";
+import { mldsaKey } from "./_mldsa.mjs";
+import { generateKey } from "../clients/utilities/mldsa.js";
+const rawHex = (k) => mldsaKey.rawPublicHex(k);
 
 const require = createRequire(import.meta.url);
 const { mountTwoListRoutes, enrollmentDigest } = require("../adapters/server/twoListRoutes.cjs");
-const enclave = crypto.generateKeyPairSync("ed25519");
-const enclaveHex = enclave.publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex");
+const enclave = crypto.generateKeyPairSync("ml-dsa-65");
+const enclaveHex = rawHex(enclave.publicKey);
 const beacon = { hash: "ab".repeat(32), height: 9 };
 const ih = "11".repeat(32);
 
 async function deviceKey() {
-  const keypair = await crypto.webcrypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
-  return { keypair, pub: Buffer.from(await crypto.webcrypto.subtle.exportKey("raw", keypair.publicKey)).toString("hex") };
+  const keypair = await generateKey();
+  return { keypair, pub: keypair.publicKeyHex };
 }
 const enroll = (pub, weight) => ({ identity_hash: ih, weight, idv_attestation_sig: crypto.sign(null, enrollmentDigest(pub, pollScope("bigglom", "o1-p"), ih, weight), enclave.privateKey).toString("hex") });
 
@@ -64,7 +67,7 @@ test("a weighted ballot built on the device is accepted by the server and queued
 
 test("the device's ballot passes the enclave's release builder", async (t) => {
   let sep;
-  try { sep = require("/Users/nick/Desktop/Populist-external-repos/idv-enclave/separatedPublication.cjs"); } catch { return t.skip("enclave source not on this machine"); }
+  try { sep = require(new URL("../../idv-enclave/separatedPublication.cjs", import.meta.url).pathname); } catch { return t.skip("enclave source not on this machine"); }
   const { keypair, pub } = await deviceKey();
   const { envelope } = await buildBallot({ pollId: "o1-p", keypair, voterPubHex: pub, enrollment: enroll(pub, 3), beacon, choices: ["yes"] });
   const poll = { poll_id: "o1-p", options: ["yes", "no"], voting_method: "plurality", status: "pending", start_time: 0, end_time: 9e9, weighted: true };
@@ -78,7 +81,6 @@ test("the device's ballot passes the enclave's release builder", async (t) => {
 test("recovery target request is signed by the new key", async () => {
   const { keypair, pub } = await deviceKey();
   const body = await recoveryTargetRequest({ tenant: "bigglom", pollId: "o1-p", keypair, voterPubHex: pub, enrollment: enroll(pub, 3), now: () => 77 });
-  const k = crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(pub, "hex")]), format: "der", type: "spki" });
-  assert.ok(crypto.verify(null, Buffer.from(`shyware-recovery-target:v1:bigglom/voting/o1-p:${ih}:77`), k, Buffer.from(body.device_sig, "base64")));
+  assert.ok(mldsaKey.verify(pub, `shyware-recovery-target:v1:bigglom/voting/o1-p:${ih}:77`, body.device_sig));
   assert.equal(body.weight, 3);
 });

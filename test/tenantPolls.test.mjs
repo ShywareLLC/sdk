@@ -7,7 +7,7 @@ const require = createRequire(import.meta.url);
 const { createTenantPolls, openScopeMessage } = require("../adapters/server/tenantPolls.cjs");
 
 test("a tenant poll is signed by the tenant authority over the exact JSON the chain receives", async () => {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ml-dsa-65");
   let url, sent;
   const fetchImpl = async (u, init) => { url = u; sent = init.body; return new Response(JSON.stringify({ ok: true, height: "40" }), { status: 200 }); };
   const polls = createTenantPolls({ tenant: "seda-haqq", authorityKey: privateKey, apiBase: "http://ledger", fetchImpl, now: () => 1000 });
@@ -23,7 +23,7 @@ test("a tenant poll is signed by the tenant authority over the exact JSON the ch
 });
 
 test("bad polls are refused before anything is signed, and a ledger refusal is reported", async () => {
-  const { privateKey } = crypto.generateKeyPairSync("ed25519");
+  const { privateKey } = crypto.generateKeyPairSync("ml-dsa-65");
   let calls = 0;
   const polls = createTenantPolls({ tenant: "t", authorityKey: privateKey, fetchImpl: async () => { calls++; return new Response(JSON.stringify({ ok: false, error: "nope" }), { status: 422 }); } });
   for (const bad of [{ question: "", options: ["a", "b"] }, { question: "q", options: ["a"] }, { question: "q", options: ["a", "a"] },
@@ -35,7 +35,7 @@ test("bad polls are refused before anything is signed, and a ledger refusal is r
 });
 
 test("without a duration a poll is open-ended, and close() is signed by the tenant authority", async () => {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ml-dsa-65");
   const sent = [];
   const fetchImpl = async (u, init) => {
     if (!init.method) return new Response(JSON.stringify({ poll_id: "p2", status: "open" }), { status: 200 });
@@ -56,14 +56,14 @@ test("without a duration a poll is open-ended, and close() is signed by the tena
 });
 
 test("pause comes before delete: a running poll's delete is refused as not_paused", async () => {
-  const { privateKey } = crypto.generateKeyPairSync("ed25519");
+  const { privateKey } = crypto.generateKeyPairSync("ml-dsa-65");
   const polls = createTenantPolls({ tenant: "t", authorityKey: privateKey,
     fetchImpl: async () => new Response(JSON.stringify({ ok: false, error: "tx validation failed: pause the poll before deleting it" }), { status: 422 }) });
   await assert.rejects(polls.delete("p1"), (e) => e.status === 409 && e.code === "not_paused" && /Pause the poll/.test(e.message));
 });
 
 test("a pause or resume signs the poll's lifecycle round, so it can't be replayed", async () => {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ml-dsa-65");
   const sent = [], read = [];
   let round = 4;
   const fetchImpl = async (u, init) => {

@@ -1,6 +1,6 @@
 // Transport dispatch, not a local ledger decorator. The receiving server
 // discards dummy envelopes before calling canonical services.
-export const DISPATCH_BYTES = 32768;
+export const DISPATCH_BYTES = 65536; // core DispatchBytes: an ML-DSA-65 ballot is ~12 KB
 const encoder = new TextEncoder();
 
 // Kinds a dispatcher may carry by default: a ballot cast and a ballot update.

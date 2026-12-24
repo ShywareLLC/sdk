@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { createVotingClient } from "../clients/embodiments/votingClient.js";
+import { generateKey } from "../clients/utilities/mldsa.js";
+import { verifies } from "./_mldsa.mjs";
 
 test("a browser's reconciled update carries no receipt and its approved web session", async () => {
   const calls = [];
@@ -17,7 +19,7 @@ test("a browser's reconciled update carries no receipt and its approved web sess
   try {
     const manifest = { contract_version: "shyvoting-v1", identity: { attestation_service_base_url: "https://enclave.test" } };
     const client = createVotingClient({ defaultBase: "https://relay.test", fetchImpl: fetchStub, manifest });
-    const keypair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+    const keypair = await generateKey();
     const device = { userId: "u", deviceId: "d", secretHex: "00".repeat(32), identityKeyHex: "11" };
     const result = await client.updateVoteReconciled({ scopingId: "POLL", newChoices: ["yes"], device, keypair, webSession: { id: "s", secret: "x" } });
     const update = calls.find((c) => c.url === "https://relay.test/ballots/update").body;

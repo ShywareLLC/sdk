@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { requestPresentation, checkPresentation, awaitPresentation } from "../clients/utilities/identusPresentation.js";
 
-const pub = "c".repeat(64);
+const pub = "c".repeat(3904);
 const device = { userId: "bigglom:u1", deviceId: "00000000-0000-4000-8000-000000000001", secretHex: "11".repeat(32), identityKeyHex: "22".repeat(32) };
 const base = { gateBase: "https://enclave/", ledger: "community", scope: "bigglom/voting/p1", device, devicePubHex: pub };
 

@@ -3,6 +3,7 @@ import { SigningInterface } from './interface.js';
 export class AwsKmsSigningInterface extends SigningInterface {
   constructor({ keyId = process.env.SIGNING_KEY_ID || process.env.KMS_KEY_ID, region = process.env.CLOUD_REGION || process.env.AWS_REGION || 'us-east-1' } = {}) {
     super();
+    throw new Error('AwsKmsSigningInterface is retired: Shyware signs with ML-DSA-65 only, from a portable seed (SoftwareSigningInterface). Cloud KMS keys are P-256 and would lock the key to one provider.');
     if (!keyId) throw new Error('AwsKmsSigningInterface requires keyId or SIGNING_KEY_ID (or KMS_KEY_ID) env var');
     this._keyId = keyId;
     this._region = region;

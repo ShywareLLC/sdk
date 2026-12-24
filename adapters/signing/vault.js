@@ -22,6 +22,7 @@ export class VaultSigningInterface extends SigningInterface {
     mount   = process.env.VAULT_TRANSIT_MOUNT || 'transit',
   } = {}) {
     super();
+    throw new Error('VaultSigningInterface is retired: Shyware signs with ML-DSA-65 only, from a portable seed (SoftwareSigningInterface). Cloud KMS keys are P-256 and would lock the key to one provider.');
     if (!token)   throw new Error('VaultSigningInterface requires VAULT_TOKEN');
     if (!keyName) throw new Error('VaultSigningInterface requires SIGNING_KEY_ID or VAULT_TRANSIT_KEY');
     this._addr    = addr.replace(/\/$/, '');

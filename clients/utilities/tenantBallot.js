@@ -1,12 +1,12 @@
 // tenantBallot.js -- device side of a tenant's polls on a shared shyware
 // ledger (an organization's proposals). Callers only, no UI.
 //
-// The ballot is Thumbprint's: a per-poll Ed25519 key that never leaves the
+// The ballot is Thumbprint's: a per-poll ML-DSA-65 key that never leaves the
 // device signs "[update:]nonce:poll:<choices>", the enclave enrolls that key
 // for the full scope "tenant/voting/<poll>", and the consumer's server queues
 // the envelope for the admission gate (twoListRoutes core "voting").
 //
-// Keep each poll's key (persist the CryptoKeyPair, e.g. in IndexedDB): it is
+// Keep each poll's key (persist its seed, clients/utilities/voteKeys or mldsa): it is
 // what owns the ballot, so "change my vote" works without asking anyone.
 // After an erase the key is gone; the ballot stays counted, and a new key
 // changes it through a recovery update: the enclave signs the identity approval
@@ -18,16 +18,13 @@ import { submissionId, sha256Hex } from "./twoListClient.js";
 
 const encoder = new TextEncoder();
 const HEX32 = /^[0-9a-f]{64}$/;
+const KEY_HEX = /^[0-9a-f]{3904}$/; // ML-DSA-65 public key
 const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
 function toBase64(bytes) {
   let s = "";
   for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
   return btoa(s);
 }
-const subtle = () => {
-  if (!globalThis.crypto?.subtle) throw new Error("WebCrypto is required");
-  return globalThis.crypto.subtle;
-};
 
 /** "tenant/voting/<poll>". */
 export function pollScope(tenant, pollId) {
@@ -58,13 +55,13 @@ export const recoveryTargetMessage = (scope, identityHash, timestamp) => `shywar
  */
 export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enrollment, beacon, choices, oldSubmissionId, recoveryAuthorization }) {
   if (![2, 6].includes(type)) throw new Error("type is 2 (cast) or 6 (update)");
-  if (!HEX32.test(voterPubHex || "")) throw new Error("voterPubHex must be 32-byte hex");
+  if (!KEY_HEX.test(voterPubHex || "")) throw new Error("voterPubHex must be a 1952-byte ML-DSA-65 key in hex");
   if (!Array.isArray(choices) || (type === 2 && !choices.length)) throw new Error("choices are required");
   if (type === 6 && !HEX32.test(oldSubmissionId || "")) throw new Error("an update needs oldSubmissionId");
   const beaconHash = String(beacon?.hash || "").toLowerCase();
   if (!HEX32.test(beaconHash)) throw new Error("beacon {hash, height} is required");
   const nonce = toHex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
-  const sig = await subtle().sign("Ed25519", keypair.privateKey, encoder.encode(ballotMessage(type, nonce, pollId, choices)));
+  const sig = await keypair.sign(encoder.encode(ballotMessage(type, nonce, pollId, choices)));
   const data = {
     scoping_id: pollId,
     voter_pub_key: voterPubHex,
@@ -74,9 +71,6 @@ export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enro
     beacon_block_height: Number(beacon.height),
     voter_sig: toBase64(sig),
     ...(Number.isSafeInteger(enrollment.weight) ? { weight: enrollment.weight } : {}),
-    // Hybrid key (keypair.pq, voteKeys) the enclave bound: both signatures.
-    ...(keypair.pq && enrollment.idv_attestation_sig_pq ? { voter_pub_key_pq: keypair.pq.publicKeyHex,
-      voter_sig_pq: keypair.pq.sign(encoder.encode(ballotMessage(type, nonce, pollId, choices))), idv_attestation_sig_pq: enrollment.idv_attestation_sig_pq } : {}),
   };
   if (type === 2) Object.assign(data, { submission_nonce: nonce, choices: [...choices] });
   else Object.assign(data, { old_submission_id: oldSubmissionId, new_submission_nonce: nonce, new_choices: [...choices], ...(recoveryAuthorization ? { recovery_authorization: recoveryAuthorization } : {}) });
@@ -90,7 +84,7 @@ export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enro
 export async function recoveryTargetRequest({ tenant, pollId, keypair, voterPubHex, enrollment, now = () => Math.floor(Date.now() / 1000) }) {
   const scope = pollScope(tenant, pollId);
   const timestamp = now();
-  const sig = await subtle().sign("Ed25519", keypair.privateKey, encoder.encode(recoveryTargetMessage(scope, enrollment.identity_hash, timestamp)));
+  const sig = await keypair.sign(encoder.encode(recoveryTargetMessage(scope, enrollment.identity_hash, timestamp)));
   return { poll_id: pollId, identity_hash: enrollment.identity_hash, voter_pub_key: voterPubHex, idv_attestation_sig: enrollment.idv_attestation_sig,
     ...(Number.isSafeInteger(enrollment.weight) ? { weight: enrollment.weight } : {}), timestamp, device_sig: toBase64(sig) };
 }
@@ -167,8 +161,8 @@ export async function recoverAndChangeVote({ org, gateBase, ledger, tenant, orgI
   const d = draft.envelope.data;
   const approval = await authorizeRecovery({ gateBase, ledger, tenant, device,
     data: { scoping_id: pollId, identity_hash: d.identity_hash, old_submission_id: d.old_submission_id, voter_pub_key: voterPubHex, new_submission_nonce: d.new_submission_nonce, new_choices: d.new_choices } });
-  const { reconciliation_signature, reconciliation_signature_pq } = await org.cosignRecovery(approval);
-  d.recovery_authorization = { ...approval, reconciliation_signature, ...(reconciliation_signature_pq ? { reconciliation_signature_pq } : {}) };
+  const { reconciliation_signature } = await org.cosignRecovery(approval);
+  d.recovery_authorization = { ...approval, reconciliation_signature };
   return { ...(await org.submitBallot(draft.envelope)), submissionId: draft.submissionId, oldSubmissionId: target.old_submission_id };
 }
 

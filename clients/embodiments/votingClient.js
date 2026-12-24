@@ -11,6 +11,7 @@ import { CoverTrafficDispatcher, DISPATCH_BYTES } from "../../adapters/ledger/co
 import { createIdentityResolver } from "../../protocol/identity/identityClient.js";
 import { enrollDeviceSecret as sharedEnrollDeviceSecret, attestScope } from "../utilities/enrollment.js";
 import { ledgerTenant, voteScope } from "../utilities/tenancy.js";
+import { generateKey as generateMldsaKey } from "../utilities/mldsa.js";
 
 export { createBrowserKey, openDelegatedCredential, sealDelegatedCredential, encodeApprovalQr, parseApprovalQr, delegationReceipt, browserKeyCommitment } from "./browserDelegation.js";
 
@@ -160,20 +161,12 @@ export async function enrollDeviceSecret({ manifest, sessionId, userId, enrollme
 // credential. identityHash is the enclave's person-stable
 // sha256(document_key || poll_id); it goes on the wire as data.identity_hash
 // so the chain can verify the enclave's signature, which covers it.
-async function attestWithEnclave({ manifest, device, voterPubKeyHex, pollId, keypair = null }) {
+async function attestWithEnclave({ manifest, device, voterPubKeyHex, pollId }) {
   if (!device || !enclaveBase(manifest)) return null;
   // A tenant on a shared ledger attests "<tenant>/voting/<poll>" on it (tenancy.js).
-  const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: voterPubKeyHex, devicePqPubHex: keypair?.pq?.publicKeyHex,
+  const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: voterPubKeyHex,
     scope: voteScope(manifest, pollId), ledger: ledgerTenant(manifest)?.ledger });
-  return { idvAttestationSigHex: a.idvAttestationSigHex, identityHash: a.identity_hash, idvAttestationSigPq: a.idv_attestation_sig_pq };
-}
-
-// The hybrid signatures of a ballot (voter_pub_key_pq, voter_sig_pq over the same
-// device message, idv_attestation_sig_pq) when the key is hybrid (keypair.pq,
-// clients/utilities/voteKeys) and the enclave bound it; otherwise nothing.
-function pqFields(keypair, attestation, deviceMsg) {
-  if (!keypair?.pq || !attestation?.idvAttestationSigPq) return {};
-  return { voter_pub_key_pq: keypair.pq.publicKeyHex, voter_sig_pq: keypair.pq.sign(deviceMsg), idv_attestation_sig_pq: attestation.idvAttestationSigPq };
+  return { idvAttestationSigHex: a.idvAttestationSigHex, identityHash: a.identity_hash };
 }
 
 function hexToBase64(hexStr) {
@@ -254,7 +247,8 @@ async function buildVoteEnvelope({
   const hexNonce = bufToHex(nonceBytes);
   const choices = Array.isArray(payload) ? payload : [payload];
 
-  // Per-poll Ed25519 keypair -- the IDV provider never holds this private
+  // Per-poll ML-DSA-65 key (clients/utilities/voteKeys, or mldsa.generateKey)
+  // -- the IDV provider never holds this private
   // key (oracle-forgery prevention), only the resulting voter_pub_key/
   // voter_sig ever leave this function.
   //
@@ -269,17 +263,10 @@ async function buildVoteEnvelope({
   // iOS client, which had exactly this bug (VotingClient.buildBallot
   // generated Curve25519.Signing.PrivateKey() fresh every call) --
   // mirroring it here would just move the same bug to the web client.
-  if (!keypair) {
-    keypair = await requiredWebCrypto().subtle.generateKey(
-      { name: "Ed25519" },
-      true,
-      ["sign", "verify"]
-    );
-  }
-  const pubKeyRaw = await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey);
-  const voterPubKeyHex = bufToHex(pubKeyRaw);
+  if (!keypair) keypair = await generateMldsaKey();
+  const voterPubKeyHex = keypair.publicKeyHex;
   const deviceMsg = castSigMessage(hexNonce, scopingId, choices);
-  const voterSigBuf = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey, deviceMsg);
+  const voterSigBuf = await keypair.sign(deviceMsg);
   const voterSigBase64 = bufToBase64(voterSigBuf);
 
   const beacon = await fetchBeacon(getFn);
@@ -303,12 +290,11 @@ async function buildVoteEnvelope({
   // this value itself. Also used for local receipt bookkeeping, same value.
   let identityHash = null;
   // No didit_session_id on the ballot: it would be public on the ledger.
-  const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId, keypair });
+  const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
   if (attestation?.idvAttestationSigHex) {
     data.idv_attestation_sig = hexToBase64(attestation.idvAttestationSigHex);
     data.identity_hash = attestation.identityHash;
     identityHash = attestation.identityHash;
-    Object.assign(data, pqFields(keypair, attestation, deviceMsg));
   }
 
   return {
@@ -928,13 +914,12 @@ export function createVotingClient({
     }
     const nonceBytes = requiredWebCrypto().getRandomValues(new Uint8Array(32));
     const hexNonce = bufToHex(nonceBytes);
-    const pubKeyRaw = await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey);
-    const voterPubKeyHex = bufToHex(pubKeyRaw);
+    const voterPubKeyHex = keypair.publicKeyHex;
     // Matches ballotrules.BallotUpdateDeviceSigMessage in ShywareLLC/core:
     // the "update:" prefix keeps a cast signature from being replayed as an
     // update, and the new choices are signed with it.
     const deviceMsg = updateSigMessage(hexNonce, scopingId, newChoices);
-    const voterSigBuf = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey, deviceMsg);
+    const voterSigBuf = await keypair.sign(deviceMsg);
 
     const beacon = await fetchBeacon(getFn);
 
@@ -952,12 +937,11 @@ export function createVotingClient({
 
     // identity_hash is enclave-attested -- see buildVoteEnvelope's identical
     // comment above.
-    const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId, keypair });
+    const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
     if (attestation?.idvAttestationSigHex) {
       data.idv_attestation_sig = hexToBase64(attestation.idvAttestationSigHex);
       data.identity_hash = attestation.identityHash;
-      Object.assign(data, pqFields(keypair, attestation, deviceMsg));
-    }
+      }
 
     return {
       txJson: JSON.stringify({ type: 6, signature: "AQ==", data }),
@@ -1142,14 +1126,14 @@ export function createVotingClient({
     // Deployments decide when a client may show it.
     async findMyBallot({ scopingId, keypair, device = null }) {
       if (!keypair) throw new Error("findMyBallot requires a per-poll keypair (the one that cast, or a fresh one with `device`).");
-      const voterPubKeyHex = bufToHex(await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey));
+      const voterPubKeyHex = keypair.publicKeyHex;
       const votes = await get(`/polls/${encodeURIComponent(scopingId)}/votes`);
       const mine = pickOwnBallot(votes, await ballotOwnerCommitment(voterPubKeyHex, scopingId));
       if (mine || !device) return mine;
-      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId, keypair });
+      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
       if (!attestation?.idvAttestationSigHex) return null;
       const timestamp = Math.floor(Date.now() / 1000);
-      const deviceSig = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey,
+      const deviceSig = await keypair.sign(
         new TextEncoder().encode(`shyware-recovery-target:v1:${voteScope(manifest, scopingId)}:${attestation.identityHash}:${timestamp}`));
       let target;
       try {
@@ -1177,10 +1161,10 @@ export function createVotingClient({
     async updateVoteReconciled({ scopingId, newChoices, device = null, keypair, webSession = null }) {
       if (!keypair) throw new Error("updateVoteReconciled requires the per-poll keypair the ballot was cast with.");
       const nonceHex = bufToHex(requiredWebCrypto().getRandomValues(new Uint8Array(32)));
-      const voterPubKeyHex = bufToHex(await requiredWebCrypto().subtle.exportKey("raw", keypair.publicKey));
-      const voterSig = await requiredWebCrypto().subtle.sign("Ed25519", keypair.privateKey,
+      const voterPubKeyHex = keypair.publicKeyHex;
+      const voterSig = await keypair.sign(
         updateSigMessage(nonceHex, scopingId, newChoices));
-      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId, keypair });
+      const attestation = await attestWithEnclave({ manifest, device, voterPubKeyHex, pollId: scopingId });
       if (!attestation?.idvAttestationSigHex) throw new Error("Reconciled update needs an attesting device credential.");
       const beacon = await fetchBeacon(get);
       await post("/ballots/update", {
@@ -1194,7 +1178,6 @@ export function createVotingClient({
         voter_pub_key: voterPubKeyHex,
         voter_sig: bufToBase64(voterSig),
         idv_attestation_sig: hexToBase64(attestation.idvAttestationSigHex),
-        ...pqFields(keypair, attestation, updateSigMessage(nonceHex, scopingId, newChoices)),
         ...webSessionField(webSession),
       });
       return { submissionId: newChoices.length ? await deriveSubmissionIdHex(beacon.hash, nonceHex) : null };

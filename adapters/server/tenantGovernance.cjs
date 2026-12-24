@@ -26,6 +26,7 @@
 
 const crypto = require("node:crypto");
 const { enrollmentDigest } = require("./twoListRoutes.cjs");
+const mldsa = require("./mldsaKey.cjs");
 const { createTenantPolls, openScopeMessage, TenantPollError } = require("./tenantPolls.cjs");
 
 const GRANT_CONTRACT = "shyware-grant-v1";
@@ -41,9 +42,7 @@ function canonical(value) {
 }
 const grantDigest = (payload) => crypto.createHash("sha256").update(GRANT_CONTRACT + "\0" + canonical(payload)).digest();
 const domainDigest = (domain, payload) => crypto.createHash("sha256").update(domain + "\0" + payload).digest();
-const pubHex = (key) => crypto.createPublicKey(key).export({ format: "der", type: "spki" }).subarray(12).toString("hex");
-const edKey = (hex) => crypto.createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(hex, "hex")]), format: "der", type: "spki" });
-const sigBytes = (v) => Buffer.from(String(v || ""), /^[0-9a-f]{128}$/.test(String(v || "")) ? "hex" : "base64");
+const pubHex = mldsa.rawPublicHex;
 
 /** What the device signs to ask which of its person's ballots to recover. */
 const recoveryTargetMessage = (scope, identityHash, timestamp) => `shyware-recovery-target:v1:${scope}:${identityHash}:${timestamp}`;
@@ -80,31 +79,21 @@ const refuse = (status, message, code) => { throw new GovernanceError(status, me
  * @param {{query: function}} o.db
  * @param {string} o.tenant
  * @param {object} o.orgs               createOrgRoles(...)
- * @param {crypto.KeyObject|string} o.authorityKey   Ed25519 private key (PEM or KeyObject)
- * @param {crypto.KeyObject|string} [o.reconcileKey] the RA's Ed25519 private key; omit for no recovery
- * @param {crypto.KeyObject|string} [o.authorityKeyPq] the authority key's ML-DSA-65 partner (manifest
- *   governance.authority_keys_pq): poll acts and grants carry signature_pq
- * @param {crypto.KeyObject|string} [o.reconcileKeyPq] the RA key's ML-DSA-65 partner (manifest
- *   deployment.reconcile_authority.public_key_pq_hex): co-signatures carry reconciliation_signature_pq
- * @param {string} o.enclavePubKeyHex   the enrollment authority's Ed25519 key (hex)
+ * @param {crypto.KeyObject|string} o.authorityKey   ML-DSA-65 private key (seed hex, PEM or KeyObject)
+ * @param {crypto.KeyObject|string} [o.reconcileKey] the RA's ML-DSA-65 private key; omit for no recovery
+ * @param {string} o.enclavePubKeyHex   the enrollment authority's ML-DSA-65 key (hex)
  * @param {string} [o.apiBase]          ledger API, default http://127.0.0.1:8095
  */
-function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, authorityKeyPq, reconcileKeyPq, enclavePubKeyHex, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, table = "shy_org", now = () => Math.floor(Date.now() / 1000) } = {}) {
+function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, enclavePubKeyHex, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, table = "shy_org", now = () => Math.floor(Date.now() / 1000) } = {}) {
   if (typeof db?.query !== "function" || !orgs) throw new Error("createTenantGovernance: db and orgs are required");
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("createTenantGovernance: tenant is required");
-  if (!HEX32.test(enclavePubKeyHex || "")) throw new Error("createTenantGovernance: enclavePubKeyHex is required");
-  const priv = (k) => (k instanceof crypto.KeyObject ? k : crypto.createPrivateKey(k));
-  const authority = priv(authorityKey);
-  const ra = reconcileKey ? priv(reconcileKey) : null;
-  const authorityPq = authorityKeyPq ? priv(authorityKeyPq) : null;
-  const raPq = reconcileKeyPq ? priv(reconcileKeyPq) : null;
-  for (const [name, k] of [["authorityKeyPq", authorityPq], ["reconcileKeyPq", raPq]]) {
-    if (k && k.asymmetricKeyType !== "ml-dsa-65") throw new Error(`createTenantGovernance: ${name} must be an ML-DSA-65 key`);
-  }
+  if (!mldsa.PUB_HEX.test(enclavePubKeyHex || "")) throw new Error("createTenantGovernance: enclavePubKeyHex (ML-DSA-65, hex) is required");
+  const authority = mldsa.privateKey(authorityKey, "createTenantGovernance: authorityKey");
+  const ra = reconcileKey ? mldsa.privateKey(reconcileKey, "createTenantGovernance: reconcileKey") : null;
   if (ra && pubHex(ra) === pubHex(authority)) throw new Error("createTenantGovernance: the RA key must differ from the tenant authority key (Claim 56)");
-  const enclaveKey = edKey(enclavePubKeyHex);
+  const enclaveKey = mldsa.publicKeyFromHex(enclavePubKeyHex, "enclavePubKeyHex");
   const root = apiBase.replace(/\/$/, "") + "/v1";
-  const polls = createTenantPolls({ tenant, authorityKey: authority, authorityKeyPq: authorityPq, apiBase, fetchImpl, now });
+  const polls = createTenantPolls({ tenant, authorityKey: authority, apiBase, fetchImpl, now });
   const T = { proposals: `${table}_proposals`, linkage: `${table}_ra_linkage` };
 
   let ready;
@@ -240,8 +229,7 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     if (!HEX32.test(holderRef || "")) refuse(400, "holder_ref is required (from your credential)", "invalid_holder");
     const payload = { contract: GRANT_CONTRACT, tenant, org: orgId, holder_ref: holderRef, role: member.role,
       scope: `${tenant}/voting/${pollId}`, exp: now() + GRANT_TTL_S, ...(preset.weighted ? { weight: member.weight } : {}) };
-    return { payload, authority_key: pubHex(authority), signature: crypto.sign(null, grantDigest(payload), authority).toString("hex"),
-      ...(authorityPq ? { signature_pq: crypto.sign(null, grantDigest(payload), authorityPq).toString("base64") } : {}) };
+    return { payload, authority_key: pubHex(authority), signature: crypto.sign(null, grantDigest(payload), authority).toString("hex") };
   }
 
   /** onQueued for mountTwoListRoutes({core: "voting"}): the RA's linkage. */
@@ -265,12 +253,12 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
   async function recoveryTarget({ poll_id: pollId, identity_hash: ih, voter_pub_key: pub, idv_attestation_sig: att, weight, timestamp, device_sig: sig } = {}) {
     if (!ra) refuse(409, "This tenant has no reconciling authority, so it has no recovery", "no_reconciling_authority");
     if (!(await proposalOrg(pollId || ""))) refuse(404, "No such proposal", "no_proposal");
-    if (!HEX32.test(ih || "") || !HEX32.test(pub || "") || !Number.isSafeInteger(timestamp) || Math.abs(now() - timestamp) > FRESH_S) refuse(400, "Invalid or stale recovery request", "invalid_request");
+    if (!HEX32.test(ih || "") || !mldsa.PUB_HEX.test(pub || "") || !Number.isSafeInteger(timestamp) || Math.abs(now() - timestamp) > FRESH_S) refuse(400, "Invalid or stale recovery request", "invalid_request");
     const scope = `${tenant}/voting/${pollId}`;
     let ok = false;
     try {
-      ok = crypto.verify(null, Buffer.from(recoveryTargetMessage(scope, ih, timestamp)), edKey(pub), Buffer.from(sig || "", "base64")) &&
-        crypto.verify(null, enrollmentDigest(pub, scope, ih, weight === undefined || weight === null ? undefined : weight), enclaveKey, sigBytes(att));
+      ok = mldsa.verify(pub, recoveryTargetMessage(scope, ih, timestamp), Buffer.from(sig || "", "base64")) &&
+        mldsa.verify(enclaveKey, enrollmentDigest(pub, scope, ih, weight === undefined || weight === null ? undefined : weight), att);
     } catch { ok = false; }
     if (!ok) refuse(403, "Verify again first: this key isn't enrolled for this proposal", "not_enrolled");
     const { parsed } = await inspection(pollId);
@@ -285,9 +273,9 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
   /** The RA's co-signature on a recovery update: only for an old id in this identity's linkage. */
   async function cosign({ payload, identity_signature } = {}) {
     if (!ra) refuse(409, "This tenant has no reconciling authority, so it has no recovery", "no_reconciling_authority");
-    if (typeof payload !== "string" || payload.length > 8192) refuse(400, "Invalid recovery approval", "invalid_request");
+    if (typeof payload !== "string" || payload.length > 16384) refuse(400, "Invalid recovery approval", "invalid_request");
     let ok = false;
-    try { ok = crypto.verify(null, domainDigest("shyvoting-reconcile-identity-v1", payload), enclaveKey, Buffer.from(identity_signature || "", "base64")); } catch { ok = false; }
+    ok = mldsa.verify(enclaveKey, domainDigest("shyvoting-reconcile-identity-v1", payload), Buffer.from(identity_signature || "", "base64"));
     if (!ok) refuse(403, "The identity approval isn't the enrollment authority's", "invalid_identity_signature");
     let m;
     try { m = JSON.parse(Buffer.from(payload, "base64").toString("utf8")); } catch { refuse(400, "Invalid recovery approval", "invalid_request"); }
@@ -295,8 +283,7 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
     if (!(await proposalOrg(m.scoping_id || ""))) refuse(404, "No such proposal", "no_proposal");
     if (!(await linked(m.scoping_id, m.identity_hash)).has(m.old_submission_id)) refuse(403, "That ballot isn't this person's", "not_linked");
     const digest = domainDigest("shyvoting-reconcile-v1", payload);
-    return { reconciliation_signature: crypto.sign(null, digest, ra).toString("base64"),
-      ...(raPq ? { reconciliation_signature_pq: crypto.sign(null, digest, raPq).toString("base64") } : {}) };
+    return { reconciliation_signature: crypto.sign(null, digest, ra).toString("base64") };
   }
 
   return { openProposal, closeProposal, reopenProposal, deleteProposal, listProposals, records, grant, onQueued, recoveryTarget, cosign, isProposal: async (id) => !!(await proposalOrg(id)),

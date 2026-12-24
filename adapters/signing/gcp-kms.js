@@ -24,6 +24,7 @@ export class GcpKmsSigningInterface extends SigningInterface {
     version  = process.env.GCP_KEY_VERSION || '1',
   } = {}) {
     super();
+    throw new Error('GcpKmsSigningInterface is retired: Shyware signs with ML-DSA-65 only, from a portable seed (SoftwareSigningInterface). Cloud KMS keys are P-256 and would lock the key to one provider.');
     this._keyName = keyName || (project && keyRing && keyId
       ? `projects/${project}/locations/${location}/keyRings/${keyRing}/cryptoKeys/${keyId}/cryptoKeyVersions/${version}`
       : null);

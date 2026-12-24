@@ -119,7 +119,7 @@ export function assertStoreManifest(shyconfig) {
  * @param {object}   options.manifest             - shyconfig object
  * @param {Function} options.deriveSealerKey      - async () => key material for AES-GCM local sealing
  * @param {Function} options.signMessage          - async (message: Uint8Array) => {pubKeyHex, sigBytes}
- *                                                  Provides device-side Ed25519 signing for oracle-forgery prevention.
+ *                                                  Provides device-side ML-DSA-65 signing for oracle-forgery prevention.
  * @param {Function} options.getIdentityAttestation - async (scope) => {idv_attestation_sig?}
  *                                                  Provides IDV attestation for List 2 identity binding.
  */
@@ -243,7 +243,7 @@ export function createStoreClient({
 
   /**
    * deviceSignDispatch produces the oracle-forgery-prevention signature for SecretStore:
-   *   SenderSig = Ed25519.Sign(sk_s, secretNonce + ":" + bucketID)
+   *   SenderSig = ML-DSA-65.Sign(sk_s, secretNonce + ":" + bucketID)
    */
   async function deviceSignDispatch(secretNonce, bucketID) {
     if (typeof signMessage !== "function") {

@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.40",
+  "version": "0.13.41",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -66,6 +66,10 @@
       "require": "./adapters/server/twoListRoutes.cjs",
       "default": "./adapters/server/twoListRoutes.cjs"
     },
+    "./adapters/server/mldsaKey": {
+      "require": "./adapters/server/mldsaKey.cjs",
+      "default": "./adapters/server/mldsaKey.cjs"
+    },
     "./adapters/server/orgRoles": {
       "require": "./adapters/server/orgRoles.cjs",
       "default": "./adapters/server/orgRoles.cjs"
@@ -111,6 +115,7 @@
     "./clients/identusHolder": "./clients/utilities/identusHolder.js",
     "./clients/diditDevice": "./clients/utilities/diditDevice.js",
     "./clients/voteKeys": "./clients/utilities/voteKeys.js",
+    "./clients/mldsa": "./clients/utilities/mldsa.js",
     "./clients/wipe": "./clients/utilities/wipe.js",
     "./providers/didit": "./providers/didit.js",
     "./clients/browser": "./clients/embodiments/browserClient.js",
