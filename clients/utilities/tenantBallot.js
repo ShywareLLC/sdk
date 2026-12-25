@@ -196,18 +196,21 @@ export function createOrgClient({ base = "/api/orgs", ledgerBase = "/api/ledger/
 /**
  * After an erase: change the person's ballot with a new key. enrollment is the
  * new key's (a fresh presentation with a grant). Returns the queued update.
+ * sealed: the poll is sealed; the ballot recommits under the new key, which
+ * then owns it, and the result's `sealed` {choices, salt} must be kept with
+ * that key to reveal it once the poll is paused.
  */
-export async function recoverAndChangeVote({ org, gateBase, ledger, tenant, orgId, pollId, device, keypair, voterPubHex, enrollment, choices }) {
+export async function recoverAndChangeVote({ org, gateBase, ledger, tenant, orgId, pollId, device, keypair, voterPubHex, enrollment, choices, sealed = false }) {
   const target = await org.recoveryTarget(await recoveryTargetRequest({ tenant, pollId, keypair, voterPubHex, enrollment }));
   const beacon = await org.beacon();
   // The nonce must be the one the approval binds, so build first, then authorize that exact update.
-  const draft = await buildBallot({ type: 6, pollId, keypair, voterPubHex, enrollment, beacon, choices, oldSubmissionId: target.old_submission_id });
+  const draft = await buildBallot({ type: 6, pollId, keypair, voterPubHex, enrollment, beacon, choices, oldSubmissionId: target.old_submission_id, sealed });
   const d = draft.envelope.data;
   const approval = await authorizeRecovery({ gateBase, ledger, tenant, device,
     data: { scoping_id: pollId, identity_hash: d.identity_hash, old_submission_id: d.old_submission_id, voter_pub_key: voterPubHex, new_submission_nonce: d.new_submission_nonce, new_choices: d.new_choices } });
   const { reconciliation_signature } = await org.cosignRecovery(approval);
   d.recovery_authorization = { ...approval, reconciliation_signature };
-  return { ...(await org.submitBallot(draft.envelope)), submissionId: draft.submissionId, oldSubmissionId: target.old_submission_id };
+  return { ...(await org.submitBallot(draft.envelope)), submissionId: draft.submissionId, oldSubmissionId: target.old_submission_id, ...(draft.sealed ? { sealed: draft.sealed } : {}) };
 }
 
 export { hexToBase64 };
