@@ -1,12 +1,16 @@
 // mailClient.js -- the device side of mail and the key directory on the
 // shychat core (adapters/server/tenantMail.cjs is the server's side).
 //
-// A public key per recipient, published on the ledger: every Keybox address
-// (hosted mailbox, "mail") and every outside address that published a key
-// ("key") has an ML-KEM-768 key and an ML-DSA-65 owner key there, named only by
-// a hash of the address. The owner remembers neither private half: the enclave
-// re-derives both from the sign-in (POST /mail/key, sealed with Oblivious HTTP
-// so Cloudflare sees neither the ID token nor the keys).
+// A public key per recipient: every Keybox address (hosted mailbox, "mail")
+// and every outside address that published a key ("key") has an ML-KEM-768
+// key and an ML-DSA-65 owner key. Two tiers (tenantMail.cjs):
+//   lite     the directory and sealed mail are on the tenant's server; keys
+//            come from the owner's passkey (keySource: passkeyKeySource()).
+//   shyware  Keybox x Shyware: the directory is the ledger (by address hash);
+//            the enclave re-derives the keys from the sign-in (POST /mail/key,
+//            sealed with Oblivious HTTP so Cloudflare sees neither the ID token
+//            nor the keys).
+// Either way the owner remembers nothing and the server holds no private key.
 //
 // Sealing: a fresh encapsulation to the recipient's key, an AES-256-GCM key
 // from the shared secret (HKDF, bound to the entry's scope), the sealed
@@ -106,17 +110,20 @@ export async function rekeyMessage(dataJSON) {
 }
 
 /**
- * createMail({tenant, ledger, gateBase, ohttpConfigs, getIdToken, getHeaders, base?, fetchImpl?})
- *   tenant        the mail tenant on the shared ledger (e.g. "keybox-mail")
+ * createMail({tenant, keySource?, ledger?, gateBase?, ohttpConfigs?, getIdToken?, getHeaders, base?, fetchImpl?})
+ *   tenant        the mail tenant (e.g. "keybox-mail")
+ *   keySource     async ({mailboxId, version}) => {kem_seed, owner_seed}: lite keys (passkeyKeySource())
+ *   getHeaders    async () => the consumer server's auth headers
+ *   base          the server's mail prefix (default "/api/mail"); ledger routes at `${base}/ledger`
+ *   Keybox x Shyware (tier "shyware") also needs:
  *   ledger        the ledger's name at the enclave ("community")
  *   gateBase      the enclave's URL
  *   ohttpConfigs  the enclave's pinned Oblivious HTTP key configurations (hex), for /mail/key
  *   getIdToken    async () => the signed-in account's OIDC ID token (auth.oidc)
- *   getHeaders    async () => the consumer server's auth headers
- *   base          the server's mail prefix (default "/api/mail"); ledger routes at `${base}/ledger`
  */
-export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken, getHeaders, base = "/api/mail", fetchImpl = globalThis.fetch } = {}) {
-  if (!tenant || !ledger || !gateBase || typeof getIdToken !== "function") throw new Error("createMail: tenant, ledger, gateBase and getIdToken are required");
+export function createMail({ tenant, keySource = null, ledger, gateBase, ohttpConfigs, getIdToken, getHeaders, base = "/api/mail", fetchImpl = globalThis.fetch } = {}) {
+  if (!tenant) throw new Error("createMail: tenant is required");
+  const needLedger = () => { if (!ledger || !gateBase || typeof getIdToken !== "function") throw new Error("Keybox x Shyware needs ledger, gateBase and getIdToken"); };
   const root = base.replace(/\/$/, "");
   const chain = createTwoListClient({ base: `${root}/ledger`, fetchImpl });
   const pinned = new Map(); // address -> {mailbox_id, version, kem_pub} last seen on the ledger
@@ -132,10 +139,18 @@ export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken,
   const checkId = (id) => { if (!MAILBOX.test(id || "")) throw new Error("Invalid mailbox id"); return id; };
   const newId = () => "m-" + toHex(webCrypto().getRandomValues(new Uint8Array(16)));
 
-  /** An entry's keys for one version, re-derived by the enclave for this account. */
-  async function keysFor(mailboxId, version) {
-    const cacheKey = `${checkId(mailboxId)}:${version}`;
+  /** An entry's keys for one version: from the passkey (lite) or re-derived by the enclave (shyware). */
+  async function keysFor(mailboxId, version, tier = "lite") {
+    const cacheKey = `${tier}:${checkId(mailboxId)}:${version}`;
     if (keyCache.has(cacheKey)) return keyCache.get(cacheKey);
+    if (tier === "lite") {
+      if (typeof keySource !== "function") throw new Error("createMail: keySource (e.g. passkeyKeySource()) is required for lite keys");
+      const seeds = await keySource({ mailboxId, version });
+      const keys = { ...(await mailKeysFromSeed(seeds.kem_seed)), owner: await keyFromSeed(seeds.owner_seed) };
+      keyCache.set(cacheKey, keys);
+      return keys;
+    }
+    needLedger();
     const config = preferredConfig(ohttpConfigs || []);
     if (!config) throw new Error("createMail: ohttpConfigs (the enclave's pinned key configurations) are required for mailbox keys");
     const res = await sealedFetch("/mail/key", { method: "POST", headers: { "content-type": "application/json" },
@@ -159,8 +174,13 @@ export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken,
     return { ...entry, rekeyed: Boolean(seen && entry.version > seen.version) };
   }
 
-  async function deliver(mailboxId, kemPubHex, message, keep) {
+  async function deliver(mailboxId, kemPubHex, message, keep, tier = "shyware") {
     const scopeText = mailboxScope(tenant, checkId(mailboxId));
+    if (tier === "lite") {
+      const { id } = await api("/sealed", { method: "POST", body: JSON.stringify({ mailbox_id: mailboxId, payload: await sealMail(kemPubHex, scopeText, message) }) });
+      return { sealedId: id };
+    }
+    needLedger();
     const device = await createDeviceKey();
     const messageNonce = toHex(webCrypto().getRandomValues(new Uint8Array(32)));
     const enrollment = await enrollWithAccount({ gateBase, ledger, scope: scopeText, devicePubHex: device.devicePubHex, idToken: await getIdToken(), messageNonce, fetchImpl });
@@ -171,11 +191,12 @@ export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken,
     return { submissionId, ...(keep ? { seedHex: device.seedHex, enrollment } : {}) };
   }
 
-  async function open(kind, path, extra) {
+  async function open(kind, path, extra, tier) {
     const mailbox_id = newId();
-    const keys = await keysFor(mailbox_id, 1);
-    return (await api(path, { method: "POST", body: JSON.stringify({ ...extra, mailbox_id, kem_pub: keys.kemPubHex, owner_pub: keys.owner.publicKeyHex }) }))[kind];
+    const keys = await keysFor(mailbox_id, 1, tier);
+    return (await api(path, { method: "POST", body: JSON.stringify({ ...extra, tier, mailbox_id, kem_pub: keys.kemPubHex, owner_pub: keys.owner.publicKeyHex }) }))[kind];
   }
+  const versionsOf = (entry) => [entry.version, ...(entry.history || []).map((h) => h.version)];
 
   return {
     keysFor,
@@ -183,11 +204,11 @@ export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken,
     /** {mailboxes: [{id, address, kind: "mail"|"key"}], domain, outbound} */
     listMailboxes: async () => api("/mailboxes"),
 
-    /** Opens stem@domain, hosted by the tenant; its keys come from the sign-in, nothing to keep. */
-    createMailbox: (stem) => open("mailbox", "/mailboxes", { stem }),
+    /** Opens stem@domain, hosted by the tenant (tier "lite" or "shyware"); nothing to keep. */
+    createMailbox: (stem, { tier = "lite" } = {}) => open("mailbox", "/mailboxes", { stem }, tier),
 
     /** Publishes a key for the signed-in account's verified (outside) email address. */
-    publishKey: () => open("entry", "/keys", {}),
+    publishKey: ({ tier = "lite" } = {}) => open("entry", "/keys", {}, tier),
 
     /**
      * Sends {from, to, subject, text}. Hosted recipients get a sealed copy on
@@ -205,7 +226,7 @@ export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken,
       for (const address of recipients) {
         let entry = null;
         try { entry = await lookup(address); } catch (e) { if (e.status !== 404) throw e; }
-        if (entry?.surface_model === "mail") delivered.push({ to: address, ...(await deliver(entry.mailbox_id, entry.kem_pub, message, keep)) });
+        if (entry?.surface_model === "mail") delivered.push({ to: address, ...(await deliver(entry.mailbox_id, entry.kem_pub, message, keep, entry.tier)) });
         else if (entry?.surface_model === "key") {
           armored.push({ to: address, text: armor(entry.mailbox_id, await sealMail(entry.kem_pub, mailboxScope(tenant, entry.mailbox_id), message)) });
         } else plain.push(address);
@@ -215,12 +236,12 @@ export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken,
         : null;
       if (copyTo) {
         const own = await lookup(copyTo.address);
-        delivered.push({ to: from, copy: true, ...(await deliver(own.mailbox_id, own.kem_pub, { ...message, sent: true }, keep)) });
+        delivered.push({ to: from, copy: true, ...(await deliver(own.mailbox_id, own.kem_pub, { ...message, sent: true }, keep, own.tier)) });
       }
       return { delivered, armored, outbound };
     },
 
-    /** Withdraws a delivered message this device kept the key for (send({keep: true})). */
+    /** Withdraws a ledger message this device kept the key for (send({keep: true}), tier shyware). */
     async unsend({ mailboxId, submissionId, seedHex, enrollment }) {
       const device = await deviceKeyFromSeed(seedHex);
       const { envelope } = await buildEnvelope({ op: "withdraw", scope: { tenant, core: "chat", scopingId: checkId(mailboxId) },
@@ -235,21 +256,25 @@ export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken,
     async read({ id, address }) {
       const entry = await lookup(address);
       if (entry.mailbox_id !== checkId(id)) throw new Error("That address belongs to another mailbox");
-      const versions = [entry.version, ...(entry.history || []).map((h) => h.version)];
-      const keys = await Promise.all(versions.map((v) => keysFor(id, v)));
+      const keys = await Promise.all(versionsOf(entry).map((v) => keysFor(id, v, entry.tier)));
       const scopeText = mailboxScope(tenant, id);
-      const { records } = await chain.records(id);
+      const items = entry.tier === "lite"
+        ? (await api(`/sealed/${id}`)).messages.map((x) => ({ sealedId: x.id, payload: x.payload }))
+        : ((await chain.records(id)).records?.submissions || []).map((x) => ({ submissionId: x.submission_id, payload: x.payload }));
       const out = [];
-      for (const s of records?.submissions || []) {
+      for (const { payload, ...ref } of items) {
         for (const k of keys) {
-          const m = await openMail(k, scopeText, s.payload);
-          if (m) { out.push({ submissionId: s.submission_id, sealed: true, ...m }); break; }
+          const m = await openMail(k, scopeText, payload);
+          if (m) { out.push({ ...ref, sealed: true, ...m }); break; }
         }
       }
       const { messages } = await api(`/inbox/${id}`);
       out.push(...messages);
       return out.sort((a, b) => (a.at > b.at ? -1 : a.at < b.at ? 1 : 0));
     },
+
+    /** Deletes one sealed message (lite) for good. */
+    removeSealed: (mailboxId, sealedId) => api(`/sealed/${checkId(mailboxId)}/${encodeURIComponent(sealedId)}`, { method: "DELETE" }),
 
     /** Deletes one ordinary inbound message for good. */
     removeInbound: (mailboxId, messageId) => api(`/inbox/${checkId(mailboxId)}/${encodeURIComponent(messageId)}`, { method: "DELETE" }),
@@ -262,8 +287,8 @@ export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken,
       const mine = (mailboxes || []).find((m) => m.id === found.mailboxId);
       if (!mine) return null;
       const entry = await lookup(mine.address);
-      for (const v of [entry.version, ...(entry.history || []).map((h) => h.version)]) {
-        const m = await openMail(await keysFor(found.mailboxId, v), mailboxScope(tenant, found.mailboxId), found.payload);
+      for (const v of versionsOf(entry)) {
+        const m = await openMail(await keysFor(found.mailboxId, v, entry.tier), mailboxScope(tenant, found.mailboxId), found.payload);
         if (m) return m;
       }
       return null;
@@ -272,7 +297,7 @@ export function createMail({ tenant, ledger, gateBase, ohttpConfigs, getIdToken,
     /** Replaces an entry's keys with the next version's, signed by the current owner key. */
     async rekey({ address }) {
       const entry = await lookup(address);
-      const [now, next] = [await keysFor(entry.mailbox_id, entry.version), await keysFor(entry.mailbox_id, entry.version + 1)];
+      const [now, next] = [await keysFor(entry.mailbox_id, entry.version, entry.tier), await keysFor(entry.mailbox_id, entry.version + 1, entry.tier)];
       const dataJSON = JSON.stringify({ mailbox_id: entry.mailbox_id, version: entry.version + 1, kem_pub: next.kemPubHex, owner_pub: next.owner.publicKeyHex });
       const signature = toBase64(await now.owner.sign(await rekeyMessage(dataJSON)));
       return api("/rekey", { method: "POST", body: JSON.stringify({ data: JSON.parse(dataJSON), signature }) });

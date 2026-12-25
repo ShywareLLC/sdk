@@ -6,6 +6,7 @@ import express from "express";
 
 import { createMail, createMailKeys, mailKeysFromSeed, sealMail, openMail, unarmor, rekeyMessage, MAIL_CONTRACT } from "../clients/utilities/mailClient.js";
 import { verify as mldsaVerify } from "../clients/utilities/mldsa.js";
+import { passkeyKeySource, mailKeySeedsFromRoot } from "../clients/utilities/passkeyKeys.js";
 import { submissionId } from "../clients/utilities/twoListClient.js";
 import { nodeKey } from "./_mldsa.mjs";
 
@@ -15,19 +16,29 @@ const ohttp = require("../adapters/server/ohttpGateway.cjs");
 const { enrollmentDigest } = require("../adapters/server/twoListRoutes.cjs");
 
 function memoryDb() {
-  const t = { entries: [], inbound: [], linkage: [] };
+  const t = { entries: [], inbound: [], sealed: [], linkage: [] };
   const query = async (sql, p) => {
-    if (/^CREATE (TABLE|INDEX)/.test(sql)) return { rows: [] };
+    if (/^(CREATE (TABLE|INDEX)|ALTER TABLE)/.test(sql)) return { rows: [] };
     if (/SELECT count\(\*\) AS n FROM shymail_entries/.test(sql)) return { rows: [{ n: t.entries.filter((m) => m.owner_ref === p[1]).length }] };
     if (/INSERT INTO shymail_entries/.test(sql)) {
       if (t.entries.some((m) => m.address === p[2])) throw new Error("unique");
-      t.entries.push({ mailbox_id: p[1], address: p[2], kind: p[3], owner_ref: p[4], created_at: new Date() }); return { rows: [] };
+      t.entries.push({ mailbox_id: p[1], address: p[2], kind: p[3], owner_ref: p[4], tier: p[5], kem_pub: p[6], owner_pub: p[7], version: 1, history: "[]", created_at: new Date() }); return { rows: [] };
+    }
+    if (/UPDATE shymail_entries SET kem_pub/.test(sql)) {
+      const e = t.entries.find((m) => m.mailbox_id === p[1] && m.version === p[6]);
+      if (e) Object.assign(e, { kem_pub: p[2], owner_pub: p[3], version: p[4], history: p[5] });
+      return { rows: [] };
     }
     if (/DELETE FROM shymail_entries/.test(sql)) { t.entries = t.entries.filter((m) => m.mailbox_id !== p[1]); return { rows: [] }; }
     if (/FROM shymail_entries WHERE tenant = \$1 AND owner_ref = \$2 ORDER BY/.test(sql)) return { rows: t.entries.filter((m) => m.owner_ref === p[1]) };
     if (/FROM shymail_entries WHERE tenant = \$1 AND owner_ref = \$2 AND address = \$3/.test(sql)) return { rows: t.entries.filter((m) => m.owner_ref === p[1] && m.address === p[2] && m.kind === "mail") };
     if (/FROM shymail_entries WHERE tenant = \$1 AND mailbox_id = \$2 AND owner_ref = \$3/.test(sql)) return { rows: t.entries.filter((m) => m.mailbox_id === p[1] && m.owner_ref === p[2]) };
     if (/FROM shymail_entries WHERE tenant = \$1 AND address = \$2 AND kind = 'mail'/.test(sql)) return { rows: t.entries.filter((m) => m.address === p[1] && m.kind === "mail") };
+    if (/FROM shymail_entries WHERE tenant = \$1 AND address = \$2$/.test(sql)) return { rows: t.entries.filter((m) => m.address === p[1]) };
+    if (/FROM shymail_entries WHERE tenant = \$1 AND mailbox_id = \$2$/.test(sql)) return { rows: t.entries.filter((m) => m.mailbox_id === p[1]) };
+    if (/INSERT INTO shymail_sealed/.test(sql)) { t.sealed.push({ mailbox_id: p[1], id: p[2], payload: p[3], received_at: new Date() }); return { rows: [] }; }
+    if (/SELECT id, payload, received_at FROM shymail_sealed/.test(sql)) return { rows: t.sealed.filter((m) => m.mailbox_id === p[1]) };
+    if (/DELETE FROM shymail_sealed/.test(sql)) { t.sealed = t.sealed.filter((m) => !(m.mailbox_id === p[1] && m.id === p[2])); return { rows: [] }; }
     if (/INSERT INTO shymail_inbound/.test(sql)) { t.inbound.push({ mailbox_id: p[1], id: p[2], sender: p[3], subject: p[4], body: p[5], received_at: new Date() }); return { rows: [] }; }
     if (/SELECT id, sender, subject, body, received_at FROM shymail_inbound/.test(sql)) return { rows: t.inbound.filter((m) => m.mailbox_id === p[1]) };
     if (/DELETE FROM shymail_inbound/.test(sql)) { t.inbound = t.inbound.filter((m) => !(m.mailbox_id === p[1] && m.id === p[2])); return { rows: [] }; }
@@ -117,7 +128,7 @@ async function fakeEnclave(gate) {
   return { config, fetchFor, sealedBodies };
 }
 
-test("mail and key directory end to end: ledger directory, keys from the sign-in, sealed and armored delivery, inbound mail, rekey, unsend", async () => {
+test("Keybox x Shyware end to end: ledger directory, keys from the sign-in, sealed and armored delivery, inbound mail, rekey, unsend", async () => {
   const gate = nodeKey(), authority = nodeKey();
   const { t, query } = memoryDb();
   const ledger = fakeLedger();
@@ -138,8 +149,8 @@ test("mail and key directory end to end: ledger directory, keys from the sign-in
 
   try {
     const alice = as("alice"), bob = as("bob"), carol = as("carol");
-    const aBox = await alice.createMailbox("Alice");
-    const bBox = await bob.createMailbox("bob");
+    const aBox = await alice.createMailbox("Alice", { tier: "shyware" });
+    const bBox = await bob.createMailbox("bob", { tier: "shyware" });
     assert.equal(aBox.address, "alice@keybox.fyi");
     assert.deepEqual(ledger.txs.map((x) => x.data.surface_model), ["mail", "mail"]);
     // The ledger names addresses only by hash; the keys came sealed from the enclave.
@@ -147,18 +158,18 @@ test("mail and key directory end to end: ledger directory, keys from the sign-in
     assert.equal(ledger.txs[0].data.address_hash, addressHash("alice@keybox.fyi"));
     assert.ok(enclave.sealedBodies.length >= 2);
     assert.equal(enclave.sealedBodies.some((b) => b.toString("latin1").includes("idtokenof")), false);
-    await assert.rejects(bob.createMailbox("alice"), /already has a key/);
-    await assert.rejects(bob.createMailbox("postmaster"), /another address/);
+    await assert.rejects(bob.createMailbox("alice", { tier: "shyware" }), /already has a key/);
+    await assert.rejects(bob.createMailbox("postmaster", { tier: "shyware" }), /another address/);
 
     // An outside address publishes a key only with its verified email.
-    const cKey = await carol.publishKey();
+    const cKey = await carol.publishKey({ tier: "shyware" });
     assert.deepEqual([cKey.address, cKey.kind], ["carol@gmail.com", "key"]);
-    await assert.rejects(bob.publishKey(), /verified email/);
+    await assert.rejects(bob.publishKey({ tier: "shyware" }), /verified email/);
 
     // The directory is public ledger state.
     const looked = await (await fetch(`${base}/lookup?address=bob@keybox.fyi`)).json();
     assert.equal(looked.entry.mailbox_id, bBox.id);
-    assert.equal(looked.entry.kem_pub, (await bob.keysFor(bBox.id, 1)).kemPubHex);
+    assert.equal(looked.entry.kem_pub, (await bob.keysFor(bBox.id, 1, "shyware")).kemPubHex);
     assert.equal((await fetch(`${base}/lookup?address=nobody@keybox.fyi`)).status, 404);
 
     // Alice writes to Bob (ledger), Carol (armored, her own mail server) and Dave (no key: relay).
@@ -195,8 +206,8 @@ test("mail and key directory end to end: ledger directory, keys from the sign-in
     await alice.send({ from: aBox.address, to: "bob@keybox.fyi", subject: "After", text: "new key" });
     assert.deepEqual((await bob.read(bBox)).filter((m) => m.sealed).map((m) => m.subject).sort(), ["After", "Lunch"]);
     // Someone else's owner key can't rekey Bob's entry.
-    const forged = { mailbox_id: bBox.id, version: 3, kem_pub: (await createMailKeys()).kemPubHex, owner_pub: (await alice.keysFor(aBox.id, 1)).owner.publicKeyHex };
-    const sig = Buffer.from(await (await alice.keysFor(aBox.id, 1)).owner.sign(await rekeyMessage(JSON.stringify(forged)))).toString("base64");
+    const forged = { mailbox_id: bBox.id, version: 3, kem_pub: (await createMailKeys()).kemPubHex, owner_pub: (await alice.keysFor(aBox.id, 1, "shyware")).owner.publicKeyHex };
+    const sig = Buffer.from(await (await alice.keysFor(aBox.id, 1, "shyware")).owner.sign(await rekeyMessage(JSON.stringify(forged)))).toString("base64");
     assert.equal((await fetch(`${base}/rekey`, { method: "POST", headers: { "content-type": "application/json", "x-test-uid": "alice" }, body: JSON.stringify({ data: forged, signature: sig }) })).status, 422);
 
     // Inbound mail is the owner's to delete.
@@ -229,4 +240,90 @@ test("address hashes match the core's (tx.AddressHash)", () => {
   // Normalized: trimmed and lowercased before hashing.
   assert.equal(addressHash(" Alice@Keybox.fyi "), addressHash("alice@keybox.fyi"));
   assert.equal(addressHash("alice@keybox.fyi"), crypto.createHash("sha256").update("shychat-address-v1\0alice@keybox.fyi").digest("hex"));
+});
+
+// A stand-in for navigator.credentials: one synced passkey per person, whose
+// PRF output is a fixed secret of theirs (the same on every device).
+function fakePasskeys(personSecret) {
+  let prompts = 0;
+  const credentials = { get: async ({ publicKey }) => {
+    prompts++;
+    assert.equal(publicKey.rpId, "keybox.fyi");
+    const first = crypto.createHmac("sha256", personSecret).update(Buffer.from(publicKey.extensions.prf.eval.first)).digest();
+    return { getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(first).buffer } } }) };
+  } };
+  return { credentials, prompts: () => prompts };
+}
+
+test("Keybox (lite, the flagship) end to end: server directory, keys from the passkey, no ledger, no enclave", async () => {
+  const { t, query } = memoryDb();
+  const noNetwork = async (url) => { throw new Error("lite reached out to " + url); };
+  const mail = createTenantMail({ tenant: "keybox-mail", domain: "keybox.fyi", refSecret: "6b".repeat(32), query, fetchImpl: noNetwork });
+  const app = express();
+  app.use(express.json({ limit: "1mb" }));
+  const signIn = (req, _res, next) => { req.uid = req.get("x-test-uid") || null; next(); };
+  const emails = { carol: "carol@gmail.com" };
+  mountMailRoutes(app, { mail, uidOf: (req) => req.uid, emailOf: async (req) => emails[req.uid] || null, middleware: [signIn], gatewayToken: "g".repeat(40) });
+  const server = app.listen(0);
+  const base = `http://127.0.0.1:${server.address().port}/api/mail`;
+  const devices = {};
+  const as = (uid, device = "phone") => {
+    const pk = (devices[`${uid}:${device}`] ||= fakePasskeys(`passkey-of-${uid}`));
+    return { pk, mail: createMail({ tenant: "keybox-mail", base, keySource: passkeyKeySource({ rpId: "keybox.fyi", credentials: pk.credentials }),
+      getHeaders: async () => ({ "x-test-uid": uid }) }) };
+  };
+  try {
+    const alice = as("alice").mail, bobPhone = as("bob"), carol = as("carol").mail;
+    const bob = bobPhone.mail;
+    const aBox = await alice.createMailbox("alice");
+    const bBox = await bob.createMailbox("bob");
+    assert.deepEqual([aBox.tier, bBox.tier], ["lite", "lite"]);
+    const listed = await (await fetch(`${base}/mailboxes`, { headers: { "x-test-uid": "bob" } })).json();
+    assert.deepEqual(listed.tiers, ["lite"]);
+    await assert.rejects(bob.createMailbox("x", { tier: "shyware" }), /needs ledger/);
+    const k = await bob.keysFor("m-" + "ab".repeat(16), 1);
+    const refused = await fetch(`${base}/mailboxes`, { method: "POST", headers: { "content-type": "application/json", "x-test-uid": "bob" },
+      body: JSON.stringify({ stem: "x", tier: "shyware", mailbox_id: "m-" + "ab".repeat(16), kem_pub: k.kemPubHex, owner_pub: k.owner.publicKeyHex }) });
+    assert.equal(refused.status, 404);
+    // The server holds public keys only; they match what the passkey derives.
+    const root = new Uint8Array(crypto.createHmac("sha256", "passkey-of-bob").update(crypto.createHash("sha256").update("keybox-mail-root-v1").digest()).digest());
+    assert.equal((await bob.keysFor(bBox.id, 1)).kemPubHex, t.entries.find((e) => e.mailbox_id === bBox.id).kem_pub);
+    assert.deepEqual(await mailKeySeedsFromRoot(root, bBox.id, 1), await mailKeySeedsFromRoot(root, bBox.id, 1));
+    const cKey = await carol.publishKey();
+    assert.deepEqual([cKey.kind, cKey.tier], ["key", "lite"]);
+
+    const sent = await alice.send({ from: aBox.address, to: [bBox.address, "carol@gmail.com"], subject: "Lunch", text: "Noon?", copyTo: aBox });
+    assert.equal(sent.delivered.length, 2);
+    assert.equal(sent.armored.length, 1);
+    assert.equal(JSON.stringify(t.sealed).includes("Noon"), false);
+    assert.equal((await carol.openArmored(sent.armored[0].text)).text, "Noon?");
+
+    // A second device: the synced passkey gives the same keys; one prompt per session.
+    const laptop = as("bob", "laptop");
+    const inbox = await laptop.mail.read(bBox);
+    assert.deepEqual(inbox.map((m) => [m.subject, m.sealed]), [["Lunch", true]]);
+    await laptop.mail.read(bBox);
+    assert.equal(laptop.pk.prompts(), 1);
+    // Someone else's passkey opens nothing.
+    const mallory = createMail({ tenant: "keybox-mail", base, keySource: passkeyKeySource({ rpId: "keybox.fyi", credentials: fakePasskeys("passkey-of-mallory").credentials }),
+      getHeaders: async () => ({ "x-test-uid": "bob" }) });
+    assert.equal((await mallory.read(bBox)).length, 0);
+
+    // Rekey, checked by the server against the current owner key; old mail still opens.
+    await bob.rekey({ address: bBox.address });
+    assert.equal(t.entries.find((e) => e.mailbox_id === bBox.id).version, 2);
+    await alice.send({ from: aBox.address, to: bBox.address, subject: "After", text: "new key" });
+    assert.deepEqual((await as("bob", "tablet").mail.read(bBox)).map((m) => m.subject).sort(), ["After", "Lunch"]);
+    const forged = { mailbox_id: bBox.id, version: 3, kem_pub: (await createMailKeys()).kemPubHex, owner_pub: (await alice.keysFor(aBox.id, 1)).owner.publicKeyHex };
+    const sig = Buffer.from(await (await alice.keysFor(aBox.id, 1)).owner.sign(await rekeyMessage(JSON.stringify(forged)))).toString("base64");
+    assert.equal((await fetch(`${base}/rekey`, { method: "POST", headers: { "content-type": "application/json", "x-test-uid": "alice" }, body: JSON.stringify({ data: forged, signature: sig }) })).status, 422);
+
+    // Sealed mail is the owner's alone, and deletable.
+    assert.equal((await fetch(`${base}/sealed/${bBox.id}`, { headers: { "x-test-uid": "alice" } })).status, 404);
+    const first = (await bob.read(bBox)).find((m) => m.subject === "Lunch");
+    await bob.removeSealed(bBox.id, first.sealedId);
+    assert.deepEqual((await bob.read(bBox)).map((m) => m.subject), ["After"]);
+  } finally {
+    server.close();
+  }
 });

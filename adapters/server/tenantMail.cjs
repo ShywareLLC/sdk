@@ -3,15 +3,25 @@
 // tenantMail.cjs -- a tenant's mail and key directory on the shychat core,
 // server side (clients/utilities/mailClient.js is the device's side).
 //
-// The idea: a public key per recipient. The ledger is the key directory, so a
-// recipient's key is immutable public state, not this server's word, and the
-// owner remembers no key: the enclave re-derives both private halves from the
-// owner's sign-in (POST /mail/key, sealed). Two kinds of entry, both named on
-// the ledger only by a hash of the address:
+// The idea: a public key per recipient, made for any address, and a mail
+// server that talks with ordinary email. Two tiers, one address space:
+//
+//   lite     (the default) light on this server: the key directory and sealed
+//            mail live in this server's database, and the keys come from the
+//            owner's passkey on their devices (clients/utilities/passkeyKeys.js),
+//            so this server never holds a private key. The directory is this
+//            server's word.
+//   shyware  (Keybox x Shyware) the directory is the ledger: a recipient's key
+//            is immutable public state, named only by a hash of the address,
+//            and the enclave re-derives the keys from the sign-in (POST
+//            /mail/key, sealed). Mail between hosted mailboxes is one List 1
+//            record per message under a one-time identity hash.
+//
+// Two kinds of entry in either tier:
 //
 //   mail  a mailbox hosted here (stem@domain). Mail between Keybox addresses
-//         is sealed to the recipient's key and written to the ledger, one List
-//         1 record per message under a one-time identity hash. Mail from the
+//         is sealed to the recipient's key (kept here for lite, on the ledger
+//         for shyware). Mail from the
 //         outside internet is ordinary mail: kept here as received, readable
 //         by this server, deletable by the owner, never written to the ledger.
 //   key   an address hosted elsewhere (e.g. Gmail): only its key is published,
@@ -63,6 +73,15 @@ const SCHEMA = [
      tenant TEXT NOT NULL, mailbox_id TEXT NOT NULL, address TEXT NOT NULL, kind TEXT NOT NULL, owner_ref TEXT NOT NULL,
      created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant, mailbox_id), UNIQUE (tenant, address))`,
   `CREATE INDEX IF NOT EXISTS shymail_entries_owner ON shymail_entries (tenant, owner_ref)`,
+  // Lite entries keep their public keys here; shyware entries' keys are on the ledger.
+  `ALTER TABLE shymail_entries ADD COLUMN IF NOT EXISTS tier TEXT NOT NULL DEFAULT 'shyware'`,
+  `ALTER TABLE shymail_entries ADD COLUMN IF NOT EXISTS kem_pub TEXT`,
+  `ALTER TABLE shymail_entries ADD COLUMN IF NOT EXISTS owner_pub TEXT`,
+  `ALTER TABLE shymail_entries ADD COLUMN IF NOT EXISTS version INT NOT NULL DEFAULT 1`,
+  `ALTER TABLE shymail_entries ADD COLUMN IF NOT EXISTS history TEXT NOT NULL DEFAULT '[]'`,
+  `CREATE TABLE IF NOT EXISTS shymail_sealed (
+     tenant TEXT NOT NULL, mailbox_id TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
+     received_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant, mailbox_id, id))`,
   `CREATE TABLE IF NOT EXISTS shymail_inbound (
      tenant TEXT NOT NULL, mailbox_id TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
      message_id TEXT, received_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant, mailbox_id, id))`,
@@ -71,20 +90,32 @@ const SCHEMA = [
      queued_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant, submission_id))`,
 ];
 
+/** What an entry's current owner key signs to replace its keys (core tx.RekeyMessage; lite uses the same). */
+function rekeyMessage(dataJSON) {
+  const d = JSON.parse(dataJSON);
+  const sum = crypto.createHash("sha256").update(dataJSON).digest("hex");
+  return Buffer.from(`shychat-rekey-v1:${d.mailbox_id}:${d.version}:${sum}`);
+}
+
+const TIERS = new Set(["lite", "shyware"]);
+const MAX_SEALED = 64 * 1024;
+
 /**
- * createTenantMail({tenant, chainId, domain, authorityKey, refSecret, query, relay?, apiBase?, fetchImpl?})
+ * createTenantMail({tenant, domain, refSecret, query, chainId?, authorityKey?, relay?, apiBase?, fetchImpl?})
  *   domain:       the hosted mail domain (addresses are stem@domain)
- *   authorityKey: the tenant authority's ML-DSA-65 key (manifest governance.authority_keys)
+ *   chainId, authorityKey: the ledger tier (Keybox x Shyware); omit both for lite only.
+ *                 authorityKey: the tenant authority's ML-DSA-65 key (manifest governance.authority_keys)
  *   refSecret:    32+ bytes (hex) only this server holds; owner refs are HMACs under it
  *   relay:        async ({from, to, subject, text}) => {id} sends internet mail (omit: outbound off)
  */
 function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, query, relay = null, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createTenantMail: tenant is required");
-  if (!/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantMail: chainId (shyconfig app.chain_id) is required");
+  const premium = Boolean(chainId || authorityKey);
+  if (premium && !/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantMail: chainId (shyconfig app.chain_id) is required for the ledger tier");
   if (!DOMAIN.test(domain || "")) throw new Error("createTenantMail: domain is required");
   if (!/^[0-9a-f]{64,}$/i.test(refSecret || "")) throw new Error("createTenantMail: refSecret (32+ bytes, hex) is required");
   if (typeof query !== "function") throw new Error("createTenantMail: query(sql, params) is required");
-  const authority = mldsa.privateKey(authorityKey, "createTenantMail: authorityKey");
+  const authority = premium ? mldsa.privateKey(authorityKey, "createTenantMail: authorityKey") : null;
   const secret = Buffer.from(refSecret, "hex");
   const root = apiBase.replace(/\/$/, "") + "/v1";
   let ready;
@@ -116,22 +147,33 @@ function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, qu
     if (!KEM_PUB.test(kem_pub || "") || !OWNER_PUB.test(owner_pub || "")) throw new TenantMailError(400, "kem_pub (ML-KEM-768) and owner_pub (ML-DSA-65) are required, lowercase hex", "invalid_key");
     return { mailbox_id, kem_pub, owner_pub };
   }
-  async function claim(uid, kind, address, keys) {
+  async function claim(uid, kind, address, keys, tier = "lite") {
+    if (!TIERS.has(tier)) throw new TenantMailError(400, "tier is lite or shyware", "invalid_tier");
+    if (tier === "shyware" && !premium) throw new TenantMailError(404, "Keybox x Shyware is not offered here", "tier_off");
     await migrate();
     const owner = ownerRef(uid);
     const { rows: mine } = await query(`SELECT count(*) AS n FROM shymail_entries WHERE tenant = $1 AND owner_ref = $2`, [tenant, owner]);
     if (Number(mine[0]?.n || 0) >= MAX_ENTRIES) throw new TenantMailError(409, `An account holds at most ${MAX_ENTRIES} addresses`, "too_many");
     try {
-      await query(`INSERT INTO shymail_entries (tenant, mailbox_id, address, kind, owner_ref) VALUES ($1, $2, $3, $4, $5)`,
-        [tenant, keys.mailbox_id, address, kind, owner]);
+      await query(`INSERT INTO shymail_entries (tenant, mailbox_id, address, kind, owner_ref, tier, kem_pub, owner_pub) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [tenant, keys.mailbox_id, address, kind, owner, tier, tier === "lite" ? keys.kem_pub : null, tier === "lite" ? keys.owner_pub : null]);
     } catch { throw new TenantMailError(409, "That address already has a key", "address_taken"); }
-    try {
-      await open(kind, address, keys);
-    } catch (e) {
-      await query(`DELETE FROM shymail_entries WHERE tenant = $1 AND mailbox_id = $2`, [tenant, keys.mailbox_id]).catch(() => {});
-      throw e;
+    if (tier === "shyware") {
+      try {
+        await open(kind, address, keys);
+      } catch (e) {
+        await query(`DELETE FROM shymail_entries WHERE tenant = $1 AND mailbox_id = $2`, [tenant, keys.mailbox_id]).catch(() => {});
+        throw e;
+      }
     }
-    return { id: keys.mailbox_id, address, kind };
+    return { id: keys.mailbox_id, address, kind, tier };
+  }
+  const entryOf = (r) => ({ mailbox_id: r.mailbox_id, surface_model: r.kind, tier: r.tier, kem_pub: r.kem_pub, owner_pub: r.owner_pub,
+    version: Number(r.version), history: JSON.parse(r.history || "[]") });
+  async function row(where, params) {
+    await migrate();
+    const { rows } = await query(`SELECT mailbox_id, address, kind, tier, kem_pub, owner_pub, version, history FROM shymail_entries WHERE tenant = $1 AND ${where}`, [tenant, ...params]);
+    return rows[0] || null;
   }
   async function owned(uid, mailboxId) {
     await migrate();
@@ -148,42 +190,90 @@ function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, qu
     isLocal,
     outboundEnabled: Boolean(relay),
 
-    /** Opens stem@domain, hosted here, with keys the enclave derived for this account. */
-    async create(uid, { stem, ...keys } = {}) {
+    premium,
+
+    /** Opens stem@domain, hosted here, with keys the owner's device derived (tier lite) or the enclave did (shyware). */
+    async create(uid, { stem, tier = "lite", ...keys } = {}) {
       stem = String(stem || "").toLowerCase();
       if (!STEM.test(stem) || RESERVED.has(stem)) throw new TenantMailError(400, "Pick another address: 1 to 32 letters, digits, dots, dashes or underscores", "invalid_address");
-      return claim(uid, "mail", `${stem}@${domain}`, checkKeys(keys));
+      return claim(uid, "mail", `${stem}@${domain}`, checkKeys(keys), tier);
     },
 
     /** Publishes a key for an address hosted elsewhere; `email` is the account's verified email. */
-    async publishKey(uid, email, keys) {
+    async publishKey(uid, email, { tier = "lite", ...keys } = {}) {
       const address = String(email || "").trim().toLowerCase();
       if (!EMAIL.test(address)) throw new TenantMailError(403, "Sign in with a verified email to publish a key for it", "email_unverified");
       if (isLocal(address)) throw new TenantMailError(400, `Open a mailbox for @${domain} addresses instead`, "local_address");
-      return claim(uid, "key", address, checkKeys(keys));
+      return claim(uid, "key", address, checkKeys(keys), tier);
     },
 
     async list(uid) {
       await migrate();
-      const { rows } = await query(`SELECT mailbox_id, address, kind, created_at FROM shymail_entries WHERE tenant = $1 AND owner_ref = $2 ORDER BY created_at`,
+      const { rows } = await query(`SELECT mailbox_id, address, kind, tier, created_at FROM shymail_entries WHERE tenant = $1 AND owner_ref = $2 ORDER BY created_at`,
         [tenant, ownerRef(uid)]);
-      return rows.map((r) => ({ id: r.mailbox_id, address: r.address, kind: r.kind, created_at: r.created_at }));
+      return rows.map((r) => ({ id: r.mailbox_id, address: r.address, kind: r.kind, tier: r.tier, created_at: r.created_at }));
     },
 
-    /** The key directory, from the ledger: {mailbox_id, surface_model, kem_pub, owner_pub, version, history}, or null. */
+    /**
+     * The key directory: {mailbox_id, surface_model, tier, kem_pub, owner_pub, version, history}, or null.
+     * Lite entries answer from this server; shyware entries from the ledger, which is authoritative.
+     */
     async lookup(address) {
       const a = String(address || "").trim().toLowerCase();
       if (!EMAIL.test(a)) return null;
+      const r = await row("address = $2", [a]);
+      if (!r) return null;
+      if (r.tier === "lite") return entryOf(r);
       const { status, body } = await ledger(`query/address/${addressHash(a)}`);
       if (status === 404 || (status >= 400 && /no entry/i.test(body.error || ""))) return null;
       if (status >= 300) throw new TenantMailError(503, "Ledger unavailable", "ledger_unavailable");
-      return body;
+      return { ...body, tier: "shyware" };
     },
 
-    /** Relays an owner-signed rekey (tx 8); the ledger checks the owner's signature. */
+    /**
+     * Replaces an entry's keys, signed by its current owner key: checked here
+     * for lite, relayed as tx 8 for shyware (the ledger checks it).
+     */
     async rekey({ data, signature } = {}) {
       if (!data || typeof data !== "object" || typeof signature !== "string") throw new TenantMailError(400, "A rekey is {data, signature}", "invalid_rekey");
-      return submit(8, JSON.stringify(data), signature, "The ledger refused the rekey");
+      const r = await row("mailbox_id = $2", [String(data.mailbox_id || "")]);
+      if (!r) throw new TenantMailError(404, "No such entry", "no_entry");
+      const dataJSON = JSON.stringify(data);
+      if (r.tier !== "lite") return submit(8, dataJSON, signature, "The ledger refused the rekey");
+      const { mailbox_id, version, kem_pub, owner_pub } = data;
+      checkKeys({ mailbox_id, kem_pub, owner_pub });
+      let signed = false;
+      try { signed = version === Number(r.version) + 1 && mldsa.verify(mldsa.publicKeyFromHex(r.owner_pub), rekeyMessage(dataJSON), Buffer.from(signature, "base64")); } catch { signed = false; }
+      if (!signed) throw new TenantMailError(422, "A rekey must be signed by the entry's current owner key, for the next version", "rekey_refused");
+      const history = [...JSON.parse(r.history || "[]"), { version: Number(r.version), kem_pub: r.kem_pub, owner_pub: r.owner_pub, until: new Date().toISOString() }];
+      await query(`UPDATE shymail_entries SET kem_pub = $3, owner_pub = $4, version = $5, history = $6 WHERE tenant = $1 AND mailbox_id = $2 AND version = $7`,
+        [tenant, mailbox_id, kem_pub, owner_pub, version, JSON.stringify(history), Number(r.version)]);
+      return { version };
+    },
+
+    /** Sealed mail to a lite hosted mailbox (ciphertext only; the sender sealed it to the published key). */
+    async deliverSealed({ mailbox_id, payload } = {}) {
+      const r = await row("mailbox_id = $2", [String(mailbox_id || "")]);
+      if (!r || r.kind !== "mail" || r.tier !== "lite") throw new TenantMailError(404, "No such lite mailbox", "no_mailbox");
+      const text = JSON.stringify(payload ?? null);
+      if (payload?.v !== "shymail-v1" || typeof payload.kem_ct !== "string" || typeof payload.ct !== "string" || text.length > MAX_SEALED)
+        throw new TenantMailError(400, "A sealed message is a shymail-v1 payload of at most 64 KiB", "invalid_payload");
+      const id = crypto.randomBytes(16).toString("hex");
+      await query(`INSERT INTO shymail_sealed (tenant, mailbox_id, id, payload) VALUES ($1, $2, $3, $4)`, [tenant, mailbox_id, id, text]);
+      return { id };
+    },
+
+    /** The owner's sealed mail (lite), newest first. */
+    async sealed(uid, mailboxId) {
+      await owned(uid, mailboxId);
+      const { rows } = await query(`SELECT id, payload, received_at FROM shymail_sealed WHERE tenant = $1 AND mailbox_id = $2 ORDER BY received_at DESC LIMIT 500`, [tenant, mailboxId]);
+      return rows.map((x) => ({ id: x.id, payload: JSON.parse(x.payload), received_at: new Date(x.received_at).toISOString() }));
+    },
+
+    async removeSealed(uid, mailboxId, id) {
+      await owned(uid, mailboxId);
+      await query(`DELETE FROM shymail_sealed WHERE tenant = $1 AND mailbox_id = $2 AND id = $3`, [tenant, mailboxId, String(id || "")]);
+      return { removed: true };
     },
 
     /** Inbound internet mail to a hosted mailbox, from the gateway: kept as received. */
@@ -266,13 +356,17 @@ function mountMailRoutes(app, { mail, uidOf, emailOf = null, middleware = [], au
     const want = Buffer.from(String(gatewayToken || ""));
     return Boolean(gatewayToken) && got.length === want.length && crypto.timingSafeEqual(got, want);
   };
-  app.get(`${prefix}/mailboxes`, ...middleware, handle(async (_req, uid) => ({ mailboxes: await mail.list(uid), domain: mail.domain, outbound: mail.outboundEnabled })));
+  app.get(`${prefix}/mailboxes`, ...middleware, handle(async (_req, uid) => ({ mailboxes: await mail.list(uid), domain: mail.domain, outbound: mail.outboundEnabled,
+    tiers: mail.premium ? ["lite", "shyware"] : ["lite"] })));
   app.post(`${prefix}/mailboxes`, ...middleware, handle(async (req, uid) => ({ mailbox: await mail.create(uid, req.body || {}) })));
   app.post(`${prefix}/keys`, ...middleware, handle(async (req, uid) => {
     if (typeof emailOf !== "function") throw new TenantMailError(404, "Publishing keys for outside addresses is off", "keys_off");
     return { entry: await mail.publishKey(uid, await emailOf(req), req.body || {}) };
   }));
   app.post(`${prefix}/rekey`, ...middleware, handle(async (req) => ({ result: await mail.rekey(req.body || {}) })));
+  app.post(`${prefix}/sealed`, ...middleware, handle(async (req) => mail.deliverSealed(req.body || {})));
+  app.get(`${prefix}/sealed/:mailboxId`, ...middleware, handle(async (req, uid) => ({ messages: await mail.sealed(uid, req.params.mailboxId) })));
+  app.delete(`${prefix}/sealed/:mailboxId/:id`, ...middleware, handle(async (req, uid) => mail.removeSealed(uid, req.params.mailboxId, req.params.id)));
   app.get(`${prefix}/inbox/:mailboxId`, ...middleware, handle(async (req, uid) => ({ messages: await mail.inbox(uid, req.params.mailboxId) })));
   app.delete(`${prefix}/inbox/:mailboxId/:id`, ...middleware, handle(async (req, uid) => mail.remove(uid, req.params.mailboxId, req.params.id)));
   app.post(`${prefix}/outbound`, ...middleware, handle(async (req, uid) => ({ sent: await mail.outbound(uid, req.body || {}) })));
@@ -290,9 +384,9 @@ function mountMailRoutes(app, { mail, uidOf, emailOf = null, middleware = [], au
     if (!isGateway(req)) return res.status(401).json({ error: "Gateway only" });
     try { res.json({ ok: true, ...(await mail.receive(req.body || {})) }); } catch (e) { fail(res, e); }
   });
-  // The ledger routes carry no sign-in: an envelope proves itself by its enrollment.
-  mountTwoListRoutes(app, { tenant: mail.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
+  // The ledger tier's routes carry no sign-in: an envelope proves itself by its enrollment.
+  if (mail.premium) mountTwoListRoutes(app, { tenant: mail.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
     scopes: (id) => mail.isMailboxId(id), onQueued: (q) => mail.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
 }
 
-module.exports = { createTenantMail, mountMailRoutes, TenantMailError, addressHash };
+module.exports = { createTenantMail, mountMailRoutes, TenantMailError, addressHash, rekeyMessage };
