@@ -15,6 +15,13 @@
 // records/:scopingId answers the poll's inspection records. A weighted poll's
 // ballot carries data.weight, which the enrollment binds.
 //
+// core "notes" (wire notes, clients/utilities/notesClient.js): envelopes are
+// {op: "pay" | "mint", data} against one asset (scoping_id); records/:asset
+// answers the asset's notes, and issuances/:asset and assets are added.
+// Every address must be one the gate issued and every spent note must carry
+// its spend key's signature; a notes envelope names no identity, so
+// onQueued is not called (the RA keeps no linkage for notes).
+//
 // The tenant is fixed here, never taken from the request. The server never
 // signs for the device and never writes to the chain itself: the ledger API
 // (shyware-api, localhost) accepts store writes only through the gate.
@@ -73,6 +80,29 @@ function envelopeSigned({ op, data }, scope, authorityKey) {
   }
 }
 
+// Wire notes (the gate's notesPublication.cjs builds the same bytes).
+const addressMessage = (a) => crypto.createHash("sha256").update(`shynotes-address-v1\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.holder}`).digest();
+function notesMessage(tenant, { op, data }) {
+  const outputs = sha256(data.outputs.map((o) => `${o.amount}:${sha256(String(o.kem_ct))}:${o.owner_hash}:${addressMessage(o.address || {}).toString("hex")}`).join("\n"));
+  const inputs = (data.inputs || []).map((i) => i.note_id).join(",");
+  return crypto.createHash("sha256").update(`shynotes-${op}-v1\0${tenant}\0${data.scoping_id}\0${data.submission_nonce}\0${data.beacon_block_hash}\0${(op === "mint" ? data.issuance_id : data.burn) || ""}\0${inputs}\0${outputs}`).digest();
+}
+
+function notesSigned(tenant, { op, data }, authorityKey) {
+  try {
+    const inputs = op === "pay" ? data.inputs : [];
+    if (!Array.isArray(data.outputs) || data.outputs.length > 64 || !Array.isArray(inputs) || inputs.length > 64) return false;
+    const addresses = [...inputs.map((i) => i?.address), ...data.outputs.map((o) => o?.address)];
+    if (addresses.some((a) => !a || a.tenant !== tenant || !mldsa.PUB_HEX.test(a.spend_pub || "") || !mldsa.verify(authorityKey, addressMessage(a), Buffer.from(String(a.sig || ""), "base64")))) return false;
+    if (op === "mint") return true; // the gate checks the tenant authority's signature against the manifest
+    if (!inputs.length || !Array.isArray(data.signatures) || data.signatures.length !== inputs.length) return false;
+    const message = notesMessage(tenant, { op, data });
+    return inputs.every((i, k) => mldsa.verify(i.address.spend_pub, message, Buffer.from(String(data.signatures[k] || ""), "base64")));
+  } catch {
+    return false;
+  }
+}
+
 function submissionId(beaconHex, nonceHex) {
   return crypto.createHash("sha256").update(Buffer.concat([Buffer.from(beaconHex, "hex"), Buffer.from(nonceHex, "hex")])).digest("hex");
 }
@@ -81,7 +111,7 @@ function submissionId(beaconHex, nonceHex) {
  * @param {import("express").Router} app
  * @param {object}   o
  * @param {string}   o.tenant          this consumer's tenant id on the ledger
- * @param {string}  [o.core]           "store" or "voting"
+ * @param {string}  [o.core]           "store", "voting" or "notes"
  * @param {string}  [o.apiBase]        ledger API, default http://127.0.0.1:8095
  * @param {string}  [o.prefix]         default "/api/ledger"
  * @param {string[]|function} [o.scopes] scopes this consumer serves (array or (id) => bool)
@@ -96,7 +126,7 @@ function mountTwoListRoutes(app, o) {
   const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], fetchImpl = globalThis.fetch } = o || {};
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountTwoListRoutes: tenant is required");
   if (!mldsa.PUB_HEX.test(authorityPubKeyHex || "")) throw new Error("mountTwoListRoutes: authorityPubKeyHex (ML-DSA-65, hex) is required");
-  if (!["store", "voting"].includes(core)) throw new Error("mountTwoListRoutes: core must be store or voting");
+  if (!["store", "voting", "notes"].includes(core)) throw new Error("mountTwoListRoutes: core must be store, voting or notes");
   const authorityKey = mldsa.publicKeyFromHex(authorityPubKeyHex, "authorityPubKeyHex");
   const root = apiBase.replace(/\/$/, "") + "/v1";
   const served = (id) => SCOPE.test(id || "") && (!scopes || (typeof scopes === "function" ? scopes(id) : scopes.includes(id)));
@@ -120,8 +150,17 @@ function mountTwoListRoutes(app, o) {
     return relay(res, `${root}/${tenant}/${core}/query/${core === "voting" ? "inspection" : "records"}/${encodeURIComponent(req.params.scopingId)}`);
   });
 
+  if (core === "notes") {
+    app.get(`${prefix}/assets`, (_req, res) => relay(res, `${root}/${tenant}/notes/query/assets`));
+    app.get(`${prefix}/issuances/:scopingId`, (req, res) => {
+      if (!served(req.params.scopingId)) return res.status(404).json({ error: "unknown scope" });
+      return relay(res, `${root}/${tenant}/notes/query/issuances/${encodeURIComponent(req.params.scopingId)}`);
+    });
+  }
+
   app.post(`${prefix}/submit`, ...middleware, async (req, res) => {
     if (core === "voting") return submitBallot(req, res);
+    if (core === "notes") return submitNotes(req, res);
     const { op, data } = req.body || {};
     if (!["submit", "replace", "withdraw"].includes(op) || !data || typeof data !== "object") return res.status(400).json({ error: "the body must be {op, data}" });
     if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
@@ -137,6 +176,15 @@ function mountTwoListRoutes(app, o) {
       })).catch((err) => console.error(`two-list linkage for ${tenant}: ${err.message}`));
     }
   });
+
+  async function submitNotes(req, res) {
+    const { op, data } = req.body || {};
+    if (!["pay", "mint"].includes(op) || !data || typeof data !== "object") return res.status(400).json({ error: "the body must be {op: pay or mint, data}" });
+    if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
+    if (!HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
+    if (!notesSigned(tenant, { op, data }, authorityKey)) return res.status(403).json({ error: "an address the gate did not issue, or a note not signed by its spend key" });
+    return relay(res, `${root}/${tenant}/notes/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op, data }) });
+  }
 
   async function submitBallot(req, res) {
     const { type, data } = req.body || {};
@@ -157,4 +205,4 @@ function mountTwoListRoutes(app, o) {
   }
 }
 
-module.exports = { mountTwoListRoutes, submissionId, ballotMessage, enrollmentDigest };
+module.exports = { mountTwoListRoutes, submissionId, ballotMessage, enrollmentDigest, notesMessage };
