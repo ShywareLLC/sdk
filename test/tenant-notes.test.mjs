@@ -40,12 +40,12 @@ const address = (k) => ({ tenant: "oneway", kem_pub: k.kemPubHex, spend_pub: k.s
 
 test("openAsset and issuances are signed by the tenant authority over the open-scope message", async () => {
   const { state, fetchImpl } = fakeLedger();
-  const notes = createTenantNotes({ tenant: "oneway", authorityKey: seedPem, fetchImpl });
+  const notes = createTenantNotes({ tenant: "oneway", chainId: "c1", authorityKey: seedPem, fetchImpl });
   await notes.openAsset({ assetId: "usdce", name: "oneway USDC", decimals: 2 });
   const { issuance_id } = await notes.redemption({ assetId: "usdce", amount: 30 });
   const [open, burn] = state.txs;
   assert.equal(open.type, 1);
-  assert.ok(mldsaKey.verify(authorityPub, openScopeMessage("oneway", "shynotes", JSON.stringify(open.data)), open.signature));
+  assert.ok(mldsaKey.verify(authorityPub, openScopeMessage("c1", "oneway", "shynotes", JSON.stringify(open.data)), open.signature));
   assert.equal(burn.type, 2);
   assert.equal(burn.data.delta, -30);
   assert.equal(burn.data.issuance_id, issuance_id);
@@ -54,7 +54,7 @@ test("openAsset and issuances are signed by the tenant authority over the open-s
 
 test("mint records the issuance, then queues a note only the holder can find", async () => {
   const { state, fetchImpl } = fakeLedger();
-  const notes = createTenantNotes({ tenant: "oneway", authorityKey: seedPem, fetchImpl });
+  const notes = createTenantNotes({ tenant: "oneway", chainId: "c1", authorityKey: seedPem, fetchImpl });
   const holder = await createReceiveKeys();
   const { issuance_id, note_ids } = await notes.mint({ assetId: "usdce", address: address(holder), amount: 100, reference: "0c".repeat(32) });
   assert.equal(state.txs[0].data.delta, 100);
@@ -69,7 +69,7 @@ test("mint records the issuance, then queues a note only the holder can find", a
 
 test("cosignBurn adds the authority's signature only when the payment burns the issuance's amount", async () => {
   const { state, fetchImpl } = fakeLedger();
-  const notes = createTenantNotes({ tenant: "oneway", authorityKey: seedPem, fetchImpl });
+  const notes = createTenantNotes({ tenant: "oneway", chainId: "c1", authorityKey: seedPem, fetchImpl });
   const { issuance_id } = await notes.redemption({ assetId: "usdce", amount: 30 });
   state.notes.push({ submission_id: "01".repeat(32), payload: { amount: 100, kem_ct: "x" }, owner_hash: "ee".repeat(32) });
   const pay = (outAmount, burn = issuance_id) => ({ op: "pay", data: { scoping_id: "usdce", submission_nonce: "22".repeat(32), beacon_block_hash: "ab".repeat(32), beacon_block_height: 41,

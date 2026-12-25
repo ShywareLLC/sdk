@@ -18,24 +18,32 @@ const mldsa = require("./mldsaKey.cjs");
 const TENANT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const POLL_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
-/** The core's open-scope message. protocol is the envelope's ("shyvoting"), not the URL's core name. */
-function openScopeMessage(tenant, protocol, dataJSON) {
-  return Buffer.from(`shyware-open-scope:v1:${tenant}:${protocol}:` + crypto.createHash("sha256").update(dataJSON).digest("hex"));
+/**
+ * The core's open-scope message, bound to the chain (its genesis chain_id, the
+ * shyconfig's app.chain_id), the tenant and the core. protocol is the
+ * envelope's ("shyvoting"), not the URL's core name.
+ */
+function openScopeMessage(chainId, tenant, protocol, dataJSON) {
+  return Buffer.from(`shyware-open-scope:v2:${chainId}:${tenant}:${protocol}:` + crypto.createHash("sha256").update(dataJSON).digest("hex"));
 }
+
+const CHAIN = /^[A-Za-z0-9._-]{1,64}$/;
 
 class TenantPollError extends Error {
   constructor(status, message, code) { super(message); this.status = status; this.code = code; }
 }
 
 /**
- * createTenantPolls({tenant, authorityKey, apiBase?, fetchImpl?, now?}) -> {open}
+ * createTenantPolls({tenant, chainId, authorityKey, apiBase?, fetchImpl?, now?}) -> {open}
+ *   chainId: the chain's id (shyconfig app.chain_id); every signature is bound to it.
  *   authorityKey: the tenant authority's ML-DSA-65 private key (its 32-byte
  *     seed in hex, a PEM, or a KeyObject; Node 24+), whose public key the
  *     manifest names in governance.authority_keys.
  *   apiBase: the chain's ledger API (shyware-api), default the local one.
  */
-function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, now = () => Math.floor(Date.now() / 1000) } = {}) {
+function createTenantPolls({ tenant, chainId, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, now = () => Math.floor(Date.now() / 1000) } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createTenantPolls: tenant is required");
+  if (!CHAIN.test(chainId || "")) throw new Error("createTenantPolls: chainId (shyconfig app.chain_id) is required");
   const authority = mldsa.privateKey(authorityKey, "createTenantPolls: authorityKey");
   const root = apiBase.replace(/\/$/, "") + "/v1";
 
@@ -68,7 +76,7 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
   }
 
   async function send(type, dataJSON, refused) {
-    const message = openScopeMessage(tenant, "shyvoting", dataJSON);
+    const message = openScopeMessage(chainId, tenant, "shyvoting", dataJSON);
     const signature = crypto.sign(null, message, authority).toString("base64");
     let r;
     try {

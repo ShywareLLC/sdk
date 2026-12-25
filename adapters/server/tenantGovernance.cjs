@@ -84,7 +84,7 @@ const refuse = (status, message, code) => { throw new GovernanceError(status, me
  * @param {string} o.enclavePubKeyHex   the enrollment authority's ML-DSA-65 key (hex)
  * @param {string} [o.apiBase]          ledger API, default http://127.0.0.1:8095
  */
-function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, enclavePubKeyHex, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, table = "shy_org", now = () => Math.floor(Date.now() / 1000) } = {}) {
+function createTenantGovernance({ db, tenant, chainId, orgs, authorityKey, reconcileKey, enclavePubKeyHex, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, table = "shy_org", now = () => Math.floor(Date.now() / 1000) } = {}) {
   if (typeof db?.query !== "function" || !orgs) throw new Error("createTenantGovernance: db and orgs are required");
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("createTenantGovernance: tenant is required");
   if (!mldsa.PUB_HEX.test(enclavePubKeyHex || "")) throw new Error("createTenantGovernance: enclavePubKeyHex (ML-DSA-65, hex) is required");
@@ -93,7 +93,7 @@ function createTenantGovernance({ db, tenant, orgs, authorityKey, reconcileKey, 
   if (ra && pubHex(ra) === pubHex(authority)) throw new Error("createTenantGovernance: the RA key must differ from the tenant authority key (Claim 56)");
   const enclaveKey = mldsa.publicKeyFromHex(enclavePubKeyHex, "enclavePubKeyHex");
   const root = apiBase.replace(/\/$/, "") + "/v1";
-  const polls = createTenantPolls({ tenant, authorityKey: authority, apiBase, fetchImpl, now });
+  const polls = createTenantPolls({ tenant, chainId, authorityKey: authority, apiBase, fetchImpl, now });
   const T = { proposals: `${table}_proposals`, linkage: `${table}_ra_linkage` };
 
   let ready;

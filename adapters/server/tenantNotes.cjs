@@ -33,13 +33,15 @@ let notesClient;
 const client = async () => (notesClient ||= await import("../../clients/utilities/notesClient.js"));
 
 /**
- * createTenantNotes({tenant, authorityKey, apiBase?, fetchImpl?})
+ * createTenantNotes({tenant, chainId, authorityKey, apiBase?, fetchImpl?})
+ *   chainId: the chain's id (shyconfig app.chain_id); every signature is bound to it.
  *   authorityKey: the tenant authority's ML-DSA-65 private key (32-byte seed
  *     in hex, a PEM, or a KeyObject), whose public key the manifest names in
  *     governance.authority_keys.
  */
-function createTenantNotes({ tenant, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
+function createTenantNotes({ tenant, chainId, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createTenantNotes: tenant is required");
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantNotes: chainId (shyconfig app.chain_id) is required");
   const authority = mldsa.privateKey(authorityKey, "createTenantNotes: authorityKey");
   const signer = { sign: async (message) => new Uint8Array(crypto.sign(null, Buffer.from(message), authority)) };
   const root = apiBase.replace(/\/$/, "") + "/v1";
@@ -56,7 +58,7 @@ function createTenantNotes({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
 
   async function send(type, data, refused) {
     const dataJSON = JSON.stringify(data);
-    const signature = crypto.sign(null, openScopeMessage(tenant, "shynotes", dataJSON), authority).toString("base64");
+    const signature = crypto.sign(null, openScopeMessage(chainId, tenant, "shynotes", dataJSON), authority).toString("base64");
     const body = await call(`/${tenant}/notes/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
       body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}` }, refused);
     if (body.ok === false) throw new TenantNotesError(422, body.error || refused, "ledger_refused");

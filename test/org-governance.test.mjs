@@ -70,7 +70,7 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   const db = sqlite();
   const orgs = createOrgRoles({ db, tenant: "bigglom" });
   const authority = crypto.generateKeyPairSync("ml-dsa-65"), ra = crypto.generateKeyPairSync("ml-dsa-65"), enclave = crypto.generateKeyPairSync("ml-dsa-65");
-  assert.throws(() => createTenantGovernance({ db, tenant: "bigglom", orgs, authorityKey: authority.privateKey, reconcileKey: authority.privateKey, enclavePubKeyHex: pub(enclave) }), /Claim 56/);
+  assert.throws(() => createTenantGovernance({ db, tenant: "bigglom", chainId: "c1", orgs, authorityKey: authority.privateKey, reconcileKey: authority.privateKey, enclavePubKeyHex: pub(enclave) }), /Claim 56/);
   let posted, votes = [], voters = [];
   const fetchImpl = async (url, init) => {
     if (url.endsWith("/bigglom/voting/tx")) { posted = init.body; return new Response(JSON.stringify({ ok: true, height: "30" })); }
@@ -80,11 +80,11 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   };
   const t = 1_800_000_000;
   // Only ML-DSA-65 keys: an Ed25519 authority key is refused.
-  assert.throws(() => createTenantGovernance({ db, tenant: "bigglom", orgs, authorityKey: crypto.generateKeyPairSync("ed25519").privateKey, enclavePubKeyHex: pub(enclave) }), /ML-DSA-65/);
+  assert.throws(() => createTenantGovernance({ db, tenant: "bigglom", chainId: "c1", orgs, authorityKey: crypto.generateKeyPairSync("ed25519").privateKey, enclavePubKeyHex: pub(enclave) }), /ML-DSA-65/);
   // Portable: a key is its 32-byte seed in hex, as core's seed files hold it.
   const seedHex = crypto.randomBytes(32).toString("hex");
-  assert.match(createTenantGovernance({ db, tenant: "bigglom", orgs, authorityKey: seedHex, enclavePubKeyHex: pub(enclave) }).authorityPubKeyHex, /^[0-9a-f]{3904}$/);
-  const gov = createTenantGovernance({ db, tenant: "bigglom", orgs, authorityKey: authority.privateKey, reconcileKey: ra.privateKey,
+  assert.match(createTenantGovernance({ db, tenant: "bigglom", chainId: "c1", orgs, authorityKey: seedHex, enclavePubKeyHex: pub(enclave) }).authorityPubKeyHex, /^[0-9a-f]{3904}$/);
+  const gov = createTenantGovernance({ db, tenant: "bigglom", chainId: "c1", orgs, authorityKey: authority.privateKey, reconcileKey: ra.privateKey,
     enclavePubKeyHex: pub(enclave), fetchImpl, now: () => t });
   const o = await orgs.createOrg("alice", { name: "Co-op" });
   const inv = await orgs.createInvite("alice", o.org_id, { weight: 4 });
@@ -95,7 +95,7 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   assert.equal(tx.type, 1);
   assert.equal(tx.data.weighted, true);
   const dataJSON = posted.slice(posted.indexOf(',"data":') + 8, -1);
-  assert.ok(crypto.verify(null, openScopeMessage("bigglom", "shyvoting", dataJSON), authority.publicKey, Buffer.from(tx.signature, "base64")));
+  assert.ok(crypto.verify(null, openScopeMessage("c1", "bigglom", "shyvoting", dataJSON), authority.publicKey, Buffer.from(tx.signature, "base64")));
   assert.equal(tx.signature_pq, undefined, "one signature");
 
   const holder = "ab".repeat(32);
@@ -150,7 +150,7 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   const del = JSON.parse(posted);
   assert.equal(del.type, 14);
   assert.deepEqual(del.data, { scoping_id: p.poll_id });
-  assert.ok(crypto.verify(null, openScopeMessage("bigglom", "shyvoting", JSON.stringify(del.data)), authority.publicKey, Buffer.from(del.signature, "base64")));
+  assert.ok(crypto.verify(null, openScopeMessage("c1", "bigglom", "shyvoting", JSON.stringify(del.data)), authority.publicKey, Buffer.from(del.signature, "base64")));
   assert.equal(deleted.deleted, true);
   assert.equal(await linkageRows(), 0, "delete erases the RA linkage");
   assert.deepEqual(await gov.listProposals("alice", o.org_id), []);
