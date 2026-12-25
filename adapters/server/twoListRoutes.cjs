@@ -111,7 +111,7 @@ function submissionId(beaconHex, nonceHex) {
  * @param {import("express").Router} app
  * @param {object}   o
  * @param {string}   o.tenant          this consumer's tenant id on the ledger
- * @param {string}  [o.core]           "store", "voting" or "notes"
+ * @param {string}  [o.core]           "store", "chat", "voting" or "notes"
  * @param {string}  [o.apiBase]        ledger API, default http://127.0.0.1:8095
  * @param {string}  [o.prefix]         default "/api/ledger"
  * @param {string[]|function} [o.scopes] scopes this consumer serves (array or (id) => bool)
@@ -126,7 +126,7 @@ function mountTwoListRoutes(app, o) {
   const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], fetchImpl = globalThis.fetch } = o || {};
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountTwoListRoutes: tenant is required");
   if (!mldsa.PUB_HEX.test(authorityPubKeyHex || "")) throw new Error("mountTwoListRoutes: authorityPubKeyHex (ML-DSA-65, hex) is required");
-  if (!["store", "voting", "notes"].includes(core)) throw new Error("mountTwoListRoutes: core must be store, voting or notes");
+  if (!["store", "chat", "voting", "notes"].includes(core)) throw new Error("mountTwoListRoutes: core must be store, chat, voting or notes");
   const authorityKey = mldsa.publicKeyFromHex(authorityPubKeyHex, "authorityPubKeyHex");
   const root = apiBase.replace(/\/$/, "") + "/v1";
   const served = (id) => SCOPE.test(id || "") && (!scopes || (typeof scopes === "function" ? scopes(id) : scopes.includes(id)));

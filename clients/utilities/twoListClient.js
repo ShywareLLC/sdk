@@ -1,7 +1,7 @@
 // twoListClient.js -- device side of a two-list core on a shyware ledger.
 //
 // The same flow Thumbprint's ballots use (votingClient.js), for any core whose
-// writes go through the admission gate (today: store):
+// writes go through the admission gate (store, chat):
 //
 //   1. The device holds an ML-DSA-65 key that never leaves it.
 //   2. The enclave enrolls that key for one scope (tenant/core/scoping_id):
@@ -47,7 +47,7 @@ export async function sha256Hex(value) {
   return toHex(await webCrypto().subtle.digest("SHA-256", bytes));
 }
 
-export const TWO_LIST_CORES = Object.freeze(["store"]);
+export const TWO_LIST_CORES = Object.freeze(["store", "chat"]);
 
 /** "tenant/core/scoping_id", the string every signature is bound to. */
 export function scopeString({ tenant, core, scopingId }) {

@@ -166,3 +166,15 @@ test("the wallet signs the SHA-256 of the ML-DSA-65 device key, the line the enc
   await assert.rejects(enrollWithWallet({ gateBase: "https://e.example", ledger: "community", scope: "bigglom/voting/p1", devicePubHex: "33".repeat(32),
     address: "0x" + "11".repeat(20), personalSign: async (m) => m, fetchImpl: async () => { throw new Error("not reached"); } }), /ML-DSA-65/);
 });
+
+test("chat publishes through the gate like store: a mailbox envelope is scoped to tenant/chat/<mailbox>", async () => {
+  const { keypair, devicePubHex } = await createDeviceKey();
+  const chatScope = { tenant: "shychat", core: "chat", scopingId: "inbox-1" };
+  assert.equal(scopeString(chatScope), "shychat/chat/inbox-1");
+  const { envelope } = await buildEnvelope({ op: "submit", scope: chatScope, keypair, devicePubHex, enrollment, beacon, payload: { sealed: "c1" } });
+  assert.equal(envelope.op, "submit");
+  assert.equal(envelope.data.scoping_id, "inbox-1");
+  const express = require("express");
+  assert.doesNotThrow(() => mountTwoListRoutes(express(), { tenant: "shychat", core: "chat", authorityPubKeyHex, prefix: "/api/chat" }));
+  await assert.rejects(() => buildEnvelope({ op: "submit", scope: { ...chatScope, core: "wire" }, keypair, devicePubHex, enrollment, beacon, payload: {} }));
+});
