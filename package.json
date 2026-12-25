@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.42",
+  "version": "0.13.43",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -61,6 +61,10 @@
     "./adapters/server/tenantPolls": {
       "require": "./adapters/server/tenantPolls.cjs",
       "default": "./adapters/server/tenantPolls.cjs"
+    },
+    "./adapters/server/tenantNotes": {
+      "require": "./adapters/server/tenantNotes.cjs",
+      "default": "./adapters/server/tenantNotes.cjs"
     },
     "./adapters/server/twoListRoutes": {
       "require": "./adapters/server/twoListRoutes.cjs",
