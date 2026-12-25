@@ -155,10 +155,37 @@ export function noteId(beaconHex, nonceHex, index) {
   return sha256Hex(concat(fromHex(beaconHex), fromHex(nonceHex), i));
 }
 
+// A committed asset's output also signs its commitment and masked amount.
 export async function outputsHash(outputs) {
   const lines = [];
-  for (const o of outputs) lines.push(`${o.amount}:${await sha256Hex(String(o.kem_ct))}:${o.owner_hash}:${await addressId(o.address)}`);
+  for (const o of outputs) lines.push(`${o.amount}:${await sha256Hex(String(o.kem_ct))}:${o.owner_hash}:${await addressId(o.address)}` + (o.commitment !== undefined ? `:${o.commitment}:${o.amount_ct}` : ""));
   return sha256Hex(lines.join("\n"));
+}
+
+/** A committed asset's note commitment (core shynotes.AmountCommitment). */
+export function amountCommitment(assetId, amount, blindHex) {
+  return sha256Hex(`shynotes-amount-v1\0${assetId}\0${amount}\0${blindHex}`);
+}
+
+/** The blind and amount mask payer and payee derive from a committed note's KEM shared secret. */
+export async function amountKeys(sharedSecret) {
+  return { blind: await sha256Hex(concat(encoder.encode("shynotes-blind-v1\0"), sharedSecret)),
+    mask: (await sha256(concat(encoder.encode("shynotes-amount-mask-v1\0"), sharedSecret))).subarray(0, 8) };
+}
+
+function maskAmount(amount, mask) {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(amount));
+  for (let i = 0; i < 8; i++) b[i] ^= mask[i];
+  return toBase64(b);
+}
+
+function unmaskAmount(amountCt, mask) {
+  const b = fromBase64(amountCt);
+  if (b.length !== 8) return null;
+  for (let i = 0; i < 8; i++) b[i] ^= mask[i];
+  const v = new DataView(b.buffer, b.byteOffset, 8).getBigUint64(0);
+  return v <= BigInt(MAX_SUPPLY) ? Number(v) : null;
 }
 
 /** The 32 bytes the spend keys (pay) and the tenant authority (mint, burn) sign. */
@@ -170,28 +197,46 @@ export async function notesMessage(tenant, { op, data }) {
 
 /**
  * One output paying `amount` to `address`: the payer's half. The tag stays in
- * the envelope for the gate's check and never reaches the ledger.
+ * the envelope for the gate's check and never reaches the ledger. On a
+ * committed asset ({committed: true, assetId}) the output also carries the
+ * commitment and masked amount the ledger keeps, and the opening (amount,
+ * blind) only the gate sees.
  */
-export async function payTo(address, amount) {
+export async function payTo(address, amount, { committed = false, assetId } = {}) {
   checkAddressShape(address);
   if (!Number.isSafeInteger(amount) || amount < 1) throw new Error("an amount is a positive integer in the asset's smallest unit");
   const { cipherText, sharedSecret } = (await mlKem768()).encapsulate(fromHex(address.kem_pub));
   const tag = await tagFromSecret(sharedSecret);
-  return { amount, kem_ct: toBase64(cipherText), owner_hash: await noteOwner(address.spend_pub, tag), tag, address };
+  const out = { amount, kem_ct: toBase64(cipherText), owner_hash: await noteOwner(address.spend_pub, tag), tag, address };
+  if (!committed) return out;
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(assetId || "")) throw new Error("a committed output names its asset");
+  const { blind, mask } = await amountKeys(sharedSecret);
+  return { ...out, blind, commitment: await amountCommitment(assetId, amount, blind), amount_ct: maskAmount(amount, mask) };
 }
 
 /**
- * The notes in an asset's records that these keys can spend: [{note, tag}].
- * One decapsulation per note; nothing about the search leaves the device.
+ * The notes in an asset's records that these keys can spend: [{note, tag,
+ * amount}], plus `blind` on a committed asset's notes (the amount is read
+ * from the masked amount and checked against the commitment; a note whose
+ * opening doesn't match is skipped: it can't be spent). One decapsulation
+ * per note; nothing about the search leaves the device.
  */
 export async function findMyNotes(records, keys) {
   const mine = [];
+  const assetId = records?.period?.period_id;
   for (const note of records?.submissions || []) {
     let ct;
     try { ct = fromBase64(note.payload?.kem_ct || ""); } catch { continue; }
     if (ct.length !== KEM_CIPHERTEXT_BYTES) continue;
-    const tag = await tagFromSecret(await keys.decapsulate(ct));
-    if (note.owner_hash === await noteOwner(keys.spendPubHex, tag)) mine.push({ note, tag });
+    const secret = await keys.decapsulate(ct);
+    const tag = await tagFromSecret(secret);
+    if (note.owner_hash !== await noteOwner(keys.spendPubHex, tag)) continue;
+    if (note.payload.commitment === undefined) { mine.push({ note, tag, amount: note.payload.amount }); continue; }
+    const { blind, mask } = await amountKeys(secret);
+    let amount = null;
+    try { amount = unmaskAmount(note.payload.amount_ct, mask); } catch { /* skipped below */ }
+    if (amount === null || amount < 1 || await amountCommitment(assetId, amount, blind) !== note.payload.commitment) continue;
+    mine.push({ note, tag, amount, blind });
   }
   return mine;
 }
@@ -224,7 +269,7 @@ async function withIds(envelope) {
 export async function buildPay({ tenant, assetId, beacon, spend, outputs, burn }) {
   if (!Array.isArray(spend) || !spend.length || !Array.isArray(outputs)) throw new Error("a payment spends at least one note");
   const data = { ...base({ assetId, beacon }),
-    inputs: spend.map((s) => ({ note_id: s.note.submission_id, tag: s.tag, address: s.address })), outputs };
+    inputs: spend.map((s) => ({ note_id: s.note.submission_id, tag: s.tag, address: s.address, ...(s.blind !== undefined ? { amount: s.amount, blind: s.blind } : {}) })), outputs };
   if (burn !== undefined) {
     if (!HEX32.test(burn)) throw new Error("burn is a pending issuance id");
     data.burn = burn;
@@ -253,21 +298,25 @@ export async function signAsAuthority(tenant, envelope, authorityKey) {
 /**
  * Picks notes to pay `amount` to `payee` and returns {spend, outputs}: the
  * payee's note and, when the notes exceed it, change to `changeAddress`.
- * mine: from findMyNotes, each with {keys, address} attached.
+ * mine: from findMyNotes, each with {keys, address} attached. On a committed
+ * asset pass {committed: true, assetId}. A committed asset's redemption burns
+ * whole notes: pay yourself the exact amount first (changeAddress as payee),
+ * then burn that note once it is on the ledger.
  */
-export async function planPayment({ mine, amount, payee, changeAddress }) {
+export async function planPayment({ mine, amount, payee, changeAddress, committed = false, assetId }) {
   if (!Number.isSafeInteger(amount) || amount < 1) throw new Error("an amount is a positive integer");
-  const sorted = [...mine].sort((a, b) => b.note.payload.amount - a.note.payload.amount);
+  const sorted = [...mine].sort((a, b) => b.amount - a.amount);
   const spend = [];
   let total = 0;
   for (const m of sorted) {
     if (total >= amount) break;
     spend.push(m);
-    total += m.note.payload.amount;
+    total += m.amount;
   }
   if (total < amount) throw Object.assign(new Error("insufficient funds"), { code: "insufficient_funds" });
-  const outputs = [await payTo(payee, amount)];
-  if (total > amount) outputs.push(await payTo(changeAddress, total - amount));
+  const options = { committed, assetId };
+  const outputs = [await payTo(payee, amount, options)];
+  if (total > amount) outputs.push(await payTo(changeAddress, total - amount, options));
   return { spend, outputs };
 }
 
@@ -298,7 +347,7 @@ export function createNotesClient({ base: root = "/api/notes", fetchImpl = globa
     async balance(assetId, keys) {
       const { records } = await this.records(assetId);
       const mine = await findMyNotes(records, keys);
-      return { notes: mine, total: mine.reduce((t, m) => t + m.note.payload.amount, 0) };
+      return { notes: mine, total: mine.reduce((t, m) => t + m.amount, 0) };
     },
   };
 }

@@ -67,6 +67,8 @@ function createTenantNotes({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
   const beacon = () => call("/beacon");
   const query = (what, assetId) => call(`/${tenant}/notes/query/${what}/${encodeURIComponent(assetId)}`);
 
+  const assetRecord = (assetId) => { checkAsset(assetId); return call(`/${tenant}/notes/query/asset/${encodeURIComponent(assetId)}`); };
+
   function checkAsset(assetId) {
     if (!ASSET.test(assetId || "")) throw new TenantNotesError(400, "Invalid asset id", "invalid_asset");
   }
@@ -80,12 +82,17 @@ function createTenantNotes({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
   }
 
   return {
-    /** Opens an asset. Returns {asset_id, height}. */
-    async openAsset({ assetId, name, decimals = 2 }) {
+    /**
+     * Opens an asset. Returns {asset_id, committed, height}. committed: its
+     * notes carry amount commitments instead of amounts (a vault's holdings);
+     * the gate checks conservation, mints and redemptions are public. Fixed
+     * at opening.
+     */
+    async openAsset({ assetId, name, decimals = 2, committed = false }) {
       checkAsset(assetId);
       if (!String(name || "").trim() || !Number.isInteger(decimals) || decimals < 0 || decimals > 18) throw new TenantNotesError(400, "An asset needs a name and 0 to 18 decimals", "invalid_asset");
-      const body = await send(1, { asset_id: assetId, name: String(name).trim().slice(0, 128), decimals }, "The ledger refused the asset");
-      return { asset_id: assetId, height: body.height };
+      const body = await send(1, { asset_id: assetId, name: String(name).trim().slice(0, 128), decimals, ...(committed ? { committed: true } : {}) }, "The ledger refused the asset");
+      return { asset_id: assetId, committed: !!committed, height: body.height };
     },
 
     /**
@@ -96,7 +103,8 @@ function createTenantNotes({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
     async mint({ assetId, address, amount, reference }) {
       if (!Number.isSafeInteger(amount) || amount < 1) throw new TenantNotesError(400, "An amount is a positive integer", "invalid_amount");
       const { payTo, buildMint } = await client();
-      const output = await payTo(address, amount);
+      const asset = await assetRecord(assetId);
+      const output = await payTo(address, amount, { committed: asset?.committed === true, assetId });
       const { issuance_id: issuanceId } = await issue(assetId, amount, reference);
       const { envelope, noteIds } = await buildMint({ tenant, assetId, beacon: await beacon(), issuanceId, outputs: [output], authorityKey: signer });
       await queue(envelope);
@@ -122,8 +130,17 @@ function createTenantNotes({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
       const issuance = (Array.isArray(pending) ? pending : []).find((i) => i.issuance_id === d.burn);
       if (!issuance || !(issuance.delta < 0)) throw new TenantNotesError(409, "That burn is not pending", "issuance_not_pending");
       const records = typeof snapshot.records === "string" ? JSON.parse(snapshot.records) : snapshot.records;
-      const notes = new Map((records?.submissions || []).map((n) => [n.submission_id, n.payload?.amount]));
       const inputs = Array.isArray(d.inputs) ? d.inputs : [];
+      // A committed asset's notes show no amount: a redemption opens the
+      // whole notes it burns, and each opening must match its commitment.
+      const { amountCommitment } = await client();
+      const notes = new Map();
+      for (const n of records?.submissions || []) {
+        if (n.payload?.commitment === undefined) { notes.set(n.submission_id, n.payload?.amount); continue; }
+        const input = inputs.find((i) => i?.note_id === n.submission_id);
+        if (input && Number.isSafeInteger(input.amount) && HEX32.test(input.blind || "") &&
+          await amountCommitment(d.scoping_id, input.amount, input.blind) === n.payload.commitment) notes.set(n.submission_id, input.amount);
+      }
       if (!inputs.length || inputs.some((i) => !Number.isSafeInteger(notes.get(i?.note_id)))) throw new TenantNotesError(409, "A note it spends is not unspent", "note_spent");
       const spent = inputs.reduce((t, i) => t + notes.get(i.note_id), 0);
       const paid = (Array.isArray(d.outputs) ? d.outputs : []).reduce((t, o) => t + (Number.isSafeInteger(o?.amount) ? o.amount : NaN), 0);
@@ -134,8 +151,8 @@ function createTenantNotes({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
       return { issuance_id: d.burn, amount: -issuance.delta, note_ids: noteIds };
     },
 
-    /** The asset's public record: {asset_id, name, decimals, supply}. */
-    supply: (assetId) => { checkAsset(assetId); return call(`/${tenant}/notes/query/asset/${encodeURIComponent(assetId)}`); },
+    /** The asset's public record: {asset_id, name, decimals, supply, committed?}. */
+    supply: assetRecord,
     pendingIssuances: (assetId) => { checkAsset(assetId); return query("issuances", assetId); },
   };
 }
