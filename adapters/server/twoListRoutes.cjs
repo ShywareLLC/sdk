@@ -11,7 +11,7 @@
 //                                    publishes it as a separated release
 //
 // core "voting" (tenant polls, e.g. an org's proposals): envelopes are
-// Thumbprint's ballot shape, {type: 2 (cast) | 6 (update), data}, and
+// Thumbprint's ballot shape, {type: 2 (cast) | 6 (update) | 8 (sealed reveal), data}, and
 // records/:scopingId answers the poll's inspection records. A weighted poll's
 // ballot carries data.weight, which the enrollment binds.
 //
@@ -42,15 +42,23 @@ const sha256 = (v) => crypto.createHash("sha256").update(v).digest("hex");
 
 // Thumbprint's ballot signature (core ballotrules): "[update:]nonce:poll:" +
 // count, then each choice as "|<utf8 byte length>:<choice>".
-function ballotMessage(type, nonce, pollId, choices) {
+function encodeChoices(choices) {
   const list = Array.isArray(choices) ? choices : [];
-  return (type === 6 ? "update:" : "") + nonce + ":" + pollId + ":" + [String(list.length), ...list.map((c) => Buffer.byteLength(String(c), "utf8") + ":" + c)].join("|");
+  return [String(list.length), ...list.map((c) => Buffer.byteLength(String(c), "utf8") + ":" + c)].join("|");
+}
+function ballotMessage(type, nonce, pollId, choices) {
+  return (type === 6 ? "update:" : "") + nonce + ":" + pollId + ":" + encodeChoices(choices);
 }
 
 /** What the enrollment authority signs for a device key; a weighted poll's also binds the weight. */
 function enrollmentDigest(pub, scope, identityHash, weight) {
   return crypto.createHash("sha256").update(pub + scope + identityHash + (weight === undefined ? "" : ":weight:" + weight)).digest();
 }
+
+// A sealed poll's cast or change signs its commitment in place of the choices;
+// a reveal (type 8) signs the ballot id, choices and salt.
+const sealedBallotMessage = (type, nonce, pollId, commitment) => (type === 6 ? "update:" : "") + nonce + ":" + pollId + ":sealed:" + commitment;
+const revealMessage = (ballotId, pollId, choices, salt) => "reveal:" + ballotId + ":" + pollId + ":" + encodeChoices(choices) + ":" + salt;
 
 function ballotSigned({ type, data }, scope, authorityKey) {
   try {
@@ -59,8 +67,22 @@ function ballotSigned({ type, data }, scope, authorityKey) {
     const choices = type === 2 ? data.choices : data.new_choices;
     if (!Array.isArray(choices) || choices.some((c) => typeof c !== "string")) return false;
     if (data.weight !== undefined && !(Number.isSafeInteger(data.weight) && data.weight >= 1)) return false;
-    if (!mldsa.verify(data.voter_pub_key, ballotMessage(type, nonce, data.scoping_id, choices), Buffer.from(data.voter_sig || "", "base64"))) return false;
+    if (data.commitment !== undefined && (!HEX32.test(data.commitment) || choices.length)) return false;
+    const message = data.commitment !== undefined ? sealedBallotMessage(type, nonce, data.scoping_id, data.commitment) : ballotMessage(type, nonce, data.scoping_id, choices);
+    if (!mldsa.verify(data.voter_pub_key, message, Buffer.from(data.voter_sig || "", "base64"))) return false;
     return mldsa.verify(authorityKey, enrollmentDigest(data.voter_pub_key, scope, data.identity_hash, data.weight), data.idv_attestation_sig);
+  } catch {
+    return false;
+  }
+}
+
+// A reveal names no identity and changes no linkage: the gate checks that
+// the key owns the ballot and that the choices open its commitment.
+function revealSigned(data) {
+  try {
+    if (!mldsa.PUB_HEX.test(data.voter_pub_key || "") || !HEX32.test(data.old_submission_id || "") || !HEX32.test(data.salt || "")) return false;
+    if (!Array.isArray(data.choices) || !data.choices.length || data.choices.some((c) => typeof c !== "string")) return false;
+    return mldsa.verify(data.voter_pub_key, revealMessage(data.old_submission_id, data.scoping_id, data.choices, data.salt), Buffer.from(data.voter_sig || "", "base64"));
   } catch {
     return false;
   }
@@ -188,8 +210,13 @@ function mountTwoListRoutes(app, o) {
 
   async function submitBallot(req, res) {
     const { type, data } = req.body || {};
-    if (![2, 6].includes(type) || !data || typeof data !== "object") return res.status(400).json({ error: "the body must be {type: 2 or 6, data}" });
+    if (![2, 6, 8].includes(type) || !data || typeof data !== "object") return res.status(400).json({ error: "the body must be {type: 2, 6 or 8, data}" });
     if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
+    if (type === 8) {
+      if (!HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
+      if (!revealSigned(data)) return res.status(403).json({ error: "reveal not signed by the ballot's key" });
+      return relay(res, `${root}/${tenant}/voting/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, data }) });
+    }
     const nonce = type === 2 ? data.submission_nonce : data.new_submission_nonce;
     if (!HEX32.test(data.identity_hash || "") || !HEX32.test(nonce || "") || !HEX32.test(data.beacon_block_hash || "") || (type === 6 && !HEX32.test(data.old_submission_id || ""))) return res.status(400).json({ error: "invalid envelope" });
     if (!ballotSigned({ type, data }, `${tenant}/voting/${data.scoping_id}`, authorityKey)) return res.status(403).json({ error: "ballot not enrolled or not signed by its device" });

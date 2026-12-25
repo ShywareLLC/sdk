@@ -84,3 +84,24 @@ test("recovery target request is signed by the new key", async () => {
   assert.ok(mldsaKey.verify(pub, `shyware-recovery-target:v1:bigglom/voting/o1-p:${ih}:77`, body.device_sig));
   assert.equal(body.weight, 3);
 });
+
+test("sealed ballot: commitment only, then a reveal the gate's adapter accepts", async () => {
+  const { sealedCommitment, buildReveal } = await import("../clients/utilities/tenantBallot.js");
+  assert.equal(await sealedCommitment("poll", ["yes"], "5".repeat(64)), "3a2d24f43ed843d8558c962db33262b49866257a0b58b95381be287a66f9320c");
+  const { keypair, pub } = await deviceKey();
+  const cast = await buildBallot({ type: 2, pollId: "o1-p", keypair, voterPubHex: pub, enrollment: enroll(pub), beacon, choices: ["yes"], sealed: true });
+  assert.deepEqual(cast.envelope.data.choices, []);
+  assert.equal(cast.envelope.data.commitment, await sealedCommitment("o1-p", ["yes"], cast.sealed.salt));
+  assert.equal(JSON.stringify(cast.envelope).includes("yes"), false);
+  const queued = [];
+  const { submit, seen } = await serve(queued);
+  assert.equal(await submit(cast.envelope), 202);
+  const reveal = await buildReveal({ pollId: "o1-p", keypair, voterPubHex: pub, ballotId: cast.submissionId, choices: cast.sealed.choices, salt: cast.sealed.salt, beacon });
+  assert.equal(reveal.envelope.type, 8);
+  assert.equal(await submit(reveal.envelope), 202);
+  assert.equal(queued.length, 1, "a reveal changes no linkage");
+  assert.equal(seen.length, 2);
+  const forged = structuredClone(reveal.envelope);
+  forged.data.choices = ["no"];
+  assert.equal(await submit(forged), 403);
+});

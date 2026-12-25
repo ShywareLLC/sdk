@@ -19,7 +19,7 @@ test("a tenant poll is signed by the tenant authority over the exact JSON the ch
   assert.deepEqual(JSON.parse(dataJSON), tx.data);
   assert.ok(crypto.verify(null, openScopeMessage("seda-haqq", "shyvoting", dataJSON), publicKey, Buffer.from(tx.signature, "base64")));
   assert.ok(!crypto.verify(null, openScopeMessage("bigglom", "shyvoting", dataJSON), publicKey, Buffer.from(tx.signature, "base64")), "bound to the tenant");
-  assert.deepEqual(out, { poll_id: "p1", scope: "seda-haqq/voting/p1", start_time: 1015, end_time: 4615, weighted: false, height: "40" });
+  assert.deepEqual(out, { poll_id: "p1", scope: "seda-haqq/voting/p1", start_time: 1015, end_time: 4615, weighted: false, sealed: false, height: "40" });
 });
 
 test("bad polls are refused before anything is signed, and a ledger refusal is reported", async () => {

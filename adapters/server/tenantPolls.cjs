@@ -40,14 +40,17 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
   const root = apiBase.replace(/\/$/, "") + "/v1";
 
   /**
-   * Opens a poll. Returns {poll_id, scope, start_time, end_time, weighted, height}.
+   * Opens a poll. Returns {poll_id, scope, start_time, end_time, weighted, sealed, height}.
+   * sealed: ballots carry only a commitment while the poll runs; voters reveal
+   * their choices while it is paused (tenantBallot buildReveal), and an
+   * unrevealed ballot counts as abstain. Fixed at creation.
    * options: 2 to 10 different strings; votingMethod plurality | approval | ranked;
    * the poll opens `delaySeconds` from now. With `durationSeconds` it ends
    * that long after it opens; without, it is open-ended (end_time 0) and runs
    * until close() (the chain allows this from --open-ended-polls-from-height).
    */
   async function open({ pollId = crypto.randomUUID(), question, options, votingMethod = "plurality", durationSeconds,
-    delaySeconds = 15, displayName, weighted = false } = {}) {
+    delaySeconds = 15, displayName, weighted = false, sealed = false } = {}) {
     const q = String(question ?? "").trim().slice(0, 500);
     const opts = (Array.isArray(options) ? options : []).map((o) => String(o).trim().slice(0, 120)).filter(Boolean);
     if (!POLL_ID.test(pollId)) throw new TenantPollError(400, "Invalid poll id", "invalid_poll");
@@ -58,10 +61,10 @@ function createTenantPolls({ tenant, authorityKey, apiBase = "http://127.0.0.1:8
     if (!Number.isSafeInteger(duration) || duration < 0) throw new TenantPollError(400, "durationSeconds must be a whole number of seconds", "invalid_poll");
     const start = now() + Math.max(0, Number(delaySeconds) || 0);
     const data = { scoping_id: pollId, ...(displayName ? { display_name: String(displayName).slice(0, 240) } : {}), question: q, options: opts,
-      voting_method: votingMethod, start_time: start, end_time: duration ? start + duration : 0, ...(weighted ? { weighted: true } : {}) };
+      voting_method: votingMethod, start_time: start, end_time: duration ? start + duration : 0, ...(weighted ? { weighted: true } : {}), ...(sealed ? { sealed: true } : {}) };
     const dataJSON = JSON.stringify(data);
     const body = await send(1, dataJSON, "The ledger refused the poll");
-    return { poll_id: pollId, scope: `${tenant}/voting/${pollId}`, start_time: start, end_time: duration ? start + duration : 0, weighted: !!weighted, height: body.height };
+    return { poll_id: pollId, scope: `${tenant}/voting/${pollId}`, start_time: start, end_time: duration ? start + duration : 0, weighted: !!weighted, sealed: !!sealed, height: body.height };
   }
 
   async function send(type, dataJSON, refused) {
