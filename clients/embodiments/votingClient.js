@@ -153,8 +153,8 @@ export { createEnrollmentCommitment } from "../utilities/enrollment.js";
 /// { userId, deviceId, secretHex, identityKeyHex }. `enrollmentSecretHex` is
 /// the secret from createEnrollmentCommitment for this verification. A 409
 /// (error.code "session_used") means the session was already used.
-export async function enrollDeviceSecret({ manifest, sessionId, userId, enrollmentSecretHex }) {
-  return sharedEnrollDeviceSecret({ gateBase: enclaveBase(manifest), sessionId, userId, enrollmentSecretHex });
+export async function enrollDeviceSecret({ manifest, sessionId, userId, enrollmentSecretHex, idToken }) {
+  return sharedEnrollDeviceSecret({ gateBase: enclaveBase(manifest), sessionId, userId, enrollmentSecretHex, idToken });
 }
 
 // Returns { idvAttestationSigHex, identityHash } or null without a device

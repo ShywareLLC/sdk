@@ -69,10 +69,13 @@ export async function createEnrollmentCommitment() {
 
 /// Trades a just-Approved Didit session (once) for this device's credential:
 /// { userId, deviceId, secretHex, identityKeyHex }. A 409 (error.code
-/// "session_used") means the session was already used.
-export async function enrollDeviceSecret({ gateBase, sessionId, userId, enrollmentSecretHex, fetchImpl }) {
+/// "session_used") means the session was already used. idToken: the account's
+/// sign-in ID token, required when the tenant's manifest names a sign-in
+/// (auth.oidc); the enclave checks its subject is the account in userId
+/// (403, error.code "account_unproven", otherwise).
+export async function enrollDeviceSecret({ gateBase, sessionId, userId, enrollmentSecretHex, idToken, fetchImpl }) {
   const enrolled = await enclavePost(gateBase, "/device-secret/enroll", {
-    session_id: sessionId, user_id: userId, enrollment_secret: enrollmentSecretHex,
+    session_id: sessionId, user_id: userId, enrollment_secret: enrollmentSecretHex, ...(idToken ? { id_token: idToken } : {}),
   }, fetchImpl);
   return { userId, deviceId: enrolled.device_id, secretHex: enrolled.secret_hex, identityKeyHex: enrolled.identity_key_hex };
 }
@@ -149,29 +152,29 @@ export async function walletHolderRef({ gateBase, ledger, tenant, devicePubHex, 
   return identity_hash;
 }
 
-// ---- firebase ----------------------------------------------------------
+// ---- sign-in (OIDC) ----------------------------------------------------
 
 /**
- * For tenants whose on-chain manifest names the firebase provider (shychat,
- * shybrowser). idToken: the signed-in user's Firebase ID token
- * (user.getIdToken(), an anonymous sign-in included) for the project the
- * manifest names. The enclave verifies it against Google's keys; the uid
+ * For tenants whose identity provider is "none" and whose manifest names a
+ * sign-in (auth.oidc: Cognito, Firebase or any OIDC issuer). idToken: the
+ * signed-in account's ID token from that issuer, for one of the manifest's
+ * audiences. The enclave verifies it against the issuer's keys; the subject
  * stays in the enclave and only a keyed identity_hash comes back. Returns
  * { identity_hash, idv_attestation_sig (base64) }, plus `weight` on a
  * weighted poll; polls take a `grant` as wallet tenants do. One entry per
  * account per scope: this anchors an account, not a person.
- * Errors carry `.code` (firebase_refused, scope_refused, grant_refused, grant_not_yours).
+ * Errors carry `.code` (account_refused, scope_refused, grant_refused, grant_not_yours).
  */
-export async function enrollWithFirebase({ gateBase, ledger, scope, devicePubHex, idToken, grant, fetchImpl }) {
+export async function enrollWithAccount({ gateBase, ledger, scope, devicePubHex, idToken, grant, fetchImpl }) {
   if (!KEY_HEX.test(devicePubHex || "")) throw new Error("devicePubHex must be a 1952-byte ML-DSA-65 key in hex");
-  if (typeof idToken !== "string" || idToken.split(".").length !== 3) throw new Error("idToken must be a Firebase ID token");
-  const body = await enclavePost(gateBase, "/enroll/firebase", { ledger, scope, device_pub_key: devicePubHex, id_token: idToken, ...(grant ? { grant } : {}) }, fetchImpl);
+  if (typeof idToken !== "string" || idToken.split(".").length !== 3) throw new Error("idToken must be the sign-in's ID token");
+  const body = await enclavePost(gateBase, "/enroll/oidc", { ledger, scope, device_pub_key: devicePubHex, id_token: idToken, ...(grant ? { grant } : {}) }, fetchImpl);
   if (!HEX32.test(body.identity_hash || "") || typeof body.idv_attestation_sig !== "string") throw new Error("unexpected enrollment response");
   return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig, ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}) };
 }
 
-/** The holder_ref a tenant's grant names for this Firebase account ("<tenant>/recovery/holder"). */
-export async function firebaseHolderRef({ gateBase, ledger, tenant, devicePubHex, idToken, fetchImpl }) {
-  const { identity_hash } = await enrollWithFirebase({ gateBase, ledger, scope: `${tenant}/recovery/holder`, devicePubHex, idToken, fetchImpl });
+/** The holder_ref a tenant's grant names for this signed-in account ("<tenant>/recovery/holder"). */
+export async function accountHolderRef({ gateBase, ledger, tenant, devicePubHex, idToken, fetchImpl }) {
+  const { identity_hash } = await enrollWithAccount({ gateBase, ledger, scope: `${tenant}/recovery/holder`, devicePubHex, idToken, fetchImpl });
   return identity_hash;
 }

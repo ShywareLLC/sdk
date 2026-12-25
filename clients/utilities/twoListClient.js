@@ -6,8 +6,8 @@
 //   1. The device holds an ML-DSA-65 key that never leaves it.
 //   2. The enclave enrolls that key for one scope (tenant/core/scoping_id):
 //      idv_attestation_sig over sha256(device_pub || scope || identity_hash).
-//      Wallet tenants prove the wallet (enrollWithWallet), Firebase tenants
-//      the account's ID token (enrollWithFirebase); Didit tenants use
+//      Wallet tenants prove the wallet (enrollWithWallet), sign-in tenants
+//      the account's ID token (enrollWithAccount); Didit tenants use
 //      Thumbprint's device credential (enrollDeviceSecret, then attestScope).
 //      The identity_hash is the enclave's, never chosen by the device.
 //   3. Each write is an envelope the device signs:
@@ -21,7 +21,7 @@
 // supersedes it (old_submission_id), "withdraw" removes it and its identity.
 
 // Enrollment (wallet, Didit) is shared with every core: enrollment.js.
-export { walletEnrollmentMessage, enrollWithWallet, walletHolderRef, enrollWithFirebase, firebaseHolderRef, createEnrollmentCommitment, enrollDeviceSecret, attestScope } from "./enrollment.js";
+export { walletEnrollmentMessage, enrollWithWallet, walletHolderRef, enrollWithAccount, accountHolderRef, createEnrollmentCommitment, enrollDeviceSecret, attestScope } from "./enrollment.js";
 
 import { generateKey, keyFromSeed } from "./mldsa.js";
 

@@ -6,7 +6,8 @@
 //                                  server for a Didit session carrying the
 //                                  commitment, and keeps the secret in
 //                                  sessionStorage across the trip to Didit
-//   finish(owner, { checkStatus }) once approved, trades the session (once)
+//   finish(owner, { checkStatus, idToken }) once approved (idToken: the
+//   account's sign-in ID token, needed when the tenant names auth.oidc), trades the session (once)
 //                                  for a device credential at the enclave
 //   get / forget / isTabOnly       the stored credential
 //   adopt(owner, device, until)    a credential another device sealed to this
@@ -40,7 +41,7 @@ const CHOICES = ["on", "off"];
 /**
  * @param {object} [o]
  * @param {string} [o.gateBase]   the enclave's URL (for the default enroll)
- * @param {function} [o.enroll]   ({sessionId, userId, enrollmentSecretHex}) => device;
+ * @param {function} [o.enroll]   ({sessionId, userId, enrollmentSecretHex, idToken?}) => device;
  *                                default enrollDeviceSecret({gateBase, ...})
  * @param {{device:(owner:string)=>string, pending:(owner:string)=>string}} [o.keys]
  *                                storage key names (keep your existing ones)
@@ -159,7 +160,7 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, persist
    * @param {function} [o.checkStatus]  (sessionId) => "approved" | "pending" | "declined".
    *   Without it the enclave decides: it refuses (403, no code) until Didit approves.
    */
-  async function finish(owner, { checkStatus } = {}) {
+  async function finish(owner, { checkStatus, idToken } = {}) {
     const pending = read(session(), K.pending(owner));
     if (!pending?.secretHex || !pending?.sessionId) throw Object.assign(new Error("Start verification again."), { code: "no_pending" });
     if (checkStatus) {
@@ -172,7 +173,7 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, persist
     }
     let device;
     try {
-      device = await doEnroll({ sessionId: pending.sessionId, userId: pending.userId, enrollmentSecretHex: pending.secretHex });
+      device = await doEnroll({ sessionId: pending.sessionId, userId: pending.userId, enrollmentSecretHex: pending.secretHex, ...(idToken ? { idToken } : {}) });
     } catch (e) {
       if (e.code === "session_used" || e.code === "commitment_mismatch") session().removeItem(K.pending(owner));
       if (!checkStatus && e.status === 403 && !e.code) return null; // not approved yet
