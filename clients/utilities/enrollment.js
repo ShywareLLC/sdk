@@ -148,3 +148,30 @@ export async function walletHolderRef({ gateBase, ledger, tenant, devicePubHex, 
   const { identity_hash } = await enrollWithWallet({ gateBase, ledger, scope: `${tenant}/recovery/holder`, devicePubHex, address, personalSign, now, fetchImpl });
   return identity_hash;
 }
+
+// ---- firebase ----------------------------------------------------------
+
+/**
+ * For tenants whose on-chain manifest names the firebase provider (shychat,
+ * shybrowser). idToken: the signed-in user's Firebase ID token
+ * (user.getIdToken(), an anonymous sign-in included) for the project the
+ * manifest names. The enclave verifies it against Google's keys; the uid
+ * stays in the enclave and only a keyed identity_hash comes back. Returns
+ * { identity_hash, idv_attestation_sig (base64) }, plus `weight` on a
+ * weighted poll; polls take a `grant` as wallet tenants do. One entry per
+ * account per scope: this anchors an account, not a person.
+ * Errors carry `.code` (firebase_refused, scope_refused, grant_refused, grant_not_yours).
+ */
+export async function enrollWithFirebase({ gateBase, ledger, scope, devicePubHex, idToken, grant, fetchImpl }) {
+  if (!KEY_HEX.test(devicePubHex || "")) throw new Error("devicePubHex must be a 1952-byte ML-DSA-65 key in hex");
+  if (typeof idToken !== "string" || idToken.split(".").length !== 3) throw new Error("idToken must be a Firebase ID token");
+  const body = await enclavePost(gateBase, "/enroll/firebase", { ledger, scope, device_pub_key: devicePubHex, id_token: idToken, ...(grant ? { grant } : {}) }, fetchImpl);
+  if (!HEX32.test(body.identity_hash || "") || typeof body.idv_attestation_sig !== "string") throw new Error("unexpected enrollment response");
+  return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig, ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}) };
+}
+
+/** The holder_ref a tenant's grant names for this Firebase account ("<tenant>/recovery/holder"). */
+export async function firebaseHolderRef({ gateBase, ledger, tenant, devicePubHex, idToken, fetchImpl }) {
+  const { identity_hash } = await enrollWithFirebase({ gateBase, ledger, scope: `${tenant}/recovery/holder`, devicePubHex, idToken, fetchImpl });
+  return identity_hash;
+}

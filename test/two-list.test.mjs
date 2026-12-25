@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 
-import { buildEnvelope, createDeviceKey, deviceMessage, enrollWithWallet, walletHolderRef, ownerHash, scopeString, submissionId, walletEnrollmentMessage } from "../clients/utilities/twoListClient.js";
+import { buildEnvelope, createDeviceKey, deviceMessage, enrollWithWallet, enrollWithFirebase, walletHolderRef, ownerHash, scopeString, submissionId, walletEnrollmentMessage } from "../clients/utilities/twoListClient.js";
 import { mldsaKey } from "./_mldsa.mjs";
 const rawHex = (k) => mldsaKey.rawPublicHex(k);
 
@@ -177,4 +177,15 @@ test("chat publishes through the gate like store: a mailbox envelope is scoped t
   const express = require("express");
   assert.doesNotThrow(() => mountTwoListRoutes(express(), { tenant: "shychat", core: "chat", authorityPubKeyHex, prefix: "/api/chat" }));
   await assert.rejects(() => buildEnvelope({ op: "submit", scope: { ...chatScope, core: "wire" }, keypair, devicePubHex, enrollment, beacon, payload: {} }));
+});
+
+test("firebase enrollment hands the ID token to the enclave and returns only the keyed enrollment", async () => {
+  let sent;
+  const fetchImpl = async (url, init) => { sent = { url, body: JSON.parse(init.body) }; return { ok: true, json: async () => ({ ...enrollment }) }; };
+  const idToken = "eyJh.eyJz.c2ln";
+  const got = await enrollWithFirebase({ gateBase: "https://gate.test/", ledger: "community", scope: "shychat/chat/room-1", devicePubHex: "33".repeat(1952), idToken, fetchImpl });
+  assert.deepEqual(got, enrollment);
+  assert.equal(sent.url, "https://gate.test/enroll/firebase");
+  assert.deepEqual(sent.body, { ledger: "community", scope: "shychat/chat/room-1", device_pub_key: "33".repeat(1952), id_token: idToken });
+  await assert.rejects(enrollWithFirebase({ gateBase: "https://gate.test/", ledger: "community", scope: "shychat/chat/room-1", devicePubHex: "33".repeat(1952), idToken: "nope", fetchImpl }), /ID token/);
 });
