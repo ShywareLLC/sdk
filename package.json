@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.51",
+  "version": "0.13.52",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -69,6 +69,10 @@
     "./adapters/server/twoListRoutes": {
       "require": "./adapters/server/twoListRoutes.cjs",
       "default": "./adapters/server/twoListRoutes.cjs"
+    },
+    "./adapters/server/tenantCam": {
+      "require": "./adapters/server/tenantCam.cjs",
+      "default": "./adapters/server/tenantCam.cjs"
     },
     "./adapters/server/tenantChat": {
       "require": "./adapters/server/tenantChat.cjs",
@@ -142,6 +146,7 @@
     "./clients/stream": "./clients/utilities/streamClient.js",
     "./clients/IoT": "./clients/utilities/IoTClient.js",
     "./clients/cam": "./clients/utilities/camClient.js",
+    "./clients/shycam": "./clients/utilities/shycam.js",
     "./clients/hop": "./clients/utilities/hopClient.js",
     "./protocol/sealer": "./protocol/sealer.js",
     "./protocol/voterReveal": "./protocol/voterReveal.js",

@@ -97,11 +97,14 @@ export async function deviceProof({ device, devicePubHex, scope }) {
 /// ledger: the ledger's name at the enclave, required for "tenant/core/id"
 /// scopes (the enclave checks the tenant's on-chain provider is Didit).
 /// Returns { identity_hash, idv_attestation_sig (base64, as the chain takes it), idvAttestationSigHex }.
-export async function attestScope({ gateBase, device, devicePubHex, scope, ledger, fetchImpl }) {
+/// streamNonce: cam scopes only (a channel enrolls one stream; 32-byte hex, fresh per stream).
+export async function attestScope({ gateBase, device, devicePubHex, scope, ledger, streamNonce, fetchImpl }) {
+  if (streamNonce !== undefined && !/^[0-9a-f]{64}$/.test(streamNonce)) throw new Error("streamNonce must be 32 bytes of hex");
   const proof = await deviceProof({ device, devicePubHex, scope });
   const decoded = await enclavePost(gateBase, "/attest", {
     user_id: proof.user_id, device_id: proof.device_id, voter_pub_key: devicePubHex, poll_id: scope,
     timestamp: proof.timestamp, mac: proof.mac, identity_key: proof.identity_key, ...(ledger ? { ledger } : {}),
+    ...(streamNonce ? { stream_nonce: streamNonce } : {}),
   }, fetchImpl);
   return { identity_hash: decoded.identity_hash, idv_attestation_sig: hexToBase64(decoded.idv_attestation_sig), idvAttestationSigHex: decoded.idv_attestation_sig };
 }

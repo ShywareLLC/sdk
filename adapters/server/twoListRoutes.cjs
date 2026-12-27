@@ -22,6 +22,13 @@
 // its spend key's signature; a notes envelope names no identity, so
 // onQueued is not called (the RA keeps no linkage for notes).
 //
+// core "cam" (video integrity, clients/utilities/shycam.js): envelopes are a
+// creator stream's registration {op: "submit", data} with payload
+// {stream_key, kind}; POST append passes a record tx (type 3, signed by its
+// stream's key, checked by the chain) straight to the ledger, and channel,
+// stream and segments read the ledger. A registration's identity hash is over
+// a fresh stream nonce, so onQueued gets one linkage entry per stream.
+//
 // The tenant is fixed here, never taken from the request. The server never
 // signs for the device and never writes to the chain itself: the ledger API
 // (shyware-api, localhost) accepts store writes only through the gate.
@@ -133,7 +140,7 @@ function submissionId(beaconHex, nonceHex) {
  * @param {import("express").Router} app
  * @param {object}   o
  * @param {string}   o.tenant          this consumer's tenant id on the ledger
- * @param {string}  [o.core]           "store", "chat", "voting" or "notes"
+ * @param {string}  [o.core]           "store", "chat", "voting", "notes" or "cam"
  * @param {string}  [o.apiBase]        ledger API, default http://127.0.0.1:8095
  * @param {string}  [o.prefix]         default "/api/ledger"
  * @param {string[]|function} [o.scopes] scopes this consumer serves (array or (id) => bool)
@@ -148,7 +155,7 @@ function mountTwoListRoutes(app, o) {
   const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], fetchImpl = globalThis.fetch } = o || {};
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountTwoListRoutes: tenant is required");
   if (!mldsa.PUB_HEX.test(authorityPubKeyHex || "")) throw new Error("mountTwoListRoutes: authorityPubKeyHex (ML-DSA-65, hex) is required");
-  if (!["store", "chat", "voting", "notes"].includes(core)) throw new Error("mountTwoListRoutes: core must be store, chat, voting or notes");
+  if (!["store", "chat", "voting", "notes", "cam"].includes(core)) throw new Error("mountTwoListRoutes: core must be store, chat, voting, notes or cam");
   const authorityKey = mldsa.publicKeyFromHex(authorityPubKeyHex, "authorityPubKeyHex");
   const root = apiBase.replace(/\/$/, "") + "/v1";
   const served = (id) => SCOPE.test(id || "") && (!scopes || (typeof scopes === "function" ? scopes(id) : scopes.includes(id)));
@@ -180,11 +187,37 @@ function mountTwoListRoutes(app, o) {
     });
   }
 
+  if (core === "cam") {
+    const channelOk = (id) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(id || "") && served(id);
+    app.get(`${prefix}/channel/:channelId`, (req, res) => {
+      if (!channelOk(req.params.channelId)) return res.status(404).json({ error: "unknown channel" });
+      return relay(res, `${root}/${tenant}/cam/query/channel/${req.params.channelId}`);
+    });
+    app.get(`${prefix}/stream/:channelId/:streamId`, (req, res) => {
+      if (!channelOk(req.params.channelId) || !HEX32.test(req.params.streamId)) return res.status(404).json({ error: "unknown stream" });
+      return relay(res, `${root}/${tenant}/cam/query/stream/${req.params.channelId}/${req.params.streamId}`);
+    });
+    const segments = (req, res) => {
+      const from = req.params.from ?? "0";
+      if (!channelOk(req.params.channelId) || !HEX32.test(req.params.streamId) || !/^\d{1,15}$/.test(from)) return res.status(404).json({ error: "unknown stream" });
+      return relay(res, `${root}/${tenant}/cam/query/segments/${req.params.channelId}/${req.params.streamId}/${from}`);
+    };
+    app.get(`${prefix}/segments/:channelId/:streamId`, segments);
+    app.get(`${prefix}/segments/:channelId/:streamId/:from`, segments);
+    // A record proves itself (its stream's key signs it, bound to the chain
+    // and tenant); the chain checks it, so no sign-in is asked for.
+    app.post(`${prefix}/append`, (req, res) => {
+      const { type, signature, data } = req.body || {};
+      if (type !== 3 || typeof signature !== "string" || !data || typeof data !== "object" || !channelOk(data.channel_id)) return res.status(400).json({ error: "the body must be a cam record tx {type: 3, signature, data}" });
+      return relay(res, `${root}/${tenant}/cam/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type, signature, data }) });
+    });
+  }
+
   app.post(`${prefix}/submit`, ...middleware, async (req, res) => {
     if (core === "voting") return submitBallot(req, res);
     if (core === "notes") return submitNotes(req, res);
     const { op, data } = req.body || {};
-    if (!["submit", "replace", "withdraw"].includes(op) || !data || typeof data !== "object") return res.status(400).json({ error: "the body must be {op, data}" });
+    if (!(core === "cam" ? ["submit"] : ["submit", "replace", "withdraw"]).includes(op) || !data || typeof data !== "object") return res.status(400).json({ error: core === "cam" ? "a stream registration is {op: submit, data}" : "the body must be {op, data}" });
     if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
     if (!HEX32.test(data.identity_hash || "") || !HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
     if (!envelopeSigned({ op, data }, `${tenant}/${core}/${data.scoping_id}`, authorityKey)) return res.status(403).json({ error: "envelope not enrolled or not signed by its device" });

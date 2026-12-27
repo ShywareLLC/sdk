@@ -48,7 +48,7 @@ export async function sha256Hex(value) {
   return toHex(await webCrypto().subtle.digest("SHA-256", bytes));
 }
 
-export const TWO_LIST_CORES = Object.freeze(["store", "chat"]);
+export const TWO_LIST_CORES = Object.freeze(["store", "chat", "cam"]);
 
 /** "tenant/core/scoping_id", the string every signature is bound to. */
 export function scopeString({ tenant, core, scopingId }) {
