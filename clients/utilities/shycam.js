@@ -19,7 +19,8 @@
 // the gate. Keep the stream key's seed for as long as the stream runs; drop
 // it when the stream ends.
 
-import { buildEnvelope, createDeviceKey, createTwoListClient, deviceKeyFromSeed } from "./twoListClient.js";
+import { buildEnvelope, createTwoListClient, deviceKeyFromSeed } from "./twoListClient.js";
+import { preferredConfig, sealedFetch } from "./ohttp.js";
 
 export const SOURCES = Object.freeze(["creator", "provider"]);
 export const KINDS = Object.freeze(["live", "upload"]);
@@ -175,8 +176,13 @@ export async function verifySegments(records, segmentHashes, { from = 0 } = {}) 
  * read the ledger. enroll({scope, devicePubHex, streamNonce}) returns the
  * enclave's enrollment for one stream: attestScope (Didit) or
  * enrollWithAccount (sign-in) with that nonce.
+ *
+ * streamKey({channelId, streamNonce}) returns the stream key's seed (hex),
+ * re-derived by the enclave from the sign-in (enclaveStreamKeys): no key is
+ * made or kept on the device. Keep only the stream's nonce until its records
+ * are written; any signed-in device re-derives the key from it.
  */
-export function createCamClient({ tenant, chainId, base = "/api/cam", enroll, fetchImpl = globalThis.fetch } = {}) {
+export function createCamClient({ tenant, chainId, base = "/api/cam", enroll, streamKey, fetchImpl = globalThis.fetch } = {}) {
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "") || !chainId) throw new Error("createCamClient: tenant and chainId are required");
   const root = base.replace(/\/$/, "");
   const ledger = createTwoListClient({ base: root, fetchImpl });
@@ -195,32 +201,57 @@ export function createCamClient({ tenant, chainId, base = "/api/cam", enroll, fe
     records: (channelId, streamId, from = 0) => q(`/segments/${encodeURIComponent(channelId)}/${streamId}/${from}`),
 
     /**
-     * Registers a new stream in a creator channel: a fresh stream key, enrolled
-     * for this stream alone, queued for the gate. Returns {streamId, seedHex}:
-     * keep seedHex while the stream runs (it signs the records).
+     * Registers a new stream in a creator channel: its key re-derived by the
+     * enclave for this stream alone, enrolled, queued for the gate. Returns
+     * {streamId, streamNonce, kind}: keep streamNonce until the records are written.
      */
     async register({ channelId, kind = "live" }) {
       if (!CHANNEL.test(channelId || "") || !KINDS.includes(kind)) throw new Error("register: a channel id and a kind are required");
-      if (typeof enroll !== "function") throw new Error("createCamClient: enroll is required to register streams");
-      const device = await createDeviceKey();
+      if (typeof enroll !== "function" || typeof streamKey !== "function") throw new Error("createCamClient: enroll and streamKey are required to register streams");
       const streamNonce = toHex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+      const device = await deviceKeyFromSeed(await streamKey({ channelId, streamNonce }));
       const scope = { tenant, core: "cam", scopingId: channelId };
       const enrollment = await enroll({ scope: `${tenant}/cam/${channelId}`, devicePubHex: device.devicePubHex, streamNonce });
       const payload = { stream_key: toHex(await sha256(fromHex(device.devicePubHex))), kind };
       const { envelope, submissionId } = await buildEnvelope({ op: "submit", scope, keypair: device.keypair, devicePubHex: device.devicePubHex,
         enrollment, beacon: await ledger.beacon(), payload });
       await ledger.submit(envelope);
-      return { streamId: submissionId, seedHex: device.seedHex, kind };
+      return { streamId: submissionId, streamNonce, kind };
     },
 
-    /** A record signer for a registered stream (resumes from the ledger's head if it has one). */
-    async writer({ channelId, streamId, seedHex, kind = "live" }) {
-      const { keypair } = await deviceKeyFromSeed(seedHex);
+    /** A record signer for a registered stream, its key re-derived from the nonce (resumes from the ledger's head if it has one). */
+    async writer({ channelId, streamId, streamNonce, kind = "live" }) {
+      if (typeof streamKey !== "function") throw new Error("createCamClient: streamKey is required to write records");
+      const { keypair } = await deviceKeyFromSeed(await streamKey({ channelId, streamNonce }));
       const head = await this.stream(channelId, streamId).catch(() => null);
       return createRecordSigner({ chainId, tenant, channelId, streamId, key: keypair, source: "creator", kind: head?.kind || kind, head });
     },
 
     /** Sends one record tx (writer().next(...).tx) to the chain. */
     append: (tx) => call("/append", { method: "POST", body: JSON.stringify(tx) }),
+  };
+}
+
+/**
+ * A streamKey source for createCamClient: the enclave re-derives each creator
+ * stream's key seed from the sign-in (POST /cam/stream-key), sealed with
+ * Oblivious HTTP so the edge sees neither the ID token nor the key.
+ *   tenant, ledger ("community"), gateBase (the enclave's URL),
+ *   ohttpConfigs   the enclave's pinned key configurations (hex; shyconfig
+ *                  identity.attestation_service_ohttp_key_configs_hex),
+ *   getIdToken     async () => the signed-in account's ID token (auth.oidc).
+ */
+export function enclaveStreamKeys({ tenant, ledger, gateBase, ohttpConfigs, getIdToken, fetchImpl = globalThis.fetch } = {}) {
+  if (!tenant || !ledger || !gateBase || typeof getIdToken !== "function") throw new Error("enclaveStreamKeys: tenant, ledger, gateBase and getIdToken are required");
+  const config = preferredConfig(ohttpConfigs || []);
+  if (!config) throw new Error("enclaveStreamKeys: ohttpConfigs (the enclave's pinned key configurations) are required");
+  const gateway = gateBase.replace(/\/$/, "");
+  return async ({ channelId, streamNonce }) => {
+    const res = await sealedFetch("/cam/stream-key", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ledger, tenant, channel_id: channelId, stream_nonce: streamNonce, id_token: await getIdToken() }) },
+      { gateway, fetchImpl, config, authority: new URL(gateBase).host });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !/^[0-9a-f]{64}$/.test(body.seed || "")) throw Object.assign(new Error(body.error || `HTTP ${res.status}`), { status: res.status, code: body.code });
+    return body.seed;
   };
 }

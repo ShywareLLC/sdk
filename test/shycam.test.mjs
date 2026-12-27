@@ -115,13 +115,22 @@ test("createCamClient registers a stream with a key enrolled for that stream alo
     posts.push({ url, body: JSON.parse(init.body) });
     return new Response(JSON.stringify({ queued: true }), { status: 202 });
   };
-  const client = createCamClient({ tenant: "pass", chainId: "c1", fetchImpl, enroll: async (req) => {
+  const seeds = new Map();
+  const streamKey = async ({ channelId, streamNonce }) => {
+    const k = `${channelId}:${streamNonce}`;
+    if (!seeds.has(k)) seeds.set(k, h32("seed:" + k));
+    return seeds.get(k);
+  };
+  const client = createCamClient({ tenant: "pass", chainId: "c1", fetchImpl, streamKey, enroll: async (req) => {
     enrolled = req;
     const identity = h32("creator:" + req.streamNonce);
     const sig = crypto.sign(null, crypto.createHash("sha256").update(req.devicePubHex + req.scope + identity).digest(), gate.privateKey).toString("base64");
     return { identity_hash: identity, idv_attestation_sig: sig };
   } });
-  const { streamId, seedHex } = await client.register({ channelId: "live" });
+  const { streamId, streamNonce, ...rest } = await client.register({ channelId: "live" });
+  assert.equal(rest.seedHex, undefined, "no seed leaves register: the key is re-derived");
+  assert.match(streamNonce, /^[0-9a-f]{64}$/);
+  const seedHex = await streamKey({ channelId: "live", streamNonce });
   assert.equal(enrolled.scope, "pass/cam/live");
   assert.match(enrolled.streamNonce, /^[0-9a-f]{64}$/);
   const env = posts.at(-1).body;
@@ -132,4 +141,23 @@ test("createCamClient registers a stream with a key enrolled for that stream alo
   assert.equal(payload.kind, "live");
   assert.match(streamId, /^[0-9a-f]{64}$/);
   assert.ok(mldsaKey.PUB_HEX.test(env.data.device_pub_key));
+  assert.equal(enrolled.streamNonce, streamNonce, "the nonce kept is the one enrolled");
+  await assert.rejects(createCamClient({ tenant: "pass", chainId: "c1", fetchImpl, enroll: async () => ({}) }).register({ channelId: "live" }), /streamKey/);
+});
+
+test("ownerTag adapter: asks the enclave with the account's own token, compares in constant time", async () => {
+  const { createOwnerTags } = require("../adapters/server/ownerTag.cjs");
+  const seen = [];
+  const tags = createOwnerTags({ gateBase: "https://gate.example/", ledger: "community", tenant: "pass", purpose: "media",
+    fetchImpl: async (url, init) => { seen.push({ url, body: JSON.parse(init.body) });
+      return init.body.includes('"id_token":"good"') ? new Response(JSON.stringify({ tag: h32("t") }), { status: 200 })
+        : new Response(JSON.stringify({ error: "Invalid ID token" }), { status: 403 }); } });
+  assert.equal(await tags.tagFor("good"), h32("t"));
+  assert.equal(seen[0].url, "https://gate.example/owner/tag");
+  assert.deepEqual(seen[0].body, { ledger: "community", tenant: "pass", purpose: "media", id_token: "good" });
+  await assert.rejects(tags.tagFor("bad"), (e) => e.status === 401);
+  await assert.rejects(tags.tagFor(""), (e) => e.status === 401);
+  assert.ok(tags.matches(h32("t"), h32("t")));
+  assert.ok(!tags.matches(h32("t"), h32("u")));
+  assert.ok(!tags.matches(h32("t"), undefined));
 });
