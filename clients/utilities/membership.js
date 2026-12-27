@@ -1,0 +1,177 @@
+// membership.js -- the device side of the member registry and zk polls.
+// Callers only, no UI.
+//
+// At its first IDV scan a device makes a 32-byte secret that never leaves it
+// and registers the commitment H(secret || 1 || 1) in the registry (core
+// domain/state/membership.go), with a key the enclave attested for the
+// registry scope ("~membership" on Thumbprint's chain, "<tenant>/membership/
+// registry" on a shared one). A zk poll's cast then carries a zero-knowledge
+// proof (hash-based, post-quantum, no trusted setup) that it comes from some
+// registered commitment, and the member's one tag for the poll. The enclave
+// never sees the secret, so it can't cast as the member.
+//
+// Keep the secret like the device's other credentials (it is re-issuable): a
+// device that lost it makes a new one and registers it as a replacement; the
+// reconciling authority names the old commitment and both it and the enclave
+// sign. The proof system is the chain's own verifier crate (core
+// zk/membership), the same WebAssembly the validators run.
+
+const encoder = new TextEncoder();
+const HEX32 = /^[0-9a-f]{64}$/;
+const KEY_HEX = /^[0-9a-f]{3904}$/;
+const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+const fromHex = (hex) => Uint8Array.from(String(hex).match(/../g) || [], (h) => parseInt(h, 16));
+function toBase64(bytes) {
+  let s = "";
+  const b = new Uint8Array(bytes);
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+/** Every registered commitment's weight (zk polls are unweighted). */
+export const MEMBERSHIP_WEIGHT = 1;
+/** Thumbprint's registry enrollment scope; a tenant's is membershipScope(tenant). */
+export const MEMBERSHIP_SCOPE = "~membership";
+export const membershipScope = (tenant) => {
+  if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("invalid tenant");
+  return `${tenant}/membership/registry`;
+};
+
+let engineOnce = null;
+
+async function wasmBytes(source) {
+  if (source instanceof Uint8Array || source instanceof ArrayBuffer) return source;
+  const url = source || new URL("./membership.wasm", import.meta.url);
+  if (String(url).startsWith("file:")) {
+    const [{ readFile }, { fileURLToPath }] = await Promise.all([import("node:fs/promises"), import("node:url")]);
+    return readFile(fileURLToPath(url));
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`membership prover unavailable (HTTP ${res.status})`);
+  return res.arrayBuffer();
+}
+
+/**
+ * The prover. wasm: the module's URL or bytes (default: the copy shipped next
+ * to this file). One compiled module; a fresh instance per call, as the chain
+ * runs it, so nothing carries over between proofs.
+ */
+export async function membershipEngine({ wasm } = {}) {
+  if (!wasm && engineOnce) return engineOnce;
+  const p = (async () => {
+    const module = await WebAssembly.compile(await wasmBytes(wasm));
+    const run = async (fn) => {
+      const { exports: x } = await WebAssembly.instantiate(module, {});
+      const put = (bytes) => {
+        const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        const ptr = x.shy_alloc(Math.max(b.length, 1));
+        new Uint8Array(x.memory.buffer, ptr, b.length).set(b);
+        return ptr;
+      };
+      const get = (ptr, n) => new Uint8Array(x.memory.buffer, ptr, n).slice();
+      return fn(x, put, get);
+    };
+    const flat = (leaves) => {
+      const out = new Uint8Array(32 * leaves.length);
+      leaves.forEach((l, i) => {
+        if (!HEX32.test(l)) throw new Error("a leaf is a 32-byte hex commitment");
+        out.set(fromHex(l), 32 * i);
+      });
+      return out;
+    };
+    return {
+      commitment: (secretHex) => run((x, put, get) => {
+        const o = put(new Uint8Array(32));
+        x.shy_commitment(put(fromHex(secretHex)), MEMBERSHIP_WEIGHT, o);
+        return toHex(get(o, 32));
+      }),
+      tag: (secretHex, pollId) => run((x, put, get) => {
+        const poll = encoder.encode(pollId);
+        const o = put(new Uint8Array(32));
+        x.shy_tag(put(fromHex(secretHex)), put(poll), poll.length, o);
+        return toHex(get(o, 32));
+      }),
+      root: (leaves) => run((x, put, get) => {
+        const o = put(new Uint8Array(32));
+        if (x.shy_root(put(flat(leaves)), leaves.length, o) !== 0) throw new Error("invalid leaves");
+        return toHex(get(o, 32));
+      }),
+      prove: ({ secretHex, leaves, index, pollId, msg }) => run((x, put, get) => {
+        const poll = encoder.encode(pollId);
+        const seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
+        const r = x.shy_prove(put(fromHex(secretHex)), MEMBERSHIP_WEIGHT, put(flat(leaves)), leaves.length, index, put(poll), poll.length, put(msg), msg.length, put(seed));
+        const n = new DataView(x.memory.buffer).getUint32(r, true);
+        if (!n) throw new Error("this secret's commitment is not that leaf");
+        return get(r + 4, n);
+      }),
+      verify: ({ proof, root, tag, pollId, msg }) => run((x, put) => {
+        const poll = encoder.encode(pollId);
+        return x.shy_verify(put(proof), proof.length, put(fromHex(root)), put(fromHex(tag)), put(poll), poll.length, MEMBERSHIP_WEIGHT, put(msg), msg.length) === 1;
+      }),
+    };
+  })();
+  if (!wasm) engineOnce = p;
+  return p;
+}
+
+/** A fresh secret (hex). Keep it with the device's credentials; never send it. */
+export function newMembershipSecret() {
+  return toHex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+}
+
+/** What a zk cast's proof binds (core state.MembershipBallotMessage): the poll, the ballot key and its nonce. */
+export async function membershipBallotMessage(pollId, voterPubHex, nonceHex) {
+  return new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", encoder.encode("shyware-membership-ballot-v1\0" + pollId + "\0" + voterPubHex + "\0" + nonceHex)));
+}
+
+/** What the device signs to register (or replace) its commitment. */
+export const registrationMessage = (op, nonceHex, commitment) => `membership-${op}:${nonceHex}:${commitment}`;
+
+/**
+ * Builds a registration envelope {op, data}. op "register" the first time,
+ * "replace" after losing the secret (the server, as reconciling authority,
+ * adds its approval). keypair/voterPubHex: a key the enclave attested for the
+ * registry scope; enrollment: its {identity_hash, idv_attestation_sig}.
+ */
+export async function buildRegistration({ op = "register", secretHex, keypair, voterPubHex, enrollment, beacon, engine }) {
+  if (!["register", "replace"].includes(op)) throw new Error("op is register or replace");
+  if (!HEX32.test(secretHex || "")) throw new Error("secretHex is 32 bytes of hex");
+  if (!KEY_HEX.test(voterPubHex || "")) throw new Error("voterPubHex must be a 1952-byte ML-DSA-65 key in hex");
+  const beaconHash = String(beacon?.hash || "").toLowerCase();
+  if (!HEX32.test(beaconHash)) throw new Error("beacon {hash, height} is required");
+  const e = engine || (await membershipEngine());
+  const commitment = await e.commitment(secretHex);
+  const nonce = toHex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+  const sig = await keypair.sign(encoder.encode(registrationMessage(op, nonce, commitment)));
+  return {
+    op,
+    data: {
+      scoping_id: "registry", commitment, voter_pub_key: voterPubHex, voter_sig: toBase64(sig),
+      identity_hash: enrollment.identity_hash, idv_attestation_sig: enrollment.idv_attestation_sig,
+      submission_nonce: nonce, beacon_block_hash: beaconHash, beacon_block_height: Number(beacon.height),
+    },
+  };
+}
+
+/**
+ * The proof for one zk cast. registry: the ledger's /membership ({root,
+ * leaves}); the device reads every leaf, so it never names its own. Returns
+ * {root, tag, proof (base64)} for the envelope's data.membership.
+ */
+export async function proveMembership({ secretHex, registry, pollId, voterPubHex, nonce, engine }) {
+  const e = engine || (await membershipEngine());
+  const leaves = registry?.leaves || [];
+  const mine = await e.commitment(secretHex);
+  const index = leaves.indexOf(mine);
+  if (index < 0) throw Object.assign(new Error("this device's commitment is not registered (yet)"), { code: "not_registered" });
+  const root = await e.root(leaves);
+  if (registry.root && registry.root !== root) throw new Error("the registry changed while reading it; read it again");
+  const proof = await e.prove({ secretHex, leaves, index, pollId, msg: await membershipBallotMessage(pollId, voterPubHex, nonce) });
+  return { root, tag: await e.tag(secretHex, pollId), proof: toBase64(proof) };
+}
+
+/** Whether this secret's commitment is in the registry (a device checks its registration landed as sent). */
+export async function isRegistered({ secretHex, registry, engine }) {
+  const e = engine || (await membershipEngine());
+  return (registry?.leaves || []).includes(await e.commitment(secretHex));
+}

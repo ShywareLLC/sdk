@@ -15,6 +15,7 @@
 
 import { deviceProof, enclavePost, hexToBase64 } from "./enrollment.js";
 import { submissionId, sha256Hex, recoveryTargetMessage } from "./twoListClient.js";
+import { proveMembership } from "./membership.js";
 
 const encoder = new TextEncoder();
 const HEX32 = /^[0-9a-f]{64}$/;
@@ -74,8 +75,11 @@ export { recoveryTargetMessage };
  * the result's `sealed` {choices, salt} must be kept with the poll's key to
  * reveal the ballot once the poll is paused (buildReveal). A sealed change
  * with choices [] withdraws.
+ * membership: on a zk poll's cast, {secretHex, registry} (clients/utilities/
+ * membership.js): the cast proves its member's registration for this key and
+ * nonce. Changes need none; the ballot key owns the ballot.
  */
-export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enrollment, beacon, choices, oldSubmissionId, recoveryAuthorization, sealed = false }) {
+export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enrollment, beacon, choices, oldSubmissionId, recoveryAuthorization, sealed = false, membership }) {
   if (![2, 6].includes(type)) throw new Error("type is 2 (cast) or 6 (update); a reveal is buildReveal");
   if (!KEY_HEX.test(voterPubHex || "")) throw new Error("voterPubHex must be a 1952-byte ML-DSA-65 key in hex");
   if (!Array.isArray(choices) || (type === 2 && !choices.length)) throw new Error("choices are required");
@@ -100,6 +104,10 @@ export async function buildBallot({ type = 2, pollId, keypair, voterPubHex, enro
   const sent = sealed ? [] : [...choices];
   if (commitment) data.commitment = commitment;
   if (type === 2) Object.assign(data, { submission_nonce: nonce, choices: sent });
+  if (membership) {
+    if (type !== 2) throw new Error("only a cast proves membership");
+    data.membership = await proveMembership({ ...membership, pollId, voterPubHex, nonce });
+  }
   else Object.assign(data, { old_submission_id: oldSubmissionId, new_submission_nonce: nonce, new_choices: sent, ...(recoveryAuthorization ? { recovery_authorization: recoveryAuthorization } : {}) });
   // The outer signature is a placeholder, as in the Android and iOS clients:
   // the relay authenticates voter_sig inside data, and the admission gate
