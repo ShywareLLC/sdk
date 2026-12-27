@@ -183,7 +183,9 @@ export const recoveryTargetMessage = (scope, identityHash, timestamp) => `shywar
  * entries carry a per-entry nonce and are not recoverable this way).
  * @returns {Promise<{queued:any, submissionId:string, oldSubmissionId:string}>}
  */
-export async function recoverAndReplace({ client, gateBase, ledger, scope, device, keypair, devicePubHex, enrollment, op = "replace", payload, now = () => Math.floor(Date.now() / 1000), fetchImpl = globalThis.fetch }) {
+// device: the Didit device credential (Didit tenants); idToken: the account's
+// ID token instead, on sign-in tenants (identity.provider none + auth.oidc).
+export async function recoverAndReplace({ client, gateBase, ledger, scope, device, idToken, keypair, devicePubHex, enrollment, op = "replace", payload, now = () => Math.floor(Date.now() / 1000), fetchImpl = globalThis.fetch }) {
   if (!["replace", "withdraw"].includes(op)) throw new Error("recovery replaces or withdraws");
   const scopeStr = scopeString(scope);
   const timestamp = now();
@@ -192,7 +194,7 @@ export async function recoverAndReplace({ client, gateBase, ledger, scope, devic
     idv_attestation_sig: enrollment.idv_attestation_sig, timestamp, device_sig: toBase64(sig) });
   // The approval binds this exact write (nonce, payload), so build first, then authorize it.
   const { envelope, submissionId: id } = await buildEnvelope({ op, scope, keypair, devicePubHex, enrollment, beacon: await client.beacon(), payload, oldSubmissionId: target.old_submission_id });
-  const proof = await deviceProof({ device, devicePubHex, scope: scopeStr });
+  const proof = idToken ? { id_token: idToken } : await deviceProof({ device, devicePubHex, scope: scopeStr });
   const approval = await enclavePost(gateBase, "/recovery/tenant/authorize", { ledger, scope: scopeStr, op, voter_pub_key: devicePubHex, data: envelope.data, ...proof }, fetchImpl);
   const { reconciliation_signature } = await client.cosignRecovery(approval);
   envelope.data.recovery_authorization = { ...approval, reconciliation_signature };
