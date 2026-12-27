@@ -14,7 +14,7 @@
 // (only for a ballot in that identity's linkage).
 
 import { deviceProof, enclavePost, hexToBase64 } from "./enrollment.js";
-import { submissionId, sha256Hex } from "./twoListClient.js";
+import { submissionId, sha256Hex, recoveryTargetMessage } from "./twoListClient.js";
 
 const encoder = new TextEncoder();
 const HEX32 = /^[0-9a-f]{64}$/;
@@ -62,7 +62,7 @@ export function ballotOwnerHash(voterPubHex, pollId) {
 }
 
 /** What the device signs to ask its server which ballot of its person's to recover. */
-export const recoveryTargetMessage = (scope, identityHash, timestamp) => `shyware-recovery-target:v1:${scope}:${identityHash}:${timestamp}`;
+export { recoveryTargetMessage };
 
 /**
  * Builds and signs one ballot. type 2 casts; type 6 updates oldSubmissionId

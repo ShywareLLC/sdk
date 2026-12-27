@@ -24,6 +24,7 @@
 export { walletEnrollmentMessage, enrollWithWallet, walletHolderRef, enrollWithAccount, accountHolderRef, createEnrollmentCommitment, enrollDeviceSecret, attestScope } from "./enrollment.js";
 
 import { generateKey, keyFromSeed } from "./mldsa.js";
+import { deviceProof, enclavePost } from "./enrollment.js";
 
 const encoder = new TextEncoder();
 
@@ -144,6 +145,10 @@ export function createTwoListClient({ base = "/api/ledger", fetchImpl = globalTh
       return { records: typeof out.records === "string" ? JSON.parse(out.records) : out.records, records_root: out.records_root };
     },
     submit: (envelope) => call("/submit", { method: "POST", body: JSON.stringify(envelope) }),
+    /** The RA (reconcilingAuthority.cjs, mounted at this base): which live entry is this identity's, by id only. */
+    recoveryTarget: (body) => call("/recovery/target", { method: "POST", body: JSON.stringify(body) }),
+    /** The RA's co-signature on the enclave's recovery approval. */
+    cosignRecovery: (approval) => call("/recovery/cosign", { method: "POST", body: JSON.stringify(approval) }),
     /** The device's current entry in the scope, found by its owner_hash. */
     async ownEntry({ scope, devicePubHex }) {
       const { records } = await this.records(scope.scopingId);
@@ -151,4 +156,33 @@ export function createTwoListClient({ base = "/api/ledger", fetchImpl = globalTh
       return (records?.submissions || []).find((s) => s.owner_hash === owner) || null;
     },
   };
+}
+
+/** What a device signs to ask the RA which of its person's entries to recover (every core). */
+export const recoveryTargetMessage = (scope, identityHash, timestamp) => `shyware-recovery-target:v1:${scope}:${identityHash}:${timestamp}`;
+
+/**
+ * After an erase lost the key that owns an entry: replace (or withdraw) it
+ * with a new key, as Thumbprint changes a vote after an erase. The new key is
+ * enrolled for the same scope (enrollment: a fresh attestation, the same
+ * identity_hash); the RA names the entry by id only, the enclave approves the
+ * exact write, the RA co-signs, and the gate lets the new key replace it.
+ * Every two-list core whose identity hash is per scope (store; chat and cam
+ * entries carry a per-entry nonce and are not recoverable this way).
+ * @returns {Promise<{queued:any, submissionId:string, oldSubmissionId:string}>}
+ */
+export async function recoverAndReplace({ client, gateBase, ledger, scope, device, keypair, devicePubHex, enrollment, op = "replace", payload, now = () => Math.floor(Date.now() / 1000), fetchImpl = globalThis.fetch }) {
+  if (!["replace", "withdraw"].includes(op)) throw new Error("recovery replaces or withdraws");
+  const scopeStr = scopeString(scope);
+  const timestamp = now();
+  const sig = await keypair.sign(encoder.encode(recoveryTargetMessage(scopeStr, enrollment.identity_hash, timestamp)));
+  const target = await client.recoveryTarget({ scoping_id: scope.scopingId, identity_hash: enrollment.identity_hash, device_pub_key: devicePubHex,
+    idv_attestation_sig: enrollment.idv_attestation_sig, timestamp, device_sig: toBase64(sig) });
+  // The approval binds this exact write (nonce, payload), so build first, then authorize it.
+  const { envelope, submissionId: id } = await buildEnvelope({ op, scope, keypair, devicePubHex, enrollment, beacon: await client.beacon(), payload, oldSubmissionId: target.old_submission_id });
+  const proof = await deviceProof({ device, devicePubHex, scope: scopeStr });
+  const approval = await enclavePost(gateBase, "/recovery/tenant/authorize", { ledger, scope: scopeStr, op, voter_pub_key: devicePubHex, data: envelope.data, ...proof }, fetchImpl);
+  const { reconciliation_signature } = await client.cosignRecovery(approval);
+  envelope.data.recovery_authorization = { ...approval, reconciliation_signature };
+  return { queued: await client.submit(envelope), submissionId: id, oldSubmissionId: target.old_submission_id };
 }

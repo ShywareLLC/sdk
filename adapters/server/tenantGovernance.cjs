@@ -28,6 +28,7 @@ const crypto = require("node:crypto");
 const { enrollmentDigest } = require("./twoListRoutes.cjs");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantPolls, openScopeMessage, TenantPollError } = require("./tenantPolls.cjs");
+const { createReconcilingAuthority, recoveryTargetMessage } = require("./reconcilingAuthority.cjs");
 
 const GRANT_CONTRACT = "shyware-grant-v1";
 const GRANT_TTL_S = 10 * 60;
@@ -45,7 +46,6 @@ const domainDigest = (domain, payload) => crypto.createHash("sha256").update(dom
 const pubHex = mldsa.rawPublicHex;
 
 /** What the device signs to ask which of its person's ballots to recover. */
-const recoveryTargetMessage = (scope, identityHash, timestamp) => `shyware-recovery-target:v1:${scope}:${identityHash}:${timestamp}`;
 
 /** The owner hash on a ballot (finds a device's own ballot in the records). */
 const ballotOwnerHash = (voterPubHex, pollId) => crypto.createHash("sha256").update("partition-migration-auth:" + voterPubHex + ":" + pollId).digest("hex");
@@ -94,19 +94,13 @@ function createTenantGovernance({ db, tenant, chainId, orgs, authorityKey, recon
   const enclaveKey = mldsa.publicKeyFromHex(enclavePubKeyHex, "enclavePubKeyHex");
   const root = apiBase.replace(/\/$/, "") + "/v1";
   const polls = createTenantPolls({ tenant, chainId, authorityKey: authority, apiBase, fetchImpl, now });
-  const T = { proposals: `${table}_proposals`, linkage: `${table}_ra_linkage` };
+  const T = { proposals: `${table}_proposals` };
 
   let ready;
   const ensure = () => (ready ||= (async () => {
     await db.query(`CREATE TABLE IF NOT EXISTS ${T.proposals} (
       tenant TEXT NOT NULL, poll_id TEXT NOT NULL, org_id TEXT NOT NULL, created_at INT8 NOT NULL,
       PRIMARY KEY (tenant, poll_id))`);
-    // The RA's off-chain linkage. Every queued id is kept (a queued update the
-    // gate later refuses must not erase the live one); the enclave confirms
-    // which is live before a co-sign.
-    await db.query(`CREATE TABLE IF NOT EXISTS ${T.linkage} (
-      tenant TEXT NOT NULL, scoping_id TEXT NOT NULL, identity_hash TEXT NOT NULL, submission_id TEXT NOT NULL,
-      queued_at INT8 NOT NULL, PRIMARY KEY (tenant, scoping_id, identity_hash, submission_id))`);
   })().catch((e) => { ready = undefined; throw e; }));
 
   async function ledger(path, init) {
@@ -177,8 +171,7 @@ function createTenantGovernance({ db, tenant, chainId, orgs, authorityKey, recon
       }
       out = { poll_id: pollId, deleted: true };
     }
-    await db.query(`DELETE FROM ${T.linkage} WHERE tenant = $1 AND scoping_id = $2`, [tenant, `${tenant}/voting/${pollId}`]);
-    await db.query(`DELETE FROM ${T.linkage} WHERE tenant = $1 AND scoping_id = $2`, [tenant, pollId]);
+    await reconciler.forgetScope(pollId);
     await db.query(`DELETE FROM ${T.proposals} WHERE tenant = $1 AND poll_id = $2`, [tenant, pollId]);
     return out;
   }
@@ -232,59 +225,13 @@ function createTenantGovernance({ db, tenant, chainId, orgs, authorityKey, recon
     return { payload, authority_key: pubHex(authority), signature: crypto.sign(null, grantDigest(payload), authority).toString("hex") };
   }
 
-  /** onQueued for mountTwoListRoutes({core: "voting"}): the RA's linkage. */
-  async function onQueued({ scoping_id, identity_hash, submission_id }) {
-    await ensure();
-    await db.query(`INSERT INTO ${T.linkage} (tenant, scoping_id, identity_hash, submission_id, queued_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
-      [tenant, scoping_id, identity_hash, submission_id, now()]);
-  }
-
-  async function linked(pollId, identityHash) {
-    await ensure();
-    const { rows } = await db.query(`SELECT submission_id FROM ${T.linkage} WHERE tenant = $1 AND scoping_id = $2 AND identity_hash = $3`, [tenant, pollId, identityHash]);
-    return new Set(rows.map((r) => r.submission_id));
-  }
-
-  /**
-   * After an erase: which live ballot is this person's. The device proves the
-   * enclave enrolled its new key for this identity (a fresh /identus/attest)
-   * and signs recoveryTargetMessage with that key.
-   */
-  async function recoveryTarget({ poll_id: pollId, identity_hash: ih, voter_pub_key: pub, idv_attestation_sig: att, weight, timestamp, device_sig: sig } = {}) {
-    if (!ra) refuse(409, "This tenant has no reconciling authority, so it has no recovery", "no_reconciling_authority");
-    if (!(await proposalOrg(pollId || ""))) refuse(404, "No such proposal", "no_proposal");
-    if (!HEX32.test(ih || "") || !mldsa.PUB_HEX.test(pub || "") || !Number.isSafeInteger(timestamp) || Math.abs(now() - timestamp) > FRESH_S) refuse(400, "Invalid or stale recovery request", "invalid_request");
-    const scope = `${tenant}/voting/${pollId}`;
-    let ok = false;
-    try {
-      ok = mldsa.verify(pub, recoveryTargetMessage(scope, ih, timestamp), Buffer.from(sig || "", "base64")) &&
-        mldsa.verify(enclaveKey, enrollmentDigest(pub, scope, ih, weight === undefined || weight === null ? undefined : weight), att);
-    } catch { ok = false; }
-    if (!ok) refuse(403, "Verify again first: this key isn't enrolled for this proposal", "not_enrolled");
-    const { parsed } = await inspection(pollId);
-    const ids = await linked(pollId, ih);
-    const live = (parsed.votes || []).filter((v) => ids.has(v.ballot_id));
-    if (live.length !== 1) refuse(404, "No ballot of yours to change on this proposal", "no_ballot");
-    // The ballot id only: the reconciling authority never returns direction
-    // (claim 56), and the device already knows its enrolled weight.
-    return { old_submission_id: live[0].ballot_id };
-  }
-
-  /** The RA's co-signature on a recovery update: only for an old id in this identity's linkage. */
-  async function cosign({ payload, identity_signature } = {}) {
-    if (!ra) refuse(409, "This tenant has no reconciling authority, so it has no recovery", "no_reconciling_authority");
-    if (typeof payload !== "string" || payload.length > 16384) refuse(400, "Invalid recovery approval", "invalid_request");
-    let ok = false;
-    ok = mldsa.verify(enclaveKey, domainDigest("shyvoting-reconcile-identity-v1", payload), Buffer.from(identity_signature || "", "base64"));
-    if (!ok) refuse(403, "The identity approval isn't the enrollment authority's", "invalid_identity_signature");
-    let m;
-    try { m = JSON.parse(Buffer.from(payload, "base64").toString("utf8")); } catch { refuse(400, "Invalid recovery approval", "invalid_request"); }
-    if (m.contract !== "shyvoting-reconcile-v1" || !Number.isSafeInteger(m.expires_at) || m.expires_at < now()) refuse(403, "The recovery approval has expired", "expired");
-    if (!(await proposalOrg(m.scoping_id || ""))) refuse(404, "No such proposal", "no_proposal");
-    if (!(await linked(m.scoping_id, m.identity_hash)).has(m.old_submission_id)) refuse(403, "That ballot isn't this person's", "not_linked");
-    const digest = domainDigest("shyvoting-reconcile-v1", payload);
-    return { reconciliation_signature: crypto.sign(null, digest, ra).toString("base64") };
-  }
+  // The RA's linkage, target and co-sign: the shared reconciling authority
+  // (reconcilingAuthority.cjs), core "voting", for this tenant's proposals.
+  const reconciler = createReconcilingAuthority({ db, tenant, core: "voting", reconcileKey: ra, enclavePubKeyHex, apiBase, fetchImpl, now,
+    scopeOk: async (pollId) => !!(await proposalOrg(pollId)) });
+  const onQueued = (q) => reconciler.onQueued(q);
+  const recoveryTarget = (body) => reconciler.recoveryTarget(body);
+  const cosign = (body) => reconciler.cosign(body);
 
   return { openProposal, closeProposal, reopenProposal, deleteProposal, listProposals, records, grant, onQueued, recoveryTarget, cosign, isProposal: async (id) => !!(await proposalOrg(id)),
     authorityPubKeyHex: pubHex(authority), reconcilePubKeyHex: ra ? pubHex(ra) : null };

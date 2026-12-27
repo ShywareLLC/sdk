@@ -42,7 +42,7 @@ function memoryDb() {
     if (/INSERT INTO shymail_inbound/.test(sql)) { t.inbound.push({ mailbox_id: p[1], id: p[2], sender: p[3], subject: p[4], body: p[5], received_at: new Date() }); return { rows: [] }; }
     if (/SELECT id, sender, subject, body, received_at FROM shymail_inbound/.test(sql)) return { rows: t.inbound.filter((m) => m.mailbox_id === p[1]) };
     if (/DELETE FROM shymail_inbound/.test(sql)) { t.inbound = t.inbound.filter((m) => !(m.mailbox_id === p[1] && m.id === p[2])); return { rows: [] }; }
-    if (/INSERT INTO shymail_linkage/.test(sql)) { t.linkage.push({ submission_id: p[1], identity_hash: p[2], mailbox_id: p[3] }); return { rows: [] }; }
+    if (/INSERT INTO shyware_ra_linkage/.test(sql)) { t.linkage.push({ core: p[1], submission_id: p[4], identity_hash: p[3], mailbox_id: p[2] }); return { rows: [] }; }
     throw new Error("unexpected SQL " + sql);
   };
   return { t, query };

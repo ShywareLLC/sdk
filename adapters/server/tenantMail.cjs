@@ -43,6 +43,7 @@
 // mail as received. It holds no private key and cannot open sealed mail.
 
 const crypto = require("node:crypto");
+const { createReconcilingAuthority } = require("./reconcilingAuthority.cjs");
 const mldsa = require("./mldsaKey.cjs");
 const { openScopeMessage } = require("./tenantPolls.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
@@ -85,9 +86,6 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS shymail_inbound (
      tenant TEXT NOT NULL, mailbox_id TEXT NOT NULL, id TEXT NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
      message_id TEXT, received_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant, mailbox_id, id))`,
-  `CREATE TABLE IF NOT EXISTS shymail_linkage (
-     tenant TEXT NOT NULL, submission_id TEXT NOT NULL, identity_hash TEXT NOT NULL, mailbox_id TEXT NOT NULL,
-     queued_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant, submission_id))`,
 ];
 
 /** What an entry's current owner key signs to replace its keys (core tx.RekeyMessage; lite uses the same). */
@@ -120,6 +118,7 @@ function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, qu
   const root = apiBase.replace(/\/$/, "") + "/v1";
   let ready;
   const migrate = () => (ready ||= (async () => { for (const sql of SCHEMA) await query(sql, []); })().catch((e) => { ready = null; throw e; }));
+  const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "mail", ledgerCore: "chat", apiBase, fetchImpl });
   const ownerRef = (uid) => crypto.createHmac("sha256", secret).update(`shymail-owner-v1\0${tenant}\0${uid}`).digest("hex");
   const isLocal = (address) => String(address).toLowerCase().endsWith("@" + domain);
 
@@ -320,13 +319,13 @@ function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, qu
       return relay({ from: rows[0].address, to: recipients, subject: String(subject || ""), text });
     },
 
-    /** twoListRoutes' onQueued: the RA's per-message linkage. */
-    async onQueued({ op, scoping_id, submission_id, identity_hash }) {
-      if (op === "withdraw") return;
-      await migrate();
-      await query(`INSERT INTO shymail_linkage (tenant, submission_id, identity_hash, mailbox_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
-        [tenant, submission_id, identity_hash, scoping_id]);
-    },
+    /**
+     * twoListRoutes' onQueued: the RA's per-message linkage, kept by the
+     * shared reconciling authority (reconcilingAuthority.cjs, linkage only:
+     * a message's identity hash is over its own nonce, so a lost key's
+     * message can't be recovered, only found by the RA).
+     */
+    onQueued: (q) => reconciler.onQueued(q),
   };
 }
 

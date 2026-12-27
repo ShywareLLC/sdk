@@ -136,7 +136,7 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
   await assert.rejects(gov.cosign(approve(ballot, authority.privateKey)), /enrollment authority/);
 
   // Closing pauses: the linkage stays. Reopen resumes. Delete erases it all.
-  const linkageRows = async () => (await db.query("SELECT count(*) AS n FROM shy_org_ra_linkage WHERE scoping_id = $1", [p.poll_id])).rows[0].n;
+  const linkageRows = async () => (await db.query("SELECT count(*) AS n FROM shyware_ra_linkage WHERE scoping_id = $1", [p.poll_id])).rows[0].n;
   await gov.closeProposal("alice", o.org_id, p.poll_id);
   assert.equal(JSON.parse(posted).type, 3);
   assert.equal(await linkageRows(), 2, "a close erases nothing");

@@ -98,6 +98,10 @@
       "require": "./adapters/server/tenantGovernance.cjs",
       "default": "./adapters/server/tenantGovernance.cjs"
     },
+    "./adapters/server/reconcilingAuthority": {
+      "require": "./adapters/server/reconcilingAuthority.cjs",
+      "default": "./adapters/server/reconcilingAuthority.cjs"
+    },
     "./adapters/server/utils": {
       "require": "./adapters/server/utils.cjs",
       "default": "./adapters/server/utils.cjs"

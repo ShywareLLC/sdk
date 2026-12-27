@@ -24,6 +24,7 @@
 // The ledger holds sealed payloads and one unlinkable identity hash each.
 
 const crypto = require("node:crypto");
+const { createReconcilingAuthority } = require("./reconcilingAuthority.cjs");
 const mldsa = require("./mldsaKey.cjs");
 const { openScopeMessage } = require("./tenantPolls.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
@@ -46,11 +47,6 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS shychat_invites (
      tenant TEXT NOT NULL, code_hash TEXT NOT NULL, conversation_id TEXT NOT NULL,
      created_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant, code_hash))`,
-  // The reconciling authority's linkage: per message, the identity hash the
-  // enclave issued (one per message, so no account appears here).
-  `CREATE TABLE IF NOT EXISTS shychat_linkage (
-     tenant TEXT NOT NULL, submission_id TEXT NOT NULL, identity_hash TEXT NOT NULL, conversation_id TEXT NOT NULL,
-     queued_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (tenant, submission_id))`,
 ];
 
 /**
@@ -69,6 +65,7 @@ function createTenantChat({ tenant, chainId, authorityKey, sealerSecret, query, 
   const root = apiBase.replace(/\/$/, "") + "/v1";
   let ready;
   const migrate = () => (ready ||= (async () => { for (const sql of SCHEMA) await query(sql, []); })().catch((e) => { ready = null; throw e; }));
+  const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "chat", apiBase, fetchImpl });
 
   const memberRef = (uid) => crypto.createHmac("sha256", secret).update(`shychat-member-v1\0${tenant}\0${uid}`).digest("hex");
   const codeHash = (code) => crypto.createHash("sha256").update(`shychat-invite-v1\0${tenant}\0${code}`).digest("hex");
@@ -153,13 +150,13 @@ function createTenantChat({ tenant, chainId, authorityKey, sealerSecret, query, 
       await query(`DELETE FROM shychat_members WHERE tenant = $1 AND conversation_id = $2 AND member_ref = $3`, [tenant, id, memberRef(uid)]);
     },
 
-    /** twoListRoutes' onQueued: the RA's per-message linkage. */
-    async onQueued({ op, scoping_id, submission_id, identity_hash }) {
-      if (op === "withdraw") return;
-      await migrate();
-      await query(`INSERT INTO shychat_linkage (tenant, submission_id, identity_hash, conversation_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
-        [tenant, submission_id, identity_hash, scoping_id]);
-    },
+    /**
+     * twoListRoutes' onQueued: the RA's per-message linkage, kept by the
+     * shared reconciling authority (reconcilingAuthority.cjs, linkage only:
+     * a message's identity hash is over its own nonce, so a lost key's
+     * message can't be recovered, only found by the RA).
+     */
+    onQueued: (q) => reconciler.onQueued(q),
   };
 }
 
