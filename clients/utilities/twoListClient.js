@@ -95,17 +95,29 @@ export async function deviceKeyFromSeed(seedHex) {
 }
 
 /**
+ * A per-entry write's nonce and its submission id, chosen before enrollment:
+ * chat and cam enroll each entry for its own public id (the enclave hashes the
+ * identity over it and the gate checks it), so the same sign-in or Didit scan
+ * finds the entry again on any device. Pass {nonce} to buildEnvelope.
+ */
+export async function entryNonce(beacon) {
+  const nonce = toHex(webCrypto().getRandomValues(new Uint8Array(32)));
+  return { nonce, id: await submissionId(String(beacon.hash).toLowerCase(), nonce) };
+}
+
+/**
  * Build and sign one write. op: "submit" | "replace" | "withdraw"; payload is
  * any JSON object (omitted for withdraw); replace and withdraw name the
  * entry they supersede in oldSubmissionId.
  */
-export async function buildEnvelope({ op, scope, keypair, devicePubHex, enrollment, beacon, payload, oldSubmissionId }) {
+export async function buildEnvelope({ op, scope, keypair, devicePubHex, enrollment, beacon, payload, oldSubmissionId, nonce: chosenNonce }) {
   if (!["submit", "replace", "withdraw"].includes(op)) throw new Error("op must be submit, replace or withdraw");
   const scopeStr = scopeString(scope);
   if (op !== "submit" && !HEX32.test(oldSubmissionId || "")) throw new Error(`${op} needs oldSubmissionId`);
   if (op !== "withdraw" && (payload === null || typeof payload !== "object")) throw new Error("payload must be a JSON object");
   if (!HEX32.test(String(beacon?.hash || "").toLowerCase())) throw new Error("beacon {hash, height} is required");
-  const nonce = toHex(webCrypto().getRandomValues(new Uint8Array(32)));
+  if (chosenNonce !== undefined && !HEX32.test(chosenNonce)) throw new Error("nonce must be 32 bytes of hex");
+  const nonce = chosenNonce ?? toHex(webCrypto().getRandomValues(new Uint8Array(32)));
   const beaconHash = String(beacon.hash).toLowerCase();
   const payloadJSON = op === "withdraw" ? null : JSON.stringify(payload);
   const sig = await keypair.sign(encoder.encode(await deviceMessage(op, nonce, scopeStr, payloadJSON)));

@@ -95,15 +95,16 @@ function revealSigned(data) {
   }
 }
 
-function envelopeSigned({ op, data }, scope, authorityKey) {
+// chat and cam enrollments may name the entry's own submission id (cam's must).
+function envelopeSigned({ op, data }, scope, authorityKey, entry) {
   try {
     if (!mldsa.PUB_HEX.test(data.device_pub_key || "")) return false;
     const payloadHash = op === "withdraw" ? "" : (typeof data.payload_json === "string" ? sha256(data.payload_json) : null);
     if (payloadHash === null) return false;
     const message = `${op}:${data.submission_nonce}:${scope}:${payloadHash}`;
     if (!mldsa.verify(data.device_pub_key, message, Buffer.from(data.device_sig || "", "base64"))) return false;
-    const enrollment = crypto.createHash("sha256").update(data.device_pub_key + scope + data.identity_hash).digest();
-    return mldsa.verify(authorityKey, enrollment, data.idv_attestation_sig);
+    const enrolled = (suffix) => mldsa.verify(authorityKey, crypto.createHash("sha256").update(data.device_pub_key + scope + data.identity_hash + suffix).digest(), data.idv_attestation_sig);
+    return Boolean((entry && enrolled(":entry:" + submissionId(data.beacon_block_hash, data.submission_nonce))) || (entry !== "required" && enrolled("")));
   } catch {
     return false;
   }
@@ -220,7 +221,7 @@ function mountTwoListRoutes(app, o) {
     if (!(core === "cam" ? ["submit"] : ["submit", "replace", "withdraw"]).includes(op) || !data || typeof data !== "object") return res.status(400).json({ error: core === "cam" ? "a stream registration is {op: submit, data}" : "the body must be {op, data}" });
     if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
     if (!HEX32.test(data.identity_hash || "") || !HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
-    if (!envelopeSigned({ op, data }, `${tenant}/${core}/${data.scoping_id}`, authorityKey)) return res.status(403).json({ error: "envelope not enrolled or not signed by its device" });
+    if (!envelopeSigned({ op, data }, `${tenant}/${core}/${data.scoping_id}`, authorityKey, { chat: "optional", cam: "required" }[core])) return res.status(403).json({ error: "envelope not enrolled or not signed by its device" });
     const { status } = await relay(res, `${root}/${tenant}/${core}/submit`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op, data }),
     });

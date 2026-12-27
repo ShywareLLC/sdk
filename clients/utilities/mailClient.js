@@ -20,7 +20,7 @@
 // ordinary mail server (armor()/openArmored()). Outside addresses without a
 // key, and mail from the internet, are ordinary mail.
 
-import { buildEnvelope, createDeviceKey, createTwoListClient, deviceKeyFromSeed } from "./twoListClient.js";
+import { buildEnvelope, createDeviceKey, createTwoListClient, deviceKeyFromSeed, entryNonce } from "./twoListClient.js";
 import { enrollWithAccount } from "./enrollment.js";
 import { keyFromSeed } from "./mldsa.js";
 import { preferredConfig, sealedFetch } from "./ohttp.js";
@@ -182,11 +182,12 @@ export function createMail({ tenant, keySource = null, ledger, gateBase, ohttpCo
     }
     needLedger();
     const device = await createDeviceKey();
-    const messageNonce = toHex(webCrypto().getRandomValues(new Uint8Array(32)));
-    const enrollment = await enrollWithAccount({ gateBase, ledger, scope: scopeText, devicePubHex: device.devicePubHex, idToken: await getIdToken(), messageNonce, fetchImpl });
+    const beacon = await chain.beacon();
+    const entry = await entryNonce(beacon);
+    const enrollment = await enrollWithAccount({ gateBase, ledger, scope: scopeText, devicePubHex: device.devicePubHex, idToken: await getIdToken(), messageNonce: entry.id, fetchImpl });
     const payload = await sealMail(kemPubHex, scopeText, message);
     const { envelope, submissionId } = await buildEnvelope({ op: "submit", scope: { tenant, core: "chat", scopingId: mailboxId },
-      keypair: device.keypair, devicePubHex: device.devicePubHex, enrollment, beacon: await chain.beacon(), payload });
+      keypair: device.keypair, devicePubHex: device.devicePubHex, enrollment, beacon, payload, nonce: entry.nonce });
     await chain.submit(envelope);
     return { submissionId, ...(keep ? { seedHex: device.seedHex, enrollment } : {}) };
   }

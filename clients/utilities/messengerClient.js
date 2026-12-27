@@ -19,7 +19,7 @@
 // holds nothing that finds its messages. Pass keep: true to get the seed back
 // for unsend().
 
-import { buildEnvelope, createDeviceKey, createTwoListClient, deviceKeyFromSeed } from "./twoListClient.js";
+import { buildEnvelope, createDeviceKey, createTwoListClient, deviceKeyFromSeed, entryNonce } from "./twoListClient.js";
 import { enrollWithAccount } from "./enrollment.js";
 
 export const MESSAGE_CONTRACT = "shychat-message-v1";
@@ -146,13 +146,13 @@ export function createMessenger({ tenant, ledger, gateBase, getIdToken, getHeade
       const scope = conversationScope(tenant, conversationId);
       const key = await keyOf(conversationId);
       const device = await createDeviceKey();
-      const messageNonce = toHex(webCrypto().getRandomValues(new Uint8Array(32)));
+      const beacon = await chain.beacon();
+      const entry = await entryNonce(beacon);
       const enrollment = await enrollWithAccount({ gateBase, ledger, scope: scopeText(tenant, conversationId), devicePubHex: device.devicePubHex,
-        idToken: await getIdToken(), messageNonce, fetchImpl });
+        idToken: await getIdToken(), messageNonce: entry.id, fetchImpl });
       const at = new Date().toISOString();
       const payload = await sealMessage(key, scopeText(tenant, conversationId), { text, from: String(from).slice(0, 80), at });
-      const beacon = await chain.beacon();
-      const { envelope, submissionId } = await buildEnvelope({ op: "submit", scope, keypair: device.keypair, devicePubHex: device.devicePubHex, enrollment, beacon, payload });
+      const { envelope, submissionId } = await buildEnvelope({ op: "submit", scope, keypair: device.keypair, devicePubHex: device.devicePubHex, enrollment, beacon, payload, nonce: entry.nonce });
       await chain.submit(envelope);
       return { submissionId, at, ...(keep ? { seedHex: device.seedHex, enrollment } : {}) };
     },

@@ -97,7 +97,7 @@ export async function deviceProof({ device, devicePubHex, scope }) {
 /// ledger: the ledger's name at the enclave, required for "tenant/core/id"
 /// scopes (the enclave checks the tenant's on-chain provider is Didit).
 /// Returns { identity_hash, idv_attestation_sig (base64, as the chain takes it), idvAttestationSigHex }.
-/// streamNonce: cam scopes only (a channel enrolls one stream; 32-byte hex, fresh per stream).
+/// streamNonce: cam scopes only (a channel enrolls one stream): the stream's own submission id (twoListClient.entryNonce).
 export async function attestScope({ gateBase, device, devicePubHex, scope, ledger, streamNonce, fetchImpl }) {
   if (streamNonce !== undefined && !/^[0-9a-f]{64}$/.test(streamNonce)) throw new Error("streamNonce must be 32 bytes of hex");
   const proof = await deviceProof({ device, devicePubHex, scope });
@@ -168,6 +168,24 @@ export async function walletHolderRef({ gateBase, ledger, tenant, devicePubHex, 
  * account per scope: this anchors an account, not a person.
  * Errors carry `.code` (account_refused, scope_refused, grant_refused, grant_not_yours).
  */
+/**
+ * Proves, now, that the person presenting owns one per-entry entry (a cam
+ * stream, a chat message): the enclave recomputes the entry's identity hash
+ * from a fresh proof, so no key or nonce needs to survive. idToken for a
+ * sign-in tenant (identity.provider "none"); device (the Didit credential)
+ * and devicePubHex (any ML-DSA-65 key of this device) for a Didit tenant.
+ * Returns {statement, signature}, signed by the enclave for 5 minutes, for the
+ * consumer's server (adapters/server/entryOwner). Rejects with status 404 when
+ * the entry isn't theirs.
+ */
+export async function entryOwner({ gateBase, ledger, scope, submissionId, idToken, device, devicePubHex, fetchImpl }) {
+  if (!HEX32.test(submissionId || "")) throw new Error("submissionId must be 32 bytes of hex");
+  const body = { ledger, scope, submission_id: submissionId };
+  if (idToken) body.id_token = idToken;
+  else Object.assign(body, { voter_pub_key: devicePubHex }, await deviceProof({ device, devicePubHex, scope }));
+  return enclavePost(gateBase, "/entry/owner", body, fetchImpl);
+}
+
 export async function enrollWithAccount({ gateBase, ledger, scope, devicePubHex, idToken, grant, messageNonce, fetchImpl }) {
   if (!KEY_HEX.test(devicePubHex || "")) throw new Error("devicePubHex must be a 1952-byte ML-DSA-65 key in hex");
   if (typeof idToken !== "string" || idToken.split(".").length !== 3) throw new Error("idToken must be the sign-in's ID token");

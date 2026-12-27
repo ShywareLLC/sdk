@@ -1,4 +1,5 @@
 import test from "node:test";
+import { scopeKeys } from "../clients/utilities/scopeKeys.js";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
@@ -106,7 +107,7 @@ test("twoListRoutes cam: registrations only submit, records pass through, reads 
   assert.match(calls.at(-1).url, /\/query\/stream\/live\//);
 });
 
-test("createCamClient registers a stream with a key enrolled for that stream alone", async () => {
+test("createCamClient registers a stream under the shared cam keys, enrolled for the stream's own public id", async () => {
   const gate = nodeKey();
   let enrolled;
   const posts = [];
@@ -115,49 +116,38 @@ test("createCamClient registers a stream with a key enrolled for that stream alo
     posts.push({ url, body: JSON.parse(init.body) });
     return new Response(JSON.stringify({ queued: true }), { status: 202 });
   };
-  const seeds = new Map();
-  const streamKey = async ({ channelId, streamNonce }) => {
-    const k = `${channelId}:${streamNonce}`;
-    if (!seeds.has(k)) seeds.set(k, h32("seed:" + k));
-    return seeds.get(k);
-  };
-  const client = createCamClient({ tenant: "pass", chainId: "c1", fetchImpl, streamKey, enroll: async (req) => {
+  const keys = scopeKeys(() => new Uint8Array(32).fill(9), "cam");
+  const client = createCamClient({ tenant: "pass", chainId: "c1", fetchImpl, keys, enroll: async (req) => {
     enrolled = req;
     const identity = h32("creator:" + req.streamNonce);
-    const sig = crypto.sign(null, crypto.createHash("sha256").update(req.devicePubHex + req.scope + identity).digest(), gate.privateKey).toString("base64");
+    const sig = crypto.sign(null, crypto.createHash("sha256").update(req.devicePubHex + req.scope + identity + ":entry:" + req.streamNonce).digest(), gate.privateKey).toString("base64");
     return { identity_hash: identity, idv_attestation_sig: sig };
   } });
-  const { streamId, streamNonce, ...rest } = await client.register({ channelId: "live" });
-  assert.equal(rest.seedHex, undefined, "no seed leaves register: the key is re-derived");
-  assert.match(streamNonce, /^[0-9a-f]{64}$/);
-  const seedHex = await streamKey({ channelId: "live", streamNonce });
+  const { streamId, ...rest } = await client.register({ channelId: "live" });
+  assert.deepEqual(rest, { kind: "live" }, "nothing to keep: no seed, no nonce");
   assert.equal(enrolled.scope, "pass/cam/live");
-  assert.match(enrolled.streamNonce, /^[0-9a-f]{64}$/);
+  assert.equal(enrolled.streamNonce, streamId, "the enrollment names the stream's own public id");
   const env = posts.at(-1).body;
   assert.equal(env.op, "submit");
+  assert.equal(streamId, h32(Buffer.concat([Buffer.from(h32("block"), "hex"), Buffer.from(env.data.submission_nonce, "hex")])));
   const payload = JSON.parse(env.data.payload_json);
-  const key = await keyFromSeed(seedHex);
-  assert.equal(payload.stream_key, h32(Buffer.from(key.publicKeyHex, "hex")), "the registered key is the enrolled device key");
+  const key = await keys.keyFor(`live/${streamId}`);
+  assert.equal(payload.stream_key, h32(Buffer.from(key.devicePubHex, "hex")), "the registered key is this device's cam key for the stream");
+  assert.equal(env.data.device_pub_key, key.devicePubHex);
   assert.equal(payload.kind, "live");
-  assert.match(streamId, /^[0-9a-f]{64}$/);
-  assert.ok(mldsaKey.PUB_HEX.test(env.data.device_pub_key));
-  assert.equal(enrolled.streamNonce, streamNonce, "the nonce kept is the one enrolled");
-  await assert.rejects(createCamClient({ tenant: "pass", chainId: "c1", fetchImpl, enroll: async () => ({}) }).register({ channelId: "live" }), /streamKey/);
+  await assert.rejects(createCamClient({ tenant: "pass", chainId: "c1", fetchImpl, enroll: async () => ({}) }).register({ channelId: "live" }), /keys/);
 });
 
-test("ownerTag adapter: asks the enclave with the account's own token, compares in constant time", async () => {
-  const { createOwnerTags } = require("../adapters/server/ownerTag.cjs");
-  const seen = [];
-  const tags = createOwnerTags({ gateBase: "https://gate.example/", ledger: "community", tenant: "pass", purpose: "media",
-    fetchImpl: async (url, init) => { seen.push({ url, body: JSON.parse(init.body) });
-      return init.body.includes('"id_token":"good"') ? new Response(JSON.stringify({ tag: h32("t") }), { status: 200 })
-        : new Response(JSON.stringify({ error: "Invalid ID token" }), { status: 403 }); } });
-  assert.equal(await tags.tagFor("good"), h32("t"));
-  assert.equal(seen[0].url, "https://gate.example/owner/tag");
-  assert.deepEqual(seen[0].body, { ledger: "community", tenant: "pass", purpose: "media", id_token: "good" });
-  await assert.rejects(tags.tagFor("bad"), (e) => e.status === 401);
-  await assert.rejects(tags.tagFor(""), (e) => e.status === 401);
-  assert.ok(tags.matches(h32("t"), h32("t")));
-  assert.ok(!tags.matches(h32("t"), h32("u")));
-  assert.ok(!tags.matches(h32("t"), undefined));
+test("entryOwner: a server accepts the enclave's statement only for that entry, while fresh", async () => {
+  const { verifyEntryOwner } = require("../adapters/server/entryOwner.cjs");
+  const enclave = nodeKey();
+  const now = Math.floor(Date.now() / 1000);
+  const want = { ledger: "community", scope: "pass/cam/originals", submissionId: h32("s1") };
+  const sign = (o) => { const statement = JSON.stringify({ contract: "shyware-entry-owner-v1", ledger: want.ledger, scope: want.scope, submission_id: want.submissionId, expires_at: now + 300, ...o });
+    return { statement, signature: crypto.sign(null, crypto.createHash("sha256").update("shyware-entry-owner-v1\0" + statement).digest(), enclave.privateKey).toString("base64") }; };
+  assert.equal(verifyEntryOwner(sign(), enclave.hex, want), true);
+  assert.equal(verifyEntryOwner(sign({ submission_id: h32("s2") }), enclave.hex, want), false, "another entry");
+  assert.equal(verifyEntryOwner(sign({ expires_at: now - 1 }), enclave.hex, want), false, "expired");
+  assert.equal(verifyEntryOwner(sign(), nodeKey().hex, want), false, "not the enclave's");
 });
+
