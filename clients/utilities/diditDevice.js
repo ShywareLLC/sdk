@@ -12,7 +12,9 @@
 //   get / forget / isTabOnly       the stored credential
 //   adopt(owner, device, until)    a credential another device sealed to this
 //                                  tab (delegation), kept until `until`
-//   voteKeypair(owner, pollId)     per-poll signing key from a seed
+//   keysFor(owner, core)           that core's keys (clients/scopeKeys) from
+//                                  this device's one seed: every core, one seed
+//   voteKeypair(owner, pollId)     voting's case: per-poll signing key from a seed
 //                                  (clients/voteKeys): in memory for this page
 //                                  only (write-only, the default), or kept with
 //                                  the credential when the read cache is on
@@ -33,6 +35,7 @@
 
 import { createEnrollmentCommitment, enrollDeviceSecret } from "./enrollment.js";
 import { deriveVoteKeypair, newSeedHex } from "./voteKeys.js";
+import { scopeKeys } from "./scopeKeys.js";
 
 const HEX = /^[0-9a-f]+$/i;
 const SEED = /^[0-9a-f]{64}$/;
@@ -208,5 +211,8 @@ export function createDiditDevice({ gateBase, enroll, keys, voteKeyInfo, persist
   /** The ML-DSA-65 key this browser signs `pollId` with: the same every time. */
   const voteKeypair = async (owner, pollId) => deriveVoteKeypair(voteSeed(owner), pollId, voteKeyInfo ? { infoPrefix: voteKeyInfo } : {});
 
-  return { get, isTabOnly, forget, adopt, hasPending, start, finish, voteSeed, voteKeypair, readCache, setReadCache };
+  /** One core's keys (clients/scopeKeys) from this device's seed: e.g. keysFor(owner, "cam").keyFor(scope). */
+  const keysFor = (owner, core) => scopeKeys(() => voteSeed(owner), core, core === "voting" && voteKeyInfo ? { label: voteKeyInfo } : {});
+
+  return { get, isTabOnly, forget, adopt, hasPending, start, finish, voteSeed, deviceSeed: voteSeed, voteKeypair, keysFor, readCache, setReadCache };
 }
