@@ -174,13 +174,15 @@ export async function walletHolderRef({ gateBase, ledger, tenant, devicePubHex, 
  * from a fresh proof, so no key or nonce needs to survive. idToken for a
  * sign-in tenant (identity.provider "none"); device (the Didit credential)
  * and devicePubHex (any ML-DSA-65 key of this device) for a Didit tenant.
- * Returns {statement, signature}, signed by the enclave for 5 minutes, for the
+ * Returns {statement, signature} (or {owned} for submissionIds), signed by the enclave for 5 minutes, for the
  * consumer's server (adapters/server/entryOwner). Rejects with status 404 when
  * the entry isn't theirs.
  */
-export async function entryOwner({ gateBase, ledger, scope, submissionId, idToken, device, devicePubHex, fetchImpl }) {
-  if (!HEX32.test(submissionId || "")) throw new Error("submissionId must be 32 bytes of hex");
-  const body = { ledger, scope, submission_id: submissionId };
+export async function entryOwner({ gateBase, ledger, scope, submissionId, submissionIds, idToken, device, devicePubHex, fetchImpl }) {
+  // submissionIds (up to 256): a new device finding its own; answers {owned: [{submission_id, statement, signature}]}.
+  const ids = submissionIds ?? [submissionId];
+  if (!Array.isArray(ids) || !ids.length || ids.length > 256 || ids.some((id) => !HEX32.test(id || ""))) throw new Error("submission ids must be 32 bytes of hex (at most 256)");
+  const body = { ledger, scope, ...(submissionIds ? { submission_ids: ids } : { submission_id: submissionId }) };
   if (idToken) body.id_token = idToken;
   else Object.assign(body, { voter_pub_key: devicePubHex }, await deviceProof({ device, devicePubHex, scope }));
   return enclavePost(gateBase, "/entry/owner", body, fetchImpl);
