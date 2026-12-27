@@ -126,12 +126,22 @@ test("governance: tenant-signed polls, grants, RA linkage and recovery co-sign",
 
   const approve = (old, signer = enclave.privateKey) => {
     const payload = Buffer.from(JSON.stringify({ contract: "shyvoting-reconcile-v1", scoping_id: p.poll_id, identity_hash: ih, old_submission_id: old, voter_pub_key: pub(fresh), new_submission_nonce: "44".repeat(32), new_choices: ["no"], user_id: "", expires_at: t + 180 })).toString("base64");
-    return { payload, identity_signature: crypto.sign(null, crypto.createHash("sha256").update("shyvoting-reconcile-identity-v1\0" + payload).digest(), signer).toString("base64") };
+    const dig = (d, x) => crypto.createHash("sha256").update(d + "\0" + x).digest();
+    // The chain's copy names no identity; the chain checks both signatures on it.
+    const chain_payload = Buffer.from(JSON.stringify({ contract: "shyvoting-chain-reconcile-v1", scoping_id: p.poll_id, old_submission_id: old, voter_pub_key: pub(fresh),
+      new_submission_nonce: "44".repeat(32), new_choices: [chainChoice], commitment: "" })).toString("base64");
+    return { payload, identity_signature: crypto.sign(null, dig("shyvoting-reconcile-identity-v1", payload), signer).toString("base64"),
+      chain_payload, chain_identity_signature: crypto.sign(null, dig("shyvoting-chain-reconcile-v1-identity", chain_payload), signer).toString("base64") };
   };
+  let chainChoice = "no";
   const a = approve(ballot);
-  const { reconciliation_signature, ...rest } = await gov.cosign(a);
-  assert.deepEqual(rest, {}, "one signature");
+  const { reconciliation_signature, chain_reconciliation_signature, ...rest } = await gov.cosign(a);
+  assert.deepEqual(rest, {}, "two signatures: the approval and the chain's copy");
   assert.ok(crypto.verify(null, crypto.createHash("sha256").update("shyvoting-reconcile-v1\0" + a.payload).digest(), ra.publicKey, Buffer.from(reconciliation_signature, "base64")));
+  assert.ok(crypto.verify(null, crypto.createHash("sha256").update("shyvoting-chain-reconcile-v1\0" + a.chain_payload).digest(), ra.publicKey, Buffer.from(chain_reconciliation_signature, "base64")));
+  chainChoice = "yes";
+  await assert.rejects(gov.cosign(approve(ballot)), /isn't this change's/, "the chain's copy must be the same change");
+  chainChoice = "no";
   await assert.rejects(gov.cosign(approve("55".repeat(32))), /isn't this person's/);
   await assert.rejects(gov.cosign(approve(ballot, authority.privateKey)), /enrollment authority/);
 

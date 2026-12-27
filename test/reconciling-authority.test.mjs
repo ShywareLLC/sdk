@@ -45,9 +45,15 @@ test("one RA for a two-list core: linkage, the target by id only, and a co-sign 
 
   const data = { scoping_id: "vault", identity_hash: ih, old_submission_id: mine, device_pub_key: pub, submission_nonce: "c".repeat(64), payload_json: "{\"commitment\":\"x\"}" };
   const approval = approvals.createTwoListRecoveryApproval("store", "replace", data, enclave.privateKey);
-  const { reconciliation_signature } = await ra.cosign(approval);
-  const full = { ...approval, reconciliation_signature };
-  assert.ok(approvals.verifyTwoListRecoveryApproval("store", "replace", data, full, enclave.publicKey, raKey.publicKey), "the gate accepts it");
+  const { reconciliation_signature, chain_reconciliation_signature } = await ra.cosign(approval);
+  const full = { ...approval, reconciliation_signature, chain_reconciliation_signature };
+  const chain = approvals.verifyTwoListRecoveryApproval("store", "replace", data, full, enclave.publicKey, raKey.publicKey);
+  assert.ok(chain, "the gate accepts it");
+  assert.ok(!Buffer.from(chain.payload, "base64").toString().includes(ih), "the chain approval names no identity");
+  // A chain approval for another change (here another entry) isn't co-signed.
+  const other = approvals.createTwoListRecoveryApproval("store", "replace", { ...data, old_submission_id: "e".repeat(64) }, enclave.privateKey);
+  await assert.rejects(ra.cosign({ ...approval, chain_payload: other.chain_payload, chain_identity_signature: other.chain_identity_signature }), /isn't this change's/);
+  await assert.rejects(ra.cosign({ payload: approval.payload, identity_signature: approval.identity_signature }), /Missing the chain approval/);
   await assert.rejects(ra.cosign(approvals.createTwoListRecoveryApproval("store", "replace", { ...data, old_submission_id: theirs }, enclave.privateKey)), /isn't this person's/);
   await assert.rejects(ra.cosign(approvals.createTwoListRecoveryApproval("chat", "replace", data, enclave.privateKey)), /Not this core's/);
   await assert.rejects(ra.cosign(approvals.createRecoveryApproval({ ...data, voter_pub_key: pub, new_submission_nonce: data.submission_nonce }, mine, "", enclave.privateKey)), /isn't the enrollment authority's|Not this core's/);

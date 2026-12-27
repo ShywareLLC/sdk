@@ -207,9 +207,9 @@ export async function recoverAndChangeVote({ org, gateBase, ledger, tenant, orgI
   const draft = await buildBallot({ type: 6, pollId, keypair, voterPubHex, enrollment, beacon, choices, oldSubmissionId: target.old_submission_id, sealed });
   const d = draft.envelope.data;
   const approval = await authorizeRecovery({ gateBase, ledger, tenant, device,
-    data: { scoping_id: pollId, identity_hash: d.identity_hash, old_submission_id: d.old_submission_id, voter_pub_key: voterPubHex, new_submission_nonce: d.new_submission_nonce, new_choices: d.new_choices } });
-  const { reconciliation_signature } = await org.cosignRecovery(approval);
-  d.recovery_authorization = { ...approval, reconciliation_signature };
+    data: { scoping_id: pollId, identity_hash: d.identity_hash, old_submission_id: d.old_submission_id, voter_pub_key: voterPubHex, new_submission_nonce: d.new_submission_nonce, new_choices: d.new_choices, ...(d.commitment ? { commitment: d.commitment } : {}) } });
+  const { reconciliation_signature, chain_reconciliation_signature } = await org.cosignRecovery(approval);
+  d.recovery_authorization = { ...approval, reconciliation_signature, ...(chain_reconciliation_signature ? { chain_reconciliation_signature } : {}) };
   return { ...(await org.submitBallot(draft.envelope)), submissionId: draft.submissionId, oldSubmissionId: target.old_submission_id, ...(draft.sealed ? { sealed: draft.sealed } : {}) };
 }
 

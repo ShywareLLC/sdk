@@ -196,7 +196,7 @@ export async function recoverAndReplace({ client, gateBase, ledger, scope, devic
   const { envelope, submissionId: id } = await buildEnvelope({ op, scope, keypair, devicePubHex, enrollment, beacon: await client.beacon(), payload, oldSubmissionId: target.old_submission_id });
   const proof = idToken ? { id_token: idToken } : await deviceProof({ device, devicePubHex, scope: scopeStr });
   const approval = await enclavePost(gateBase, "/recovery/tenant/authorize", { ledger, scope: scopeStr, op, voter_pub_key: devicePubHex, data: envelope.data, ...proof }, fetchImpl);
-  const { reconciliation_signature } = await client.cosignRecovery(approval);
-  envelope.data.recovery_authorization = { ...approval, reconciliation_signature };
+  const { reconciliation_signature, chain_reconciliation_signature } = await client.cosignRecovery(approval);
+  envelope.data.recovery_authorization = { ...approval, reconciliation_signature, ...(chain_reconciliation_signature ? { chain_reconciliation_signature } : {}) };
   return { queued: await client.submit(envelope), submissionId: id, oldSubmissionId: target.old_submission_id };
 }

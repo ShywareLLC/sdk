@@ -43,6 +43,8 @@ const CONTRACTS = {
 };
 const TWO_LIST = { contract: "shyware-two-list-reconcile-v1", identity: "shyware-two-list-reconcile-identity-v1", records: "records", live: (r) => (r.submissions || []).map((s) => s.submission_id) };
 const contractOf = (core) => CONTRACTS[core] || TWO_LIST;
+const CHAIN_CONTRACT = "shyware-two-list-chain-reconcile-v1";
+const VOTE_CHAIN_CONTRACT = "shyvoting-chain-reconcile-v1";
 
 class ReconcileError extends Error {
   constructor(status, message, code) { super(message); this.status = status; this.code = code; }
@@ -142,7 +144,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   }
 
   /** {payload, identity_signature} -> {reconciliation_signature}: only for an old id in this identity's linkage. */
-  async function cosign({ payload, identity_signature } = {}) {
+  async function cosign({ payload, identity_signature, chain_payload, chain_identity_signature } = {}) {
     needRA();
     if (typeof payload !== "string" || payload.length > 16384) refuse(400, "Invalid recovery approval", "invalid_request");
     let ok = false;
@@ -154,7 +156,27 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     if (!Number.isSafeInteger(m.expires_at) || m.expires_at < now()) refuse(403, "The recovery approval has expired", "expired");
     await needScope(m.scoping_id);
     if (!(await linked(m.scoping_id, m.identity_hash)).has(m.old_submission_id)) refuse(403, "That entry isn't this person's", "not_linked");
-    return { reconciliation_signature: crypto.sign(null, domainDigest(spec.contract, payload), ra).toString("base64") };
+    const out = { reconciliation_signature: crypto.sign(null, domainDigest(spec.contract, payload), ra).toString("base64") };
+    // The chain checks a second approval of the same change that names no
+    // identity (core protocol/submission/proofs.go, domain/state/vote_proofs.go):
+    // the enclave signed it; the RA co-signs it only when it is this approval
+    // minus the identity (and, for a sealed ballot, plus its commitment).
+    const chainContract = spec === TWO_LIST ? CHAIN_CONTRACT : VOTE_CHAIN_CONTRACT;
+    if (typeof chain_payload !== "string" || chain_payload.length > 16384) refuse(400, "Missing the chain approval", "invalid_request");
+    let c;
+    try { c = JSON.parse(Buffer.from(chain_payload, "base64").toString("utf8")); } catch { refuse(400, "Invalid chain approval", "invalid_request"); }
+    const want = spec === TWO_LIST
+      ? { contract: CHAIN_CONTRACT, core: m.core, scoping_id: m.scoping_id, old_submission_id: m.old_submission_id, device_pub_key: m.device_pub_key,
+          op: m.op, submission_nonce: m.submission_nonce, payload_hash: m.payload_hash }
+      : { contract: VOTE_CHAIN_CONTRACT, scoping_id: m.scoping_id, old_submission_id: m.old_submission_id, voter_pub_key: m.voter_pub_key,
+          new_submission_nonce: m.new_submission_nonce, new_choices: m.new_choices || [], commitment: typeof c?.commitment === "string" ? c.commitment : null };
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    if (!c || Object.keys(c).length !== Object.keys(want).length || Object.keys(want).some((k) => !same(c[k], want[k]))) refuse(403, "The chain approval isn't this change's", "wrong_contract");
+    let okChain = false;
+    try { okChain = mldsa.verify(enclaveKey, domainDigest(chainContract + "-identity", chain_payload), Buffer.from(chain_identity_signature || "", "base64")); } catch { okChain = false; }
+    if (!okChain) refuse(403, "The chain approval isn't the enrollment authority's", "invalid_identity_signature");
+    out.chain_reconciliation_signature = crypto.sign(null, domainDigest(chainContract, chain_payload), ra).toString("base64");
+    return out;
   }
 
   return { onQueued, linked, forgetScope, recoveryTarget, cosign, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
