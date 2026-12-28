@@ -111,7 +111,7 @@ export async function membershipEngine({ wasm } = {}) {
         if (!n) throw new Error("this secret's commitment is not that leaf");
         return get(r + 4, n);
       }),
-      /** A note spend secret's public spend point (zk/membership notes.rs). */
+      /** A person's spend point from their wire key: Poseidon2(W || 3) (zk/membership notes.rs). */
       notePoint: (secretHex) => run((x, put, get) => {
         const o = put(new Uint8Array(32));
         x.shy_note_point(put(fromHex(secretHex)), o);
@@ -131,19 +131,48 @@ export async function membershipEngine({ wasm } = {}) {
         if (x.shy_note_value(BigInt(amount), put(fromHex(blindHex)), o) !== 0) throw new Error("invalid amount");
         return toHex(get(o, 32));
       }),
+      /** A note's nullifier: Poseidon2(nk || tag), nk from the person's wire key (notes.rs v4). */
+      noteNullifier: (wireKeyHex, tagHex) => run((x, put, get) => {
+        if (!HEX32.test(wireKeyHex) || !HEX32.test(tagHex)) throw new Error("a wire key and a tag are 32 bytes of hex");
+        const o = put(new Uint8Array(32));
+        x.shy_note_nullifier(put(fromHex(wireKeyHex)), put(fromHex(tagHex)), o);
+        return toHex(get(o, 32));
+      }),
+      /** A note's leaf in the chain's note tree: Poseidon2(owner || value). */
+      noteLeaf: (ownerHex, valueHex) => run((x, put, get) => {
+        if (!HEX32.test(ownerHex) || !HEX32.test(valueHex)) throw new Error("an owner and a value are 32 bytes of hex");
+        const o = put(new Uint8Array(32));
+        if (x.shy_note_leaf(put(fromHex(ownerHex)), put(fromHex(valueHex)), o) !== 0) throw new Error("invalid note");
+        return toHex(get(o, 32));
+      }),
+      /** A device's registry leaf bound to its person's spend point: Poseidon2(d || 1 || 1 || P). */
+      deviceLeaf: (secretHex, pointHex) => run((x, put, get) => {
+        if (!HEX32.test(secretHex) || !HEX32.test(pointHex)) throw new Error("a device secret and a spend point are 32 bytes of hex");
+        const o = put(new Uint8Array(32));
+        if (x.shy_device_leaf(put(fromHex(secretHex)), put(fromHex(pointHex)), o) !== 0) throw new Error("invalid spend point");
+        return toHex(get(o, 32));
+      }),
       /**
-       * One transfer proof: the holder of every input consents to msg and the
-       * hidden values balance (inputs + mint = outputs + burn).
-       * inputs: [{secretHex, tagHex, amount, blindHex}] (0 to 8), outputs:
-       * [{amount, blindHex}] (1 to 8), mint and burn public amounts.
+       * One transfer proof (notes.rs v4): a device registered for the person
+       * (its leaf at registryIndex of registry) spends notes the person owns
+       * (each at index of notes, the chain's note tree), and the hidden values
+       * balance (inputs + mint = outputs + burn). spender: {wireKeyHex,
+       * deviceHex, registry, registryIndex, notes}; omit it for a mint.
+       * inputs: [{tagHex, amount, blindHex, index}] (0 to 8), outputs:
+       * [{amount, blindHex}] (1 to 8).
        */
-      proveTransfer: ({ inputs, outputs, mint = 0, burn = 0, msg }) => run((x, put, get) => {
+      proveTransfer: ({ spender, inputs, outputs, mint = 0, burn = 0, msg }) => run((x, put, get) => {
         if (inputs.length > 8 || !outputs?.length || outputs.length > 8) throw new Error("a transfer spends 0 to 8 notes into 1 to 8");
+        if (inputs.length && !spender) throw new Error("spending needs the spender");
+        const zero = "00".repeat(32);
+        const sp = spender || { wireKeyHex: zero, deviceHex: zero, registry: [], registryIndex: 0, notes: [] };
+        if (!HEX32.test(sp.wireKeyHex) || !HEX32.test(sp.deviceHex)) throw new Error("a wire key and a device secret are 32 bytes of hex");
         const u64 = (v) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(v), true); return b; };
-        const ins = new Uint8Array(104 * inputs.length);
+        const ins = new Uint8Array(76 * inputs.length);
         inputs.forEach((i, k) => {
-          if (!HEX32.test(i.secretHex) || !HEX32.test(i.tagHex) || !HEX32.test(i.blindHex)) throw new Error("a spend secret, a tag and a blind are 32 bytes of hex");
-          ins.set(fromHex(i.secretHex), 104 * k); ins.set(fromHex(i.tagHex), 104 * k + 32); ins.set(u64(i.amount), 104 * k + 64); ins.set(fromHex(i.blindHex), 104 * k + 72);
+          if (!HEX32.test(i.tagHex) || !HEX32.test(i.blindHex) || !Number.isInteger(i.index) || i.index < 0) throw new Error("a tag and a blind are 32 bytes of hex, and an index the note's place in the tree");
+          ins.set(fromHex(i.tagHex), 76 * k); ins.set(u64(i.amount), 76 * k + 32); ins.set(fromHex(i.blindHex), 76 * k + 40);
+          new DataView(ins.buffer).setUint32(76 * k + 72, i.index, true);
         });
         const outs = new Uint8Array(40 * outputs.length);
         outputs.forEach((o, k) => {
@@ -151,15 +180,17 @@ export async function membershipEngine({ wasm } = {}) {
           outs.set(u64(o.amount), 40 * k); outs.set(fromHex(o.blindHex), 40 * k + 8);
         });
         const seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
-        const r = x.shy_transfer_prove(put(ins), inputs.length, put(outs), outputs.length, BigInt(mint), BigInt(burn), put(msg), msg.length, put(seed));
+        const r = x.shy_transfer_prove(put(fromHex(sp.wireKeyHex)), put(fromHex(sp.deviceHex)), put(flat(sp.registry)), sp.registry.length, sp.registryIndex,
+          put(flat(sp.notes)), sp.notes.length, put(ins), inputs.length, put(outs), outputs.length, BigInt(mint), BigInt(burn), put(msg), msg.length, put(seed));
         const n = new DataView(x.memory.buffer).getUint32(r, true);
-        if (!n) throw new Error("these notes don't balance");
+        if (!n) throw new Error("no proof: a device not registered for this person, notes not theirs, or values that don't balance");
         return get(r + 4, n);
       }),
-      /** inputs: [{owner, value}] (hex), outputs: [value hex]. */
-      verifyTransfer: ({ proof, inputs, outputs, mint = 0, burn = 0, msg }) => run((x, put) => {
-        if (inputs.length > 8 || !outputs?.length || outputs.length > 8) return false;
-        return x.shy_transfer_verify(put(proof), proof.length, put(flat(inputs.map((i) => i.owner))), put(flat(inputs.map((i) => i.value))), inputs.length,
+      /** nullifiers: hex (none for a mint), notesRoot/registryRoot: hex, outputs: value hex. */
+      verifyTransfer: ({ proof, nullifiers = [], notesRoot, registryRoot, outputs, mint = 0, burn = 0, msg }) => run((x, put) => {
+        if (nullifiers.length > 8 || !outputs?.length || outputs.length > 8) return false;
+        const zero = "00".repeat(32);
+        return x.shy_transfer_verify(put(proof), proof.length, put(flat(nullifiers)), nullifiers.length, put(fromHex(notesRoot || zero)), put(fromHex(registryRoot || zero)),
           put(flat(outputs)), outputs.length, BigInt(mint), BigInt(burn), put(msg), msg.length) === 1;
       }),
       verify: ({ proof, root, tag, pollId, msg }) => run((x, put) => {
@@ -188,16 +219,19 @@ export const registrationMessage = (op, nonceHex, commitment) => `membership-${o
 /**
  * Builds a registration envelope {op: "register", data}. keypair/voterPubHex:
  * a key the enclave attested for registrationScope(commitment); enrollment:
- * its {identity_hash, idv_attestation_sig}.
+ * its {identity_hash, idv_attestation_sig}. pointHex: on a wire tenant, the
+ * person's spend point (notesClient.js wireKeys): the leaf registered is then
+ * the device's leaf bound to that person, deviceLeaf(secret, point), so the
+ * device can spend the person's notes and nothing else's.
  */
-export async function buildRegistration({ secretHex, keypair, voterPubHex, enrollment, beacon, engine }) {
+export async function buildRegistration({ secretHex, pointHex, keypair, voterPubHex, enrollment, beacon, engine }) {
   const op = "register";
   if (!HEX32.test(secretHex || "")) throw new Error("secretHex is 32 bytes of hex");
   if (!KEY_HEX.test(voterPubHex || "")) throw new Error("voterPubHex must be a 1952-byte ML-DSA-65 key in hex");
   const beaconHash = String(beacon?.hash || "").toLowerCase();
   if (!HEX32.test(beaconHash)) throw new Error("beacon {hash, height} is required");
   const e = engine || (await membershipEngine());
-  const commitment = await e.commitment(secretHex);
+  const commitment = pointHex ? await e.deviceLeaf(secretHex, pointHex) : await e.commitment(secretHex);
   const nonce = toHex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
   const sig = await keypair.sign(encoder.encode(registrationMessage(op, nonce, commitment)));
   return {
@@ -227,10 +261,10 @@ export async function proveMembership({ secretHex, registry, pollId, voterPubHex
   return { root, tag: await e.tag(secretHex, pollId), proof: toBase64(proof) };
 }
 
-/** Whether this secret's commitment is in the registry (a device checks its registration landed as sent). */
-export async function isRegistered({ secretHex, registry, engine }) {
+/** Whether this secret's leaf is in the registry (a device checks its registration landed as sent); pointHex as for buildRegistration. */
+export async function isRegistered({ secretHex, pointHex, registry, engine }) {
   const e = engine || (await membershipEngine());
-  return (registry?.leaves || []).includes(await e.commitment(secretHex));
+  return (registry?.leaves || []).includes(pointHex ? await e.deviceLeaf(secretHex, pointHex) : await e.commitment(secretHex));
 }
 
 /**

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 
-import { createReceiveKeys, notesMessage, findMyNotes, outputsHash } from "../clients/utilities/notesClient.js";
+import { wireKeys, notesMessage, findMyNotes, outputsHash } from "../clients/utilities/notesClient.js";
+import { membershipEngine } from "../clients/utilities/membership.js";
 import { mldsaKey } from "./_mldsa.mjs";
 
 const require = createRequire(import.meta.url);
@@ -36,7 +37,7 @@ function fakeLedger() {
   return { state, fetchImpl };
 }
 
-const address = (k) => ({ tenant: "oneway", kem_pub: k.kemPubHex, spend_pub: k.spendPubHex, spend_point: k.spendPointHex, holder: "aG9sZGVy", sig: "c2ln" });
+const address = (k) => ({ tenant: "oneway", kem_pub: k.kemPubHex, spend_point: k.spendPointHex, holder: "aG9sZGVy", sig: "c2ln" });
 
 test("openAsset and issuances are signed by the tenant authority over the open-scope message", async () => {
   const { state, fetchImpl } = fakeLedger();
@@ -55,7 +56,7 @@ test("openAsset and issuances are signed by the tenant authority over the open-s
 test("mint records the issuance, then queues a note only the holder can find", async () => {
   const { state, fetchImpl } = fakeLedger();
   const notes = createTenantNotes({ tenant: "oneway", chainId: "c1", authorityKey: seedPem, fetchImpl });
-  const holder = await createReceiveKeys();
+  const holder = await wireKeys(crypto.randomBytes(32).toString("hex"));
   const { issuance_id, note_ids } = await notes.mint({ assetId: "usdce", address: address(holder), amount: 100, reference: "0c".repeat(32) });
   assert.equal(state.txs[0].data.delta, 100);
   assert.equal(state.txs[0].data.reference, "0c".repeat(32));
@@ -69,7 +70,8 @@ test("mint records the issuance, then queues a note only the holder can find", a
   assert.ok(!("amount" in o) && !("blind" in o), "the envelope carries no amount");
   assert.equal(typeof env.data.proof, "string", "the issuer proves the hidden note holds the issuance");
   const published = { submission_id: note_ids[0], payload: { commitment: o.commitment, amount_ct: o.amount_ct, kem_ct: o.kem_ct }, owner_hash: o.owner_hash };
-  assert.deepEqual((await findMyNotes({ submissions: [published] }, holder)).map((m) => m.amount), [100]);
+  const tree = { leaves: [await (await membershipEngine()).noteLeaf(o.owner_hash, o.commitment)] };
+  assert.deepEqual((await findMyNotes({ submissions: [published] }, holder, { tree, nullifiers: [] })).map((m) => m.amount), [100]);
 });
 
 test("cosignBurn adds the authority's signature to a pending burn's payment (the proof shows the amount)", async () => {
@@ -77,8 +79,8 @@ test("cosignBurn adds the authority's signature to a pending burn's payment (the
   const notes = createTenantNotes({ tenant: "oneway", chainId: "c1", authorityKey: seedPem, fetchImpl });
   const { issuance_id } = await notes.redemption({ assetId: "usdce", amount: 30 });
   const pay = (burn = issuance_id, proof = "cHJvb2Y=") => ({ op: "pay", data: { scoping_id: "usdce", submission_nonce: "22".repeat(32), beacon_block_hash: "ab".repeat(32), beacon_block_height: 41,
-    inputs: [{ note_id: "01".repeat(32), tag: "aa".repeat(32), address: { tenant: "oneway", kem_pub: "k", spend_pub: "s", holder: "h", sig: "x" } }],
-    outputs: [{ commitment: "cc".repeat(32), amount_ct: "AAAAAAAAAAA=", kem_ct: "Y3Q=", owner_hash: "ff".repeat(32), address: { tenant: "oneway", kem_pub: "k", spend_pub: "s", holder: "h", sig: "x" } }],
+    nullifiers: ["01".repeat(32)], notes_root: "02".repeat(32), registry_root: "03".repeat(32),
+    outputs: [{ commitment: "cc".repeat(32), amount_ct: "AAAAAAAAAAA=", kem_ct: "Y3Q=", owner_hash: "ff".repeat(32), address: { tenant: "oneway", kem_pub: "k", spend_point: "s", holder: "h", sig: "x" } }],
     burn, ...(proof ? { proof } : {}) } });
   await assert.rejects(notes.cosignBurn(pay(issuance_id, null)), /Not a burning payment/);
   await assert.rejects(notes.cosignBurn(pay("0d".repeat(32))), /not pending/);

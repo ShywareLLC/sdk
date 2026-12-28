@@ -17,11 +17,14 @@
 //
 // core "notes" (wire notes, clients/utilities/notesClient.js): envelopes are
 // {op: "pay" | "mint", data} against one asset (scoping_id); records/:asset
-// answers the asset's notes, and issuances/:asset and assets are added.
-// Every address must be one the gate issued and every pay and mint must carry
-// its transfer proof (checked by the gate and the chain). A notes envelope
-// names no identity and no amount, and no RA links notes: a person's devices
-// share their receive keys instead (clients/utilities/deviceLink.js).
+// answers the asset's notes, and issuances/:asset, tree/:asset,
+// nullifiers/:asset, registry (the tenant's member registry) and assets are
+// added. Every output address must be one the gate issued and every pay and
+// mint must carry its transfer proof (checked by the gate and the chain). A
+// notes envelope names no identity, no amount and no note it spends (a pay
+// names nullifiers and roots), and no RA links notes. A person's devices
+// derive the same keys from the wire key's two halves (reconcilingAuthority.cjs
+// mountWireHalfRoute serves the RA's).
 //
 // core "cam" (video integrity, clients/utilities/shycam.js): envelopes are a
 // creator stream's registration {op: "submit", data} with payload
@@ -113,17 +116,17 @@ function envelopeSigned({ op, data }, scope, authorityKey, entry) {
 
 // Wire notes (the gate's notesPublication.cjs builds the same address id).
 // The transfer proof is the gate's and the chain's to verify (it needs the
-// input notes' owners and values); this only refuses what can't be admitted.
-const addressMessage = (a) => crypto.createHash("sha256").update(`shynotes-address-v2\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.spend_point}\0${a.holder}`).digest();
+// note tree and the registry); this only refuses what can't be admitted.
+const addressMessage = (a) => crypto.createHash("sha256").update(`shynotes-address-v4\0${a.tenant}\0${a.kem_pub}\0${a.spend_point}\0${a.holder}`).digest();
 
 function notesSigned(tenant, { op, data }, authorityKey) {
   try {
-    const inputs = op === "pay" ? data.inputs : [];
-    if (!Array.isArray(data.outputs) || !data.outputs.length || data.outputs.length > 8 || !Array.isArray(inputs) || inputs.length > 8) return false;
-    if (op === "pay" && !inputs.length) return false;
+    const nullifiers = op === "pay" ? data.nullifiers : [];
+    if (!Array.isArray(data.outputs) || !data.outputs.length || data.outputs.length > 8 || !Array.isArray(nullifiers) || nullifiers.length > 8) return false;
+    if (op === "pay" && (!nullifiers.length || nullifiers.some((n) => !HEX32.test(n || "")) || !HEX32.test(data.notes_root || "") || !HEX32.test(data.registry_root || ""))) return false;
+    if ("inputs" in data) return false; // a v4 pay names nullifiers, never the notes it spends
     if (data.outputs.some((o) => "amount" in o || "blind" in o)) return false; // an opening never leaves the payer
-    const addresses = [...inputs.map((i) => i?.address), ...data.outputs.map((o) => o?.address)];
-    if (addresses.some((a) => !a || a.tenant !== tenant || !mldsa.PUB_HEX.test(a.spend_pub || "") || !HEX32.test(a.spend_point || "") || !mldsa.verify(authorityKey, addressMessage(a), Buffer.from(String(a.sig || ""), "base64")))) return false;
+    if (data.outputs.some((a) => !a?.address || a.address.tenant !== tenant || !HEX32.test(a.address.spend_point || "") || !mldsa.verify(authorityKey, addressMessage(a.address), Buffer.from(String(a.address.sig || ""), "base64")))) return false;
     const proof = Buffer.from(String(data.proof || ""), "base64");
     return proof.length > 0 && proof.length <= 256 * 1024;
   } catch {
@@ -204,10 +207,14 @@ function mountTwoListRoutes(app, o) {
 
   if (core === "notes") {
     app.get(`${prefix}/assets`, (_req, res) => relay(res, `${root}/${tenant}/notes/query/assets`));
-    app.get(`${prefix}/issuances/:scopingId`, (req, res) => {
-      if (!served(req.params.scopingId)) return res.status(404).json({ error: "unknown scope" });
-      return relay(res, `${root}/${tenant}/notes/query/issuances/${encodeURIComponent(req.params.scopingId)}`);
-    });
+    for (const q of ["issuances", "tree", "nullifiers"]) {
+      app.get(`${prefix}/${q}/:scopingId`, (req, res) => {
+        if (!served(req.params.scopingId)) return res.status(404).json({ error: "unknown scope" });
+        return relay(res, `${root}/${tenant}/notes/query/${q}/${encodeURIComponent(req.params.scopingId)}`);
+      });
+    }
+    // The tenant's member registry: a payer's device proves under its current root.
+    app.get(`${prefix}/registry`, (_req, res) => relay(res, `${root}/${tenant}/members/query/registry`));
   }
 
   if (core === "cam") {

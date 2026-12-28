@@ -4,8 +4,9 @@
 // For people with several devices, not for lost ones: the device that has
 // the keys seals them to a key only the new device holds, through a relay
 // that can't open them, as a phone approves a browser (browserDelegation.js).
-// The link is permanent: both devices then hold the same keys. Wire notes use
-// it so every device has the same address and balance (notesLinkPayload).
+// The link is permanent: both devices then hold the same keys. Wire notes no
+// longer use it: every device derives the person's keys from the wire key's
+// two halves (notesClient.js fetchWireKey).
 //
 //   1. The new device makes an ML-KEM-768 key, posts it to the relay, and
 //      shows a QR code: "shyware-link:1:<link_id>:<commitment>", commitment =

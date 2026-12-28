@@ -20,6 +20,13 @@
 // shyware-two-list-reconcile-v1 and name the core. The RA reads live ids from
 // the ledger itself. It can't open scopes or write to the chain.
 //
+//   wireHalf        a wire tenant's half of a person's wire key (notes): the
+//                   enclave's signed ticket names the person by a pseudonym
+//                   only the enclave can derive and a one-time ML-KEM-768 key
+//                   of the device; the RA keeps one random half per pseudonym
+//                   (its store, not a key file) and seals it to that key.
+//                   The enclave holds the other half; neither alone has W.
+//
 // Pseudonymisation, not anonymisation: the linkage plus the public ledger give
 // identity_hash -> entry. Naming a person also needs the IDV enclave, which
 // the RA has no control over.
@@ -44,6 +51,10 @@ const CONTRACTS = {
 const TWO_LIST = { contract: "shyware-two-list-reconcile-v1", identity: "shyware-two-list-reconcile-identity-v1", records: "records", live: (r) => (r.submissions || []).map((s) => s.submission_id) };
 const contractOf = (core) => CONTRACTS[core] || TWO_LIST;
 const CHAIN_CONTRACT = "shyware-two-list-chain-reconcile-v1";
+// The enclave's wire ticket (idv-enclave notesPublication.cjs ticketMessage).
+const WIRE_TICKET = "shynotes-wire-ticket-v1";
+const WIRE_SEAL = "shynotes-wire-ra-seal-v1\0";
+const wireTicketMessage = (t) => crypto.createHash("sha256").update(WIRE_TICKET + "\0" + JSON.stringify([t.tenant, t.person, t.kem_pub, t.expires_at])).digest();
 const VOTE_CHAIN_CONTRACT = "shyvoting-chain-reconcile-v1";
 
 class ReconcileError extends Error {
@@ -179,7 +190,59 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     return out;
   }
 
-  return { onQueued, linked, forgetScope, recoveryTarget, cosign, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
+  let wireReady;
+  const ensureWire = () => (wireReady ||= db.query(`CREATE TABLE IF NOT EXISTS ${table}_wire (
+      tenant TEXT NOT NULL, person TEXT NOT NULL, half TEXT NOT NULL, created_at INT8 NOT NULL, PRIMARY KEY (tenant, person))`).catch((e) => { wireReady = undefined; throw e; }));
+
+  /**
+   * {ticket} -> {kem_ct, iv, ct}: this RA's half of the ticket's person's wire
+   * key, sealed to the ticket's one-time key (AES-256-GCM under
+   * sha256("shynotes-wire-ra-seal-v1\0" || ML-KEM-768 shared secret), aad
+   * "shynotes-wire-ra-half-v1\0<tenant>\0<person>"). Only the device that
+   * asked the enclave can open it. Needs the enclave key, not the RA's key.
+   */
+  async function wireHalf({ ticket } = {}) {
+    if (!enclaveKey) refuse(409, "This tenant has no wire keys", "no_wire_keys");
+    const t = ticket || {};
+    if (t.contract !== WIRE_TICKET || t.tenant !== tenant || !HEX32.test(t.person || "") || typeof t.kem_pub !== "string" || !/^[0-9a-f]{2368}$/.test(t.kem_pub)
+      || !Number.isSafeInteger(t.expires_at)) refuse(400, "Invalid wire ticket", "invalid_request");
+    if (t.expires_at < now() || t.expires_at > now() + 2 * FRESH_S) refuse(403, "The wire ticket has expired", "expired");
+    let ok = false;
+    try { ok = mldsa.verify(enclaveKey, wireTicketMessage(t), Buffer.from(String(t.sig || ""), "base64")); } catch { ok = false; }
+    if (!ok) refuse(403, "The wire ticket isn't the enclave's", "invalid_ticket");
+    await ensureWire();
+    await db.query(`INSERT INTO ${table}_wire (tenant, person, half, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+      [tenant, t.person, crypto.randomBytes(32).toString("hex"), now()]);
+    const { rows } = await db.query(`SELECT half FROM ${table}_wire WHERE tenant = $1 AND person = $2`, [tenant, t.person]);
+    if (!HEX32.test(rows[0]?.half || "")) refuse(503, "Wire keys are unavailable", "store_unavailable");
+    const { ml_kem768 } = await import("@noble/post-quantum/ml-kem.js");
+    const { cipherText, sharedSecret } = ml_kem768.encapsulate(Buffer.from(t.kem_pub, "hex"));
+    const key = crypto.createHash("sha256").update(Buffer.concat([Buffer.from(WIRE_SEAL), Buffer.from(sharedSecret)])).digest();
+    const iv = crypto.randomBytes(12);
+    const c = crypto.createCipheriv("aes-256-gcm", key, iv);
+    c.setAAD(Buffer.from(`shynotes-wire-ra-half-v1\0${tenant}\0${t.person}`));
+    const ct = Buffer.concat([c.update(Buffer.from(rows[0].half, "hex")), c.final(), c.getAuthTag()]);
+    return { kem_ct: Buffer.from(cipherText).toString("base64"), iv: iv.toString("base64"), ct: ct.toString("base64") };
+  }
+
+  return { onQueued, linked, forgetScope, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
+}
+
+/**
+ * POST <prefix>/wire-half {ticket}. No sign-in: the ticket is the enclave's
+ * and only its device can open the answer, and asking for an account here
+ * would hand the RA account -> pseudonym.
+ */
+function mountWireHalfRoute(app, { ra, prefix } = {}) {
+  if (!ra || typeof prefix !== "string") throw new Error("mountWireHalfRoute: ra and prefix are required");
+  app.post(`${prefix}/wire-half`, async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try { res.json(await ra.wireHalf(req.body || {})); } catch (e) {
+      if (e instanceof ReconcileError) return res.status(e.status).json({ error: e.message, code: e.code });
+      console.error(`reconciling authority: ${e.message}`);
+      res.status(503).json({ error: "Wire keys are unavailable" });
+    }
+  });
 }
 
 /** POST <prefix>/recovery/target and <prefix>/recovery/cosign. */
@@ -197,4 +260,4 @@ function mountRecoveryRoutes(app, { ra, prefix, middleware = [] } = {}) {
   app.post(`${prefix}/recovery/cosign`, ...middleware, handle((b) => ra.cosign(b)));
 }
 
-module.exports = { createReconcilingAuthority, mountRecoveryRoutes, recoveryTargetMessage, ReconcileError };
+module.exports = { createReconcilingAuthority, mountRecoveryRoutes, mountWireHalfRoute, wireTicketMessage, recoveryTargetMessage, ReconcileError };

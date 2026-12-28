@@ -4,7 +4,6 @@ import crypto from "node:crypto";
 import { createRequire } from "node:module";
 
 import { createDeviceLink, sendDeviceLink, parseLinkQr, sealLink, openLink, linkConfirmation } from "../clients/utilities/deviceLink.js";
-import { createReceiveKeys, notesLinkPayload, notesFromLink, findMyNotes, payTo } from "../clients/utilities/notesClient.js";
 
 const require = createRequire(import.meta.url);
 const { mountDeviceLinkRoutes } = require("../adapters/server/deviceLinkRoutes.cjs");
@@ -37,20 +36,16 @@ test("vectors: a fixed shared secret's confirmation", async () => {
   assert.equal(c, String(d.readUInt32BE(0) % 1_000_000).padStart(6, "0"));
 });
 
-test("a laptop gets the phone's notes keys: same address, same notes, nothing the relay can open", async () => {
+test("a laptop gets the phone's payload; nothing the relay can open", async () => {
   const { fetchFor } = relayApp({ accountOf: (req) => req.account });
-  const phone = await createReceiveKeys();
-  const address = { tenant: "oneway", kem_pub: phone.kemPubHex, spend_pub: phone.spendPubHex, spend_point: phone.spendPointHex, holder: "aG9sZGVy", sig: "c2ln" };
+  const payload = { kind: "example-v1", secret: "ab".repeat(32) };
   const laptop = await createDeviceLink({ base: "https://consumer/api/link", fetchImpl: fetchFor("acct-1") });
   assert.ok(parseLinkQr(laptop.qr));
   const waiting = laptop.wait({ intervalMs: 5 });
-  const sent = await sendDeviceLink({ base: "https://consumer/api/link", qr: laptop.qr, payload: notesLinkPayload("oneway", phone, address), fetchImpl: fetchFor("acct-1") });
+  const sent = await sendDeviceLink({ base: "https://consumer/api/link", qr: laptop.qr, payload, fetchImpl: fetchFor("acct-1") });
   const got = await waiting;
   assert.equal(got.confirmation, sent.confirmation, "both screens show the same code");
-  const { keys, address: a } = await notesFromLink(got.payload, "oneway");
-  assert.deepEqual(a, address);
-  const records = { submissions: [(({ output: o }) => ({ submission_id: "01".repeat(32), payload: { commitment: o.commitment, amount_ct: o.amount_ct, kem_ct: o.kem_ct }, owner_hash: o.owner_hash }))(await payTo(address, 12))] };
-  assert.deepEqual((await findMyNotes(records, keys)).map((m) => m.amount), [12], "the laptop reads the phone's notes");
+  assert.deepEqual(got.payload, payload);
   // Picked up once: the relay has forgotten it.
   await assert.rejects(sendDeviceLink({ base: "https://consumer/api/link", qr: laptop.qr, payload: {}, fetchImpl: fetchFor("acct-1") }), /No such link/);
 });
