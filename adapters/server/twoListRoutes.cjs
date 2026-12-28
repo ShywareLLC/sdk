@@ -18,11 +18,10 @@
 // core "notes" (wire notes, clients/utilities/notesClient.js): envelopes are
 // {op: "pay" | "mint", data} against one asset (scoping_id); records/:asset
 // answers the asset's notes, and issuances/:asset and assets are added.
-// Every address must be one the gate issued and every payment must carry its
-// spend proof (checked by the gate and the chain), or a recovery (op "recover",
-// the enclave's and the RA's approval) of a lost phone's notes. A notes envelope
-// names no identity: onQueued gets {core: "notes", op, scoping_id, data}, and the
-// RA links the outputs that pay addresses registered with it.
+// Every address must be one the gate issued and every pay and mint must carry
+// its transfer proof (checked by the gate and the chain). A notes envelope
+// names no identity and no amount, and no RA links notes: a person's devices
+// share their receive keys instead (clients/utilities/deviceLink.js).
 //
 // core "cam" (video integrity, clients/utilities/shycam.js): envelopes are a
 // creator stream's registration {op: "submit", data} with payload
@@ -113,26 +112,20 @@ function envelopeSigned({ op, data }, scope, authorityKey, entry) {
 }
 
 // Wire notes (the gate's notesPublication.cjs builds the same address id).
-// The spend proof is the gate's and the chain's to verify (it needs the
-// input notes' owners); this only refuses what can't be admitted.
+// The transfer proof is the gate's and the chain's to verify (it needs the
+// input notes' owners and values); this only refuses what can't be admitted.
 const addressMessage = (a) => crypto.createHash("sha256").update(`shynotes-address-v2\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.spend_point}\0${a.holder}`).digest();
 
 function notesSigned(tenant, { op, data }, authorityKey) {
   try {
     const inputs = op === "pay" ? data.inputs : [];
-    if (!Array.isArray(data.outputs) || data.outputs.length > 64 || !Array.isArray(inputs) || inputs.length > 8) return false;
-    if (op === "recover") {
-      // The gate and the chain check the approval's signatures; here only its shape.
-      const r = data.recovery_authorization;
-      if (!Array.isArray(data.inputs) || !data.inputs.length || data.inputs.length > 32 || !data.inputs.every((id) => HEX32.test(String(id))) || !data.outputs.length ||
-        !r || ["payload", "identity_signature", "reconciliation_signature", "chain_payload", "chain_identity_signature", "chain_reconciliation_signature"].some((k) => typeof r[k] !== "string" || r[k].length > 16384)) return false;
-    }
+    if (!Array.isArray(data.outputs) || !data.outputs.length || data.outputs.length > 8 || !Array.isArray(inputs) || inputs.length > 8) return false;
+    if (op === "pay" && !inputs.length) return false;
+    if (data.outputs.some((o) => "amount" in o || "blind" in o)) return false; // an opening never leaves the payer
     const addresses = [...inputs.map((i) => i?.address), ...data.outputs.map((o) => o?.address)];
     if (addresses.some((a) => !a || a.tenant !== tenant || !mldsa.PUB_HEX.test(a.spend_pub || "") || !HEX32.test(a.spend_point || "") || !mldsa.verify(authorityKey, addressMessage(a), Buffer.from(String(a.sig || ""), "base64")))) return false;
-    if (op === "mint") return true; // the gate checks the tenant authority's signature against the manifest
-    if (op === "recover") return true; // no spend proof: the enclave's approval and the RA's co-sign stand in for the lost key
     const proof = Buffer.from(String(data.proof || ""), "base64");
-    return inputs.length > 0 && proof.length > 0 && proof.length <= 256 * 1024;
+    return proof.length > 0 && proof.length <= 256 * 1024;
   } catch {
     return false;
   }
@@ -264,14 +257,11 @@ function mountTwoListRoutes(app, o) {
 
   async function submitNotes(req, res) {
     const { op, data } = req.body || {};
-    if (!["pay", "mint", "recover"].includes(op) || !data || typeof data !== "object") return res.status(400).json({ error: "the body must be {op: pay, mint or recover, data}" });
+    if (!["pay", "mint"].includes(op) || !data || typeof data !== "object") return res.status(400).json({ error: "the body must be {op: pay or mint, data}" });
     if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
     if (!HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
-    if (!notesSigned(tenant, { op, data }, authorityKey)) return res.status(403).json({ error: "an address the gate did not issue, or a payment without its spend proof" });
-    const { status } = await relay(res, `${root}/${tenant}/notes/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op, data }) });
-    if (status === 202 && typeof onQueued === "function") {
-      await Promise.resolve(onQueued({ core: "notes", op, scoping_id: data.scoping_id, data })).catch((err) => console.error(`notes linkage for ${tenant}: ${err.message}`));
-    }
+    if (!notesSigned(tenant, { op, data }, authorityKey)) return res.status(403).json({ error: "an address the gate did not issue, or a transfer without its proof" });
+    await relay(res, `${root}/${tenant}/notes/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op, data }) });
   }
 
   async function submitBallot(req, res) {

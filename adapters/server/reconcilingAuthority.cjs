@@ -1,7 +1,7 @@
 "use strict";
 
 // reconcilingAuthority.cjs -- a tenant's reconciling authority (RA), one
-// program for every core (voting, store, chat, mail, cam, notes).
+// program for every core (voting, store, chat, mail, cam).
 //
 // The RA keeps the off-chain linkage identity_hash -> submission ids (List 2
 // -> List 1), which the chain never holds, and does two things with it:
@@ -19,16 +19,6 @@
 // contract (shyvoting-reconcile-v1, byte-identical), every two-list core's are
 // shyware-two-list-reconcile-v1 and name the core. The RA reads live ids from
 // the ledger itself. It can't open scopes or write to the chain.
-//
-// Wire notes (core "notes"): a notes envelope names no identity, so the
-// linkage comes from receive addresses. A holder's device registers its
-// address with the enclave's enrollment signature for "<tenant>/notes/receive"
-// (registerAddress); every queued payment or mint then links each output that
-// pays a registered address to that identity (onQueued). After a lost phone,
-// recoveryTarget answers the identity's live note ids, and cosign signs a
-// recovery (shynotes-reconcile-v1) only if every input is in that linkage.
-// The RA so holds identity_hash -> notes (and their public amounts): the same
-// pseudonymous linkage the voting RA holds for ballots.
 //
 // Pseudonymisation, not anonymisation: the linkage plus the public ledger give
 // identity_hash -> entry. Naming a person also needs the IDV enclave, which
@@ -54,15 +44,6 @@ const CONTRACTS = {
 const TWO_LIST = { contract: "shyware-two-list-reconcile-v1", identity: "shyware-two-list-reconcile-identity-v1", records: "records", live: (r) => (r.submissions || []).map((s) => s.submission_id) };
 const contractOf = (core) => CONTRACTS[core] || TWO_LIST;
 const CHAIN_CONTRACT = "shyware-two-list-chain-reconcile-v1";
-const NOTES = { contract: "shynotes-reconcile-v1", identity: "shynotes-reconcile-v1-identity", chain: "shynotes-chain-recover-v1" };
-const ADDRESS_CORE = "notes-address";
-/** A receive address's id (the gate's notesPublication.cjs addressID). */
-const addressId = (a) => crypto.createHash("sha256").update(`shynotes-address-v2\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.spend_point}\0${a.holder}`).digest("hex");
-/** A transfer's i-th output id (core shynotes.NoteID). */
-function noteId(beaconHex, nonceHex, i) {
-  const n = Buffer.alloc(4); n.writeUInt32BE(i);
-  return crypto.createHash("sha256").update(Buffer.concat([Buffer.from(beaconHex, "hex"), Buffer.from(nonceHex, "hex"), n])).digest("hex");
-}
 const VOTE_CHAIN_CONTRACT = "shyvoting-chain-reconcile-v1";
 
 class ReconcileError extends Error {
@@ -74,7 +55,7 @@ const refuse = (status, message, code) => { throw new ReconcileError(status, mes
  * @param {object} o
  * @param {{query:function}} o.db        pg-compatible (CockroachDB)
  * @param {string} o.tenant
- * @param {string} o.core                "voting" | "store" | "chat" | "mail" | "cam" | "notes"
+ * @param {string} o.core                "voting" | "store" | "chat" | "mail" | "cam"
  * @param {*} [o.reconcileKey]           the RA's ML-DSA-65 key (seed hex, PEM or KeyObject); none: no recovery
  * @param {string} [o.enclavePubKeyHex]  the enrollment authority's ML-DSA-65 key; none: linkage only
  *                                       (a core whose entries can't be recovered, e.g. per-message chat)
@@ -106,45 +87,11 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
    * queued update the gate later refuses must not erase the live one); the
    * ledger says which is live before a co-sign.
    */
-  async function onQueued({ op, scoping_id, identity_hash, submission_id, data }) {
-    if (core === "notes") return linkNotes(data);
+  async function onQueued({ op, scoping_id, identity_hash, submission_id }) {
     if (op === "withdraw" || !HEX32.test(identity_hash || "") || !HEX32.test(submission_id || "")) return;
     await ensure();
     await db.query(`INSERT INTO ${table} (tenant, core, scoping_id, identity_hash, submission_id, queued_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
       [tenant, core, scoping_id, identity_hash, submission_id, now()]);
-  }
-
-  /** Notes: each output that pays a registered address joins that identity's linkage. */
-  async function linkNotes(data) {
-    if (!data || !HEX32.test(data.beacon_block_hash || "") || !HEX32.test(data.submission_nonce || "") || !Array.isArray(data.outputs)) return;
-    await ensure();
-    for (const [i, o] of data.outputs.entries()) {
-      if (!o?.address) continue;
-      const { rows } = await db.query(`SELECT identity_hash FROM ${table} WHERE tenant = $1 AND core = $2 AND scoping_id = 'receive' AND submission_id = $3`,
-        [tenant, ADDRESS_CORE, addressId(o.address)]);
-      for (const r of rows) {
-        await db.query(`INSERT INTO ${table} (tenant, core, scoping_id, identity_hash, submission_id, queued_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
-          [tenant, core, data.scoping_id, r.identity_hash, noteId(data.beacon_block_hash, data.submission_nonce, i), now()]);
-      }
-    }
-  }
-
-  /**
-   * Notes: {address, identity_hash, idv_attestation_sig} -> {address_id}. The
-   * enclave's enrollment of the address's spend key for "<tenant>/notes/receive"
-   * under identity_hash proves whose address it is.
-   */
-  async function registerAddress({ address, identity_hash: ih, idv_attestation_sig: att } = {}) {
-    if (core !== "notes" || !enclaveKey) refuse(404, "This core registers no addresses", "no_scope");
-    if (!address || address.tenant !== tenant || !mldsa.PUB_HEX.test(address.spend_pub || "") || !HEX32.test(ih || "")) refuse(400, "Invalid address registration", "invalid_request");
-    let ok = false;
-    try { ok = mldsa.verify(enclaveKey, enrollmentDigest(address.spend_pub, `${tenant}/notes/receive`, ih), att); } catch { ok = false; }
-    if (!ok) refuse(403, "This address isn't enrolled for this identity", "not_enrolled");
-    await ensure();
-    const id = addressId(address);
-    await db.query(`INSERT INTO ${table} (tenant, core, scoping_id, identity_hash, submission_id, queued_at) VALUES ($1, $2, 'receive', $3, $4, $5) ON CONFLICT DO NOTHING`,
-      [tenant, ADDRESS_CORE, ih, id, now()]);
-    return { address_id: id };
   }
 
   async function linked(scopingId, identityHash) {
@@ -184,20 +131,13 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     await needScope(scopingId);
     if (!HEX32.test(ih || "") || !mldsa.PUB_HEX.test(pub || "") || !Number.isSafeInteger(timestamp) || Math.abs(now() - timestamp) > FRESH_S) refuse(400, "Invalid or stale recovery request", "invalid_request");
     const scope = `${tenant}/${chainCore}/${scopingId}`;
-    // A notes holder's new key is enrolled for the receive scope, not the asset.
-    const enrolledScope = core === "notes" ? `${tenant}/notes/receive` : scope;
     let ok = false;
     try {
       ok = mldsa.verify(pub, recoveryTargetMessage(scope, ih, timestamp), Buffer.from(sig || "", "base64")) &&
-        mldsa.verify(enclaveKey, enrollmentDigest(pub, enrolledScope, ih, weight === undefined || weight === null ? undefined : weight), att);
+        mldsa.verify(enclaveKey, enrollmentDigest(pub, scope, ih, weight === undefined || weight === null ? undefined : weight), att);
     } catch { ok = false; }
     if (!ok) refuse(403, "Verify again first: this key isn't enrolled for this scope", "not_enrolled");
     const [live, ids] = await Promise.all([liveIds(scopingId), linked(scopingId, ih)]);
-    if (core === "notes") {
-      const notes = [...ids].filter((id) => live.has(id)).sort();
-      if (!notes.length) refuse(404, "No notes of yours to recover here", "no_ballot");
-      return { note_ids: notes };
-    }
     const mine = [...ids].filter((id) => live.has(id));
     if (mine.length !== 1) refuse(404, "No entry of yours to recover here", "no_ballot");
     return { old_submission_id: mine[0] };
@@ -206,7 +146,6 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   /** {payload, identity_signature} -> {reconciliation_signature}: only for an old id in this identity's linkage. */
   async function cosign({ payload, identity_signature, chain_payload, chain_identity_signature } = {}) {
     needRA();
-    if (core === "notes") return cosignNotes({ payload, identity_signature, chain_payload, chain_identity_signature });
     if (typeof payload !== "string" || payload.length > 16384) refuse(400, "Invalid recovery approval", "invalid_request");
     let ok = false;
     try { ok = mldsa.verify(enclaveKey, domainDigest(spec.identity, payload), Buffer.from(identity_signature || "", "base64")); } catch { ok = false; }
@@ -240,31 +179,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     return out;
   }
 
-  /** Notes: co-signs a recovery only if every input is in the approved identity's linkage. */
-  async function cosignNotes({ payload, identity_signature, chain_payload, chain_identity_signature }) {
-    if (typeof payload !== "string" || payload.length > 16384 || typeof chain_payload !== "string" || chain_payload.length > 16384) refuse(400, "Invalid recovery approval", "invalid_request");
-    let ok = false;
-    try {
-      ok = mldsa.verify(enclaveKey, domainDigest(NOTES.identity, payload), Buffer.from(identity_signature || "", "base64")) &&
-        mldsa.verify(enclaveKey, domainDigest(NOTES.chain + "-identity", chain_payload), Buffer.from(chain_identity_signature || "", "base64"));
-    } catch { ok = false; }
-    if (!ok) refuse(403, "The identity approval isn't the enrollment authority's", "invalid_identity_signature");
-    let m, c;
-    try { m = JSON.parse(Buffer.from(payload, "base64").toString("utf8")); c = JSON.parse(Buffer.from(chain_payload, "base64").toString("utf8")); }
-    catch { refuse(400, "Invalid recovery approval", "invalid_request"); }
-    if (m?.contract !== NOTES.contract || m.tenant !== tenant) refuse(403, "Not this core's recovery approval", "wrong_contract");
-    if (!Number.isSafeInteger(m.expires_at) || m.expires_at < now()) refuse(403, "The recovery approval has expired", "expired");
-    await needScope(m.scoping_id);
-    const want = { contract: NOTES.chain, scoping_id: m.scoping_id, submission_nonce: m.submission_nonce, beacon_block_hash: m.beacon_block_hash, inputs: m.inputs, outputs_hash: m.outputs_hash };
-    if (JSON.stringify(c) !== JSON.stringify(want)) refuse(403, "The chain approval isn't this change's", "wrong_contract");
-    if (!Array.isArray(m.inputs) || !m.inputs.length || m.inputs.length > 32 || !m.inputs.every((id) => HEX32.test(id))) refuse(400, "Invalid recovery approval", "invalid_request");
-    const mine = await linked(m.scoping_id, m.identity_hash);
-    if (m.inputs.some((id) => !mine.has(id))) refuse(403, "Those notes aren't this person's", "not_linked");
-    return { reconciliation_signature: crypto.sign(null, domainDigest(NOTES.contract, payload), ra).toString("base64"),
-      chain_reconciliation_signature: crypto.sign(null, domainDigest(NOTES.chain, chain_payload), ra).toString("base64") };
-  }
-
-  return { onQueued, linked, forgetScope, recoveryTarget, cosign, registerAddress, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
+  return { onQueued, linked, forgetScope, recoveryTarget, cosign, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
 }
 
 /** POST <prefix>/recovery/target and <prefix>/recovery/cosign. */
@@ -280,9 +195,6 @@ function mountRecoveryRoutes(app, { ra, prefix, middleware = [] } = {}) {
   };
   app.post(`${prefix}/recovery/target`, ...middleware, handle((b) => ra.recoveryTarget(b)));
   app.post(`${prefix}/recovery/cosign`, ...middleware, handle((b) => ra.cosign(b)));
-  // Notes: a holder's device registers its receive address (no sign-in: the
-  // enrollment signature proves it, and a session would tie an account to it).
-  if (ra.registerAddress) app.post(`${prefix}/recovery/address`, handle((b) => ra.registerAddress(b)));
 }
 
-module.exports = { createReconcilingAuthority, mountRecoveryRoutes, recoveryTargetMessage, ReconcileError, addressId, noteId };
+module.exports = { createReconcilingAuthority, mountRecoveryRoutes, recoveryTargetMessage, ReconcileError };

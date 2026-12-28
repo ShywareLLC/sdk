@@ -31,6 +31,8 @@ function toBase64(bytes) {
 
 /** Every registered commitment's weight (zk polls are unweighted). */
 export const MEMBERSHIP_WEIGHT = 1;
+/** The largest note amount the transfer circuit ranges over (2^48 - 1). */
+export const MAX_NOTE_AMOUNT = 2 ** 48 - 1;
 /**
  * The scope one registration is attested for: Thumbprint's chain without a
  * tenant, "<tenant>/membership/<commitment>" with one.
@@ -122,25 +124,43 @@ export async function membershipEngine({ wasm } = {}) {
         if (x.shy_note_owner(put(fromHex(pointHex)), put(fromHex(tagHex)), o) !== 0) throw new Error("invalid spend point");
         return toHex(get(o, 32));
       }),
-      /** One proof that the holder of every input consents to msg: [{secretHex, tagHex}], in input order. */
-      proveSpend: ({ inputs, msg }) => run((x, put, get) => {
-        if (!inputs?.length || inputs.length > 8) throw new Error("a payment spends 1 to 8 notes");
-        const secrets = new Uint8Array(32 * inputs.length);
-        const tags = new Uint8Array(32 * inputs.length);
+      /** A note's value commitment: Poseidon2(amount limbs, blind) (zk/membership notes.rs). */
+      noteValue: (amount, blindHex) => run((x, put, get) => {
+        if (!Number.isSafeInteger(amount) || amount < 0 || amount > MAX_NOTE_AMOUNT || !HEX32.test(blindHex)) throw new Error("an amount is 0 to 2^48-1 and a blind 32 bytes of hex");
+        const o = put(new Uint8Array(32));
+        if (x.shy_note_value(BigInt(amount), put(fromHex(blindHex)), o) !== 0) throw new Error("invalid amount");
+        return toHex(get(o, 32));
+      }),
+      /**
+       * One transfer proof: the holder of every input consents to msg and the
+       * hidden values balance (inputs + mint = outputs + burn).
+       * inputs: [{secretHex, tagHex, amount, blindHex}] (0 to 8), outputs:
+       * [{amount, blindHex}] (1 to 8), mint and burn public amounts.
+       */
+      proveTransfer: ({ inputs, outputs, mint = 0, burn = 0, msg }) => run((x, put, get) => {
+        if (inputs.length > 8 || !outputs?.length || outputs.length > 8) throw new Error("a transfer spends 0 to 8 notes into 1 to 8");
+        const u64 = (v) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(v), true); return b; };
+        const ins = new Uint8Array(104 * inputs.length);
         inputs.forEach((i, k) => {
-          if (!HEX32.test(i.secretHex) || !HEX32.test(i.tagHex)) throw new Error("a spend secret and a tag are 32 bytes of hex");
-          secrets.set(fromHex(i.secretHex), 32 * k);
-          tags.set(fromHex(i.tagHex), 32 * k);
+          if (!HEX32.test(i.secretHex) || !HEX32.test(i.tagHex) || !HEX32.test(i.blindHex)) throw new Error("a spend secret, a tag and a blind are 32 bytes of hex");
+          ins.set(fromHex(i.secretHex), 104 * k); ins.set(fromHex(i.tagHex), 104 * k + 32); ins.set(u64(i.amount), 104 * k + 64); ins.set(fromHex(i.blindHex), 104 * k + 72);
+        });
+        const outs = new Uint8Array(40 * outputs.length);
+        outputs.forEach((o, k) => {
+          if (!HEX32.test(o.blindHex)) throw new Error("a blind is 32 bytes of hex");
+          outs.set(u64(o.amount), 40 * k); outs.set(fromHex(o.blindHex), 40 * k + 8);
         });
         const seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
-        const r = x.shy_note_prove(put(secrets), put(tags), inputs.length, put(msg), msg.length, put(seed));
+        const r = x.shy_transfer_prove(put(ins), inputs.length, put(outs), outputs.length, BigInt(mint), BigInt(burn), put(msg), msg.length, put(seed));
         const n = new DataView(x.memory.buffer).getUint32(r, true);
-        if (!n) throw new Error("invalid spend");
+        if (!n) throw new Error("these notes don't balance");
         return get(r + 4, n);
       }),
-      verifySpend: ({ proof, owners, msg }) => run((x, put) => {
-        if (!owners?.length || owners.length > 8) return false;
-        return x.shy_note_verify(put(proof), proof.length, put(flat(owners)), owners.length, put(msg), msg.length) === 1;
+      /** inputs: [{owner, value}] (hex), outputs: [value hex]. */
+      verifyTransfer: ({ proof, inputs, outputs, mint = 0, burn = 0, msg }) => run((x, put) => {
+        if (inputs.length > 8 || !outputs?.length || outputs.length > 8) return false;
+        return x.shy_transfer_verify(put(proof), proof.length, put(flat(inputs.map((i) => i.owner))), put(flat(inputs.map((i) => i.value))), inputs.length,
+          put(flat(outputs)), outputs.length, BigInt(mint), BigInt(burn), put(msg), msg.length) === 1;
       }),
       verify: ({ proof, root, tag, pollId, msg }) => run((x, put) => {
         const poll = encoder.encode(pollId);

@@ -65,22 +65,24 @@ test("mint records the issuance, then queues a note only the holder can find", a
   assert.equal(env.op, "mint");
   assert.equal(env.data.issuance_id, issuance_id);
   assert.ok(mldsaKey.verify(authorityPub, await notesMessage("oneway", env), env.data.authority_sig));
-  const published = { submission_id: note_ids[0], payload: { amount: 100, kem_ct: env.data.outputs[0].kem_ct }, owner_hash: env.data.outputs[0].owner_hash };
-  assert.equal((await findMyNotes({ submissions: [published] }, holder)).length, 1);
+  const o = env.data.outputs[0];
+  assert.ok(!("amount" in o) && !("blind" in o), "the envelope carries no amount");
+  assert.equal(typeof env.data.proof, "string", "the issuer proves the hidden note holds the issuance");
+  const published = { submission_id: note_ids[0], payload: { commitment: o.commitment, amount_ct: o.amount_ct, kem_ct: o.kem_ct }, owner_hash: o.owner_hash };
+  assert.deepEqual((await findMyNotes({ submissions: [published] }, holder)).map((m) => m.amount), [100]);
 });
 
-test("cosignBurn adds the authority's signature only when the payment burns the issuance's amount", async () => {
+test("cosignBurn adds the authority's signature to a pending burn's payment (the proof shows the amount)", async () => {
   const { state, fetchImpl } = fakeLedger();
   const notes = createTenantNotes({ tenant: "oneway", chainId: "c1", authorityKey: seedPem, fetchImpl });
   const { issuance_id } = await notes.redemption({ assetId: "usdce", amount: 30 });
-  state.notes.push({ submission_id: "01".repeat(32), payload: { amount: 100, kem_ct: "x" }, owner_hash: "ee".repeat(32) });
-  const pay = (outAmount, burn = issuance_id) => ({ op: "pay", data: { scoping_id: "usdce", submission_nonce: "22".repeat(32), beacon_block_hash: "ab".repeat(32), beacon_block_height: 41,
+  const pay = (burn = issuance_id, proof = "cHJvb2Y=") => ({ op: "pay", data: { scoping_id: "usdce", submission_nonce: "22".repeat(32), beacon_block_hash: "ab".repeat(32), beacon_block_height: 41,
     inputs: [{ note_id: "01".repeat(32), tag: "aa".repeat(32), address: { tenant: "oneway", kem_pub: "k", spend_pub: "s", holder: "h", sig: "x" } }],
-    outputs: [{ amount: outAmount, kem_ct: "Y3Q=", owner_hash: "ff".repeat(32), address: { tenant: "oneway", kem_pub: "k", spend_pub: "s", holder: "h", sig: "x" } }],
-    burn, signatures: ["c2ln"] } });
-  await assert.rejects(notes.cosignBurn(pay(80)), /does not burn/);
-  await assert.rejects(notes.cosignBurn(pay(70, "0d".repeat(32))), /not pending/);
-  const out = await notes.cosignBurn(pay(70));
+    outputs: [{ commitment: "cc".repeat(32), amount_ct: "AAAAAAAAAAA=", kem_ct: "Y3Q=", owner_hash: "ff".repeat(32), address: { tenant: "oneway", kem_pub: "k", spend_pub: "s", holder: "h", sig: "x" } }],
+    burn, ...(proof ? { proof } : {}) } });
+  await assert.rejects(notes.cosignBurn(pay(issuance_id, null)), /Not a burning payment/);
+  await assert.rejects(notes.cosignBurn(pay("0d".repeat(32))), /not pending/);
+  const out = await notes.cosignBurn(pay());
   assert.equal(out.amount, 30);
   const queued = state.queued.at(-1);
   assert.ok(mldsaKey.verify(authorityPub, await notesMessage("oneway", queued), queued.data.authority_sig));
