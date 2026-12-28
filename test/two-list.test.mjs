@@ -81,7 +81,7 @@ function fakeApp() {
   return { routes, get: (p, ...h) => (routes["GET " + p] = h), post: (p, ...h) => (routes["POST " + p] = h) };
 }
 async function call(handlers, req) {
-  const res = { code: 200, body: null, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; } };
+  const res = { code: 200, body: null, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; }, set() { return this; } };
   for (const h of handlers) {
     let next = false;
     await h(req, res, () => { next = true; });
@@ -214,4 +214,65 @@ test("the registry routes forward only a tx 17 suspension to the ledger API, unc
   assert.equal(res.code, 200);
   assert.equal(calls[0].url, "http://127.0.0.1:8095/v1/oneway-wiki/members/tx");
   assert.deepEqual(calls[0].body, tx);
+});
+
+test("cover traffic: a dummy and a checked envelope pass on as the dispatch's exact bytes; refusals are padded too", async () => {
+  const { DISPATCH_BYTES } = require("../adapters/server/twoListRoutes.cjs");
+  const { encodeDispatch } = await import("../adapters/ledger/coverTraffic.js");
+  const secret = "L".repeat(48);
+  const pad = (o) => { const j = JSON.stringify(o); return Buffer.concat([Buffer.from(j), Buffer.alloc(DISPATCH_BYTES - Buffer.byteLength(j), " ")]); };
+  const calls = [], linked = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, headers: init.headers || {}, body: init.body });
+    if (url.endsWith("/presence")) return { ok: true, status: 200, json: async () => ({ location_assessed: true, recovery_location_allowed: true, presence_challenge: "p1.9.ab", restricted_regions: ["IR"] }) };
+    const inner = JSON.parse(Buffer.from(init.body).toString());
+    const reply = pad({ location_assessed: true, presence_challenge: "p1.9.ab", restricted_regions: ["IR"], status: inner.kind === "dummy" ? 200 : 202, body: inner.kind === "dummy" ? { discarded: true } : { submission_id: "x" } });
+    return { status: 200, arrayBuffer: async () => reply };
+  };
+  const app = fakeApp();
+  mountTwoListRoutes(app, { tenant: "keybox", authorityPubKeyHex, scopes: ["vault-1"], fetchImpl, locationProof: secret, onQueued: (l) => linked.push(l) });
+  assert.throws(() => mountTwoListRoutes(fakeApp(), { tenant: "keybox", authorityPubKeyHex, locationProof: "short" }), /locationProof/);
+  const send = async (raw, ip = "172.64.1.1") => {
+    const res = { code: 200, sent: null, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; }, set() { return this; }, send(b) { this.sent = b; return this; } };
+    await app.routes["POST /api/ledger/dispatch"][0]({ body: raw, ip, get: (h) => (h === "cf-ipcountry" ? "DE" : undefined), headers: {} }, res);
+    return res;
+  };
+  const decode = (res) => { assert.equal(res.sent.length, DISPATCH_BYTES); return JSON.parse(res.sent.toString()); };
+
+  // A dummy: forwarded unchanged, with the country Cloudflare saw.
+  const dummy = Buffer.from(encodeDispatch("dummy", { tx: "" }));
+  const d = await send(dummy);
+  assert.equal(decode(d).status, 200);
+  assert.ok(Buffer.from(calls[0].body).equals(dummy));
+  assert.equal(calls[0].url, "http://127.0.0.1:8095/v1/keybox/dispatch");
+  assert.deepEqual([calls[0].headers["X-Shyware-Country"], calls[0].headers["X-Shyware-Location-Proof"]], ["DE", secret]);
+
+  // A real envelope: checked as /submit is, then the same bytes go on; linkage recorded.
+  const { keypair, devicePubHex } = await createDeviceKey();
+  const { envelope, submissionId: id } = await buildEnvelope({ op: "submit", scope, keypair, devicePubHex, enrollment: enrolled(devicePubHex), beacon, payload: { a: 1 } });
+  const real = Buffer.from(encodeDispatch("store", envelope, ["store"]));
+  const r = await send(real, "10.0.0.1"); // not through Cloudflare: no country passed on
+  assert.equal(decode(r).status, 202);
+  assert.ok(Buffer.from(calls[1].body).equals(real));
+  assert.equal(calls[1].headers["X-Shyware-Country"], undefined);
+  assert.deepEqual(linked, [{ op: "submit", scoping_id: "vault-1", identity_hash: enrollment.identity_hash, old_submission_id: null, submission_id: id }]);
+
+  // Refused here: padded, with the ledger API's presence fields, and nothing dispatched.
+  const unenrolled = await buildEnvelope({ op: "submit", scope, keypair, devicePubHex, enrollment, beacon, payload: { a: 1 } });
+  const before = calls.filter((c) => c.url.endsWith("/dispatch")).length;
+  const refused = decode(await send(Buffer.from(encodeDispatch("store", unenrolled.envelope, ["store"]))));
+  assert.deepEqual([refused.status, refused.presence_challenge], [403, "p1.9.ab"]);
+  assert.equal(decode(await send(Buffer.from(encodeDispatch("notes", envelope, ["notes"])))).status, 400);
+  assert.equal(calls.filter((c) => c.url.endsWith("/dispatch")).length, before);
+  assert.equal(linked.length, 1);
+
+  // A JSON parser that already consumed the body can't give the exact bytes.
+  const res = { code: 200, status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; }, set() { return this; } };
+  await app.routes["POST /api/ledger/dispatch"][0]({ body: { version: 1 }, _body: true, get: () => undefined }, res);
+  assert.equal(res.code, 415);
+
+  const p = await call(app.routes["GET /api/ledger/presence"], { ip: "172.64.1.1", get: (h) => (h === "cf-ipcountry" ? "DE" : undefined), params: {} });
+  assert.equal(calls.at(-1).url, "http://127.0.0.1:8095/v1/keybox/presence");
+  assert.equal(calls.at(-1).headers["X-Shyware-Location-Proof"], secret);
+  assert.equal(p.code, 200);
 });

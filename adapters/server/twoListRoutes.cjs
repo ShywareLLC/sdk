@@ -33,6 +33,19 @@
 // stream and segments read the ledger. A registration's identity hash is over
 // a fresh stream nonce, so onQueued gets one linkage entry per stream.
 //
+// Every core also gets, from the ledger API's per-tenant guard (core api/guard,
+// the same checks Thumbprint's relay makes):
+//   GET  <prefix>/presence           the request's assessed location and a
+//                                    presence challenge for the device's verdict
+//   POST <prefix>/dispatch           fixed-size cover traffic (DISPATCH_BYTES,
+//                                    sent as application/octet-stream): kind
+//                                    "dummy" is discarded by the ledger API,
+//                                    kind <core> is checked here exactly as
+//                                    /submit is, then the same bytes go on
+// The country is the one Cloudflare saw, passed on with o.locationProof (the
+// secret shyware-api --location-secret-file holds) only when the request came
+// through Cloudflare. Without locationProof nothing is assessed.
+//
 // The tenant is fixed here, never taken from the request. The server never
 // signs for the device and never writes to the chain itself: the ledger API
 // (shyware-api, localhost) accepts store writes only through the gate.
@@ -41,6 +54,10 @@
 
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
+const { cloudflare } = require("./ohttpGateway.cjs");
+
+/** core guard.DispatchBytes: every dispatch and its reply are exactly this long. */
+const DISPATCH_BYTES = 131072;
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const SCOPE = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -151,10 +168,12 @@ function submissionId(beaconHex, nonceHex) {
  * @param {function[]}[o.middleware]   e.g. [requireAuth] in front of submit
  * @param {string}   o.authorityPubKeyHex the admission gate's ML-DSA-65 key (hex): envelopes
  *                                   it did not enroll, or not signed by their device, are refused
+ * @param {string}  [o.locationProof]  the location secret shared with the ledger API (>= 32 bytes)
  * @param {function}[o.fetchImpl]
  */
 function mountTwoListRoutes(app, o) {
-  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], fetchImpl = globalThis.fetch } = o || {};
+  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], locationProof, fetchImpl = globalThis.fetch } = o || {};
+  if (locationProof !== undefined && String(locationProof).length < 32) throw new Error("mountTwoListRoutes: locationProof must be at least 32 bytes");
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountTwoListRoutes: tenant is required");
   if (!mldsa.PUB_HEX.test(authorityPubKeyHex || "")) throw new Error("mountTwoListRoutes: authorityPubKeyHex (ML-DSA-65, hex) is required");
   if (!["store", "chat", "voting", "notes", "cam", "membership"].includes(core)) throw new Error("mountTwoListRoutes: core must be store, chat, voting, notes, cam or membership");
@@ -162,7 +181,17 @@ function mountTwoListRoutes(app, o) {
   const root = apiBase.replace(/\/$/, "") + "/v1";
   const served = (id) => SCOPE.test(id || "") && (!scopes || (typeof scopes === "function" ? scopes(id) : scopes.includes(id)));
 
+  // The country Cloudflare saw, proved to the ledger API, only when this
+  // request really came through Cloudflare.
+  const located = (req) => {
+    const country = typeof req.get === "function" ? req.get("cf-ipcountry") : "";
+    return locationProof && country && cloudflare(req.ip) ? { "X-Shyware-Country": String(country), "X-Shyware-Location-Proof": String(locationProof) } : {};
+  };
+
   async function relay(res, url, init) {
+    // Inside a dispatch (below): the checks above it have passed, so the
+    // dispatch's own bytes go to the ledger API's dispatch, not a re-encoded body.
+    if (res.dispatch) return res.dispatch.send();
     try {
       const r = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(15000) });
       const body = await r.json().catch(() => ({}));
@@ -175,6 +204,66 @@ function mountTwoListRoutes(app, o) {
   }
 
   app.get(`${prefix}/beacon`, (_req, res) => relay(res, `${root}/beacon`));
+
+  app.get(`${prefix}/presence`, (req, res) => {
+    res.set("Cache-Control", "no-store");
+    return relay(res, `${root}/${tenant}/presence`, { headers: located(req) });
+  });
+
+  // Cover traffic. A dummy goes straight on (the ledger API discards it); a
+  // real kind runs this core's /submit handler on the inner body, whose relay
+  // then sends the dispatch's exact bytes, so an attestation over the whole
+  // dispatch still covers it. Every reply is DISPATCH_BYTES long.
+  app.post(`${prefix}/dispatch`, ...middleware, async (req, res) => {
+    const raw = await readRaw(req);
+    const forward = async () => {
+      try {
+        const r = await fetchImpl(`${root}/${tenant}/dispatch`, { method: "POST", headers: { "Content-Type": "application/octet-stream", ...located(req) }, body: raw, signal: AbortSignal.timeout(30000) });
+        const text = Buffer.from(await r.arrayBuffer());
+        if (r.status !== 200 || text.length !== DISPATCH_BYTES) throw new Error("bad dispatch reply");
+        return text;
+      } catch {
+        return null;
+      }
+    };
+    const padded = async (status, body) => {
+      let frame = {};
+      try {
+        const r = await fetchImpl(`${root}/${tenant}/presence`, { headers: located(req), signal: AbortSignal.timeout(15000) });
+        if (r.ok) frame = await r.json();
+      } catch { /* not assessed */ }
+      const json = JSON.stringify({ location_assessed: Boolean(frame.location_assessed), recovery_location_allowed: Boolean(frame.recovery_location_allowed),
+        presence_challenge: String(frame.presence_challenge || ""), restricted_regions: Array.isArray(frame.restricted_regions) ? frame.restricted_regions : [], status, body });
+      return Buffer.concat([Buffer.from(json), Buffer.alloc(DISPATCH_BYTES - Buffer.byteLength(json), " ")]);
+    };
+    const reply = (bytes) => res.status(200).set({ "Content-Type": "application/json", "Cache-Control": "no-store" }).send(bytes);
+    if (raw === null) return res.status(415).json({ error: "send a dispatch as application/octet-stream, before any JSON body parser" });
+    let envelope = null;
+    try { envelope = JSON.parse(raw.toString("utf8")); } catch { envelope = null; }
+    if (raw.length !== DISPATCH_BYTES || !envelope || envelope.kind === "dummy" || envelope.version !== 1) {
+      const out = await forward(); // the ledger API refuses or discards it, padded
+      return out ? reply(out) : reply(await padded(503, { error: "ledger unavailable" }));
+    }
+    if (envelope.kind !== core) return reply(await padded(400, { error: "invalid dispatch kind" }));
+    let status = 200, body = {}, sent = null;
+    const inner = { body: envelope.body, get: (h) => req.get(h), ip: req.ip, headers: req.headers };
+    const capture = {
+      dispatch: {
+        send: async () => {
+          sent = await forward();
+          if (!sent) return { status: 503 };
+          try { ({ status, body } = JSON.parse(sent.toString("utf8"))); } catch { status = 502; }
+          return { status, body };
+        },
+      },
+      status(code) { status = code; return this; },
+      json(b) { body = b; return this; },
+      set() { return this; },
+    };
+    await submitHandler(inner, capture);
+    if (sent) return reply(sent);
+    return reply(await padded(status, body));
+  });
 
   if (core === "membership") {
     // The member registry zk polls prove membership in: every leaf, so a
@@ -191,25 +280,28 @@ function mountTwoListRoutes(app, o) {
         tx.data.commitments.some((c) => !HEX32.test(c || ""))) return res.status(400).json({ error: "a suspension is the enclave-signed registry tx 17" });
       return relay(res, `${root}/${tenant}/members/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tx) });
     });
-    app.post(`${prefix}/submit`, ...middleware, async (req, res) => {
-      const { op, data } = req.body || {};
-      if (op !== "register" || !data || typeof data !== "object" || data.scoping_id !== "registry") return res.status(400).json({ error: "a registration is {op: register, data} for scoping_id registry" });
-      if (!HEX32.test(data.identity_hash || "") || !HEX32.test(data.commitment || "") || !HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
-      let ok = false;
-      try {
-        ok = mldsa.verify(authorityKey, enrollmentDigest(data.voter_pub_key, `${tenant}/membership/${data.commitment}`, data.identity_hash), data.idv_attestation_sig) &&
-          mldsa.verify(data.voter_pub_key, `membership-${op}:${data.submission_nonce}:${data.commitment}`, Buffer.from(String(data.voter_sig || ""), "base64"));
-      } catch { ok = false; }
-      if (!ok) return res.status(403).json({ error: "registration not enrolled or not signed by its device" });
-      const body = { op, data: { ...data } };
-      const { status } = await relay(res, `${root}/${tenant}/membership/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      if (status === 202 && typeof onQueued === "function") {
-        await Promise.resolve(onQueued({ op, scoping_id: "registry", identity_hash: data.identity_hash, old_submission_id: null, submission_id: data.commitment }))
-          .catch((err) => console.error(`membership linkage for ${tenant}: ${err.message}`));
-      }
-    });
-    return;
+    app.post(`${prefix}/submit`, ...middleware, (req, res) => submitHandler(req, res));
   }
+
+  async function submitRegistration(req, res) {
+    const { op, data } = req.body || {};
+    if (op !== "register" || !data || typeof data !== "object" || data.scoping_id !== "registry") return res.status(400).json({ error: "a registration is {op: register, data} for scoping_id registry" });
+    if (!HEX32.test(data.identity_hash || "") || !HEX32.test(data.commitment || "") || !HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
+    let ok = false;
+    try {
+      ok = mldsa.verify(authorityKey, enrollmentDigest(data.voter_pub_key, `${tenant}/membership/${data.commitment}`, data.identity_hash), data.idv_attestation_sig) &&
+        mldsa.verify(data.voter_pub_key, `membership-${op}:${data.submission_nonce}:${data.commitment}`, Buffer.from(String(data.voter_sig || ""), "base64"));
+    } catch { ok = false; }
+    if (!ok) return res.status(403).json({ error: "registration not enrolled or not signed by its device" });
+    const body = { op, data: { ...data } };
+    const { status } = await relay(res, `${root}/${tenant}/membership/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (status === 202 && typeof onQueued === "function") {
+      await Promise.resolve(onQueued({ op, scoping_id: "registry", identity_hash: data.identity_hash, old_submission_id: null, submission_id: data.commitment }))
+        .catch((err) => console.error(`membership linkage for ${tenant}: ${err.message}`));
+    }
+  }
+
+  if (core === "membership") return;
 
   app.get(`${prefix}/records/:scopingId`, (req, res) => {
     if (!served(req.params.scopingId)) return res.status(404).json({ error: "unknown scope" });
@@ -254,7 +346,10 @@ function mountTwoListRoutes(app, o) {
     });
   }
 
-  app.post(`${prefix}/submit`, ...middleware, async (req, res) => {
+  if (core !== "membership") app.post(`${prefix}/submit`, ...middleware, (req, res) => submitHandler(req, res));
+
+  async function submitHandler(req, res) {
+    if (core === "membership") return submitRegistration(req, res);
     if (core === "voting") return submitBallot(req, res);
     if (core === "notes") return submitNotes(req, res);
     const { op, data } = req.body || {};
@@ -271,7 +366,7 @@ function mountTwoListRoutes(app, o) {
         submission_id: submissionId(data.beacon_block_hash, data.submission_nonce),
       })).catch((err) => console.error(`two-list linkage for ${tenant}: ${err.message}`));
     }
-  });
+  }
 
   async function submitNotes(req, res) {
     const { op, data } = req.body || {};
@@ -306,4 +401,18 @@ function mountTwoListRoutes(app, o) {
   }
 }
 
-module.exports = { mountTwoListRoutes, submissionId, ballotMessage, enrollmentDigest };
+// The dispatch's exact bytes (an attestation may cover them), or null when a
+// JSON body parser already consumed the stream.
+function readRaw(req) {
+  if (Buffer.isBuffer(req.body)) return Promise.resolve(req.body);
+  if (req._body || req.readableEnded) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => { size += c.length; if (size <= DISPATCH_BYTES + 1) chunks.push(c); });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", () => resolve(Buffer.alloc(0)));
+  });
+}
+
+module.exports = { mountTwoListRoutes, submissionId, ballotMessage, enrollmentDigest, DISPATCH_BYTES };
