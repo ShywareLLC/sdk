@@ -64,18 +64,20 @@ test("a lost phone's notes: registered addresses, the RA's target and co-sign, t
   await assert.rejects(ra.registerAddress({ address: lost.address, identity_hash: bob, idv_attestation_sig: lost.enrollment.idv_attestation_sig }), /isn't enrolled/);
   assert.deepEqual(await ra.registerAddress({ address: lost.address, ...lost.enrollment }), { address_id: addressId(lost.address) });
   await ra.registerAddress({ address: other.address, ...other.enrollment });
+  await ra.registerAddress({ address: fresh.address, ...fresh.enrollment }); // the new phone registers its own too
 
-  // A mint: alice 60 + 40 and bob 25, linked as it is queued.
+  // A mint: alice 60 + 40 on the lost phone, bob 25, and 5 already on alice's new phone; linked as it is queued.
   const authority = crypto.generateKeyPairSync("ml-dsa-65");
-  const outs = [await payTo(lost.address, 60), await payTo(lost.address, 40), await payTo(other.address, 25)];
-  const issuance = { issuance_id: sha("mint"), asset_id: ASSET, delta: 125, applied: false, mint_outputs: N.outputsHash(outs) };
+  const outs = [await payTo(lost.address, 60), await payTo(lost.address, 40), await payTo(other.address, 25), await payTo(fresh.address, 5)];
+  const issuance = { issuance_id: sha("mint"), asset_id: ASSET, delta: 130, applied: false, mint_outputs: N.outputsHash(outs) };
   const mint = { op: "mint", data: { scoping_id: ASSET, submission_nonce: sha("n1"), beacon_block_hash: BEACON, beacon_block_height: 9, issuance_id: issuance.issuance_id, outputs: outs } };
   mint.data.authority_sig = crypto.sign(null, N.notesMessage("mint", { tenant: TENANT, asset_id: ASSET, nonce: mint.data.submission_nonce, beacon_block_hash: BEACON,
     issuance_id: issuance.issuance_id, input_ids: [], outputs: outs }), authority.privateKey).toString("base64");
   release = N.buildNotesRelease({ tenant: TENANT, asset_id: ASSET, snapshot: snapshot(), issuances: [issuance], envelopes: [mint], authorityKeys: [hex(authority)], beacons: { 9: BEACON } }, ctx);
   await ra.onQueued({ core: "notes", op: "mint", scoping_id: ASSET, data: mint.data });
   const aliceNotes = (await Promise.all([0, 1].map((i) => noteId(BEACON, mint.data.submission_nonce, i)))).sort();
-  assert.deepEqual([...(await ra.linked(ASSET, alice))].sort(), aliceNotes);
+  const freshNote = await noteId(BEACON, mint.data.submission_nonce, 3);
+  assert.deepEqual([...(await ra.linked(ASSET, alice))].sort(), [...aliceNotes, freshNote].sort());
 
   // The new phone recovers, through the client, against these services.
   const gate = async (body) => {
@@ -98,12 +100,12 @@ test("a lost phone's notes: registered addresses, the RA's target and co-sign, t
   const out = await recoverNotes({ client, gateBase: "https://gate", ledger: "community", tenant: TENANT, assetId: ASSET, device,
     keys: fresh.keys, address: fresh.address, enrollment: fresh.enrollment, fetchImpl: enclaveFetch });
   assert.equal(out.amount, 100);
-  assert.deepEqual(out.inputs, aliceNotes);
+  assert.deepEqual(out.inputs, aliceNotes, "the new phone's own note stays where it is");
   assert.equal(submitted.op, "recover");
 
   const moved = N.buildNotesRelease({ tenant: TENANT, asset_id: ASSET, snapshot: snapshot(), issuances: [], envelopes: [submitted],
     authorityKeys: [hex(authority)], beacons: { 9: BEACON }, reconcileKey: raKey.publicKey }, ctx);
-  assert.equal(moved.submissions.length, 2);
+  assert.equal(moved.submissions.length, 3);
   assert.equal(moved.transfers[0].op, "recover");
   assert.ok(!JSON.stringify(moved).includes(alice), "no identity on the ledger");
 

@@ -388,7 +388,9 @@ export async function recoverNotes({ client, gateBase, ledger, tenant, assetId, 
   }
   const { records } = await client.records(assetId);
   const live = new Map((records?.submissions || []).map((n) => [n.submission_id, n]));
-  const inputs = (target.note_ids || []).filter((id) => live.has(id)).slice(0, 32);
+  // Notes this phone already holds stay where they are (a person's other phones aren't lost).
+  const held = new Set((await findMyNotes(records, keys)).map((m) => m.note.submission_id));
+  const inputs = (target.note_ids || []).filter((id) => live.has(id) && !held.has(id)).slice(0, 32);
   if (!inputs.length) return null;
   const amount = inputs.reduce((t, id) => t + live.get(id).payload.amount, 0);
   if (!Number.isSafeInteger(amount) || amount < 1) throw new Error("only a public asset's notes can be recovered");
