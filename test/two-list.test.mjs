@@ -199,3 +199,19 @@ test("a device-secret enrollment carries the sign-in ID token only when given", 
   assert.equal(sent[0].id_token, "a.b.c");
   assert.equal("id_token" in sent[1], false);
 });
+
+test("the registry routes forward only a tx 17 suspension to the ledger API, unchanged", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => { calls.push({ url, body: init.body && JSON.parse(init.body) }); return { status: 200, json: async () => ({ ok: true, height: "68" }) }; };
+  const app = fakeApp();
+  mountTwoListRoutes(app, { tenant: "oneway-wiki", core: "membership", prefix: "/api/members", authorityPubKeyHex, fetchImpl });
+  const tx = { type: 17, data: { tenant: "oneway-wiki", commitments: ["ab".repeat(32)] }, signature: "c2ln" };
+  for (const bad of [{ ...tx, type: 16 }, { type: 17, data: { commitments: [] } }, { type: 17, data: { commitments: ["xyz"] } }]) {
+    assert.equal((await call(app.routes["POST /api/members/suspend"], { body: bad, params: {} })).code, 400);
+  }
+  assert.equal(calls.length, 0);
+  const res = await call(app.routes["POST /api/members/suspend"], { body: tx, params: {} });
+  assert.equal(res.code, 200);
+  assert.equal(calls[0].url, "http://127.0.0.1:8095/v1/oneway-wiki/members/tx");
+  assert.deepEqual(calls[0].body, tx);
+});

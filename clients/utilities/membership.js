@@ -279,10 +279,13 @@ export async function isRegistered({ secretHex, pointHex, registry, engine }) {
  *
  * enclave(path, body) -> Response: how this app reaches the enclave (its OHTTP
  * client or its relay). The enclave answers the signed tx, posted as is to
- * the ledger API's /v1/<tenant>/members/tx. Registering a device again
- * resumes it. Returns {suspended, height}.
+ * txUrl (a consumer server's twoListRoutes core membership POST
+ * <prefix>/suspend, which forwards it) or else the ledger API's
+ * /v1/<tenant>/members/tx. Nothing earlier changes: past payments, notes and
+ * releases stay; the devices just can't prove under a later root. Registering
+ * a device again (a new leaf) resumes it. Returns {suspended, height}.
  */
-export async function suspendDevices({ enclave, apiBase, ledger, tenant, suspend, keep, proof = {}, fetchImpl = globalThis.fetch }) {
+export async function suspendDevices({ enclave, apiBase, txUrl, ledger, tenant, suspend, keep, proof = {}, fetchImpl = globalThis.fetch }) {
   if ((suspend === undefined) === (keep === undefined)) throw new Error("name the devices to suspend, or the ones to keep");
   const list = suspend ?? keep;
   if (!Array.isArray(list) || list.some((c) => !HEX32.test(c || "")) || (suspend !== undefined && !list.length)) throw new Error("commitments are 32 bytes of hex");
@@ -292,7 +295,7 @@ export async function suspendDevices({ enclave, apiBase, ledger, tenant, suspend
   if (!r.ok) throw Object.assign(new Error(JSON.parse(text || "{}").error || "the enclave refused the suspension"), { status: r.status });
   const signed = JSON.parse(text);
   if (signed.type !== 17) throw new Error("the enclave returned an unexpected transaction");
-  const posted = await fetchImpl(`${String(apiBase).replace(/\/$/, "")}/v1/${tenant}/members/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: text });
+  const posted = await fetchImpl(txUrl || `${String(apiBase).replace(/\/$/, "")}/v1/${tenant}/members/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: text });
   const body = await posted.json().catch(() => ({}));
   if (!posted.ok || body.ok === false) throw Object.assign(new Error(body.error || "the ledger refused the suspension"), { status: posted.status });
   return { suspended: signed.data.commitments, height: body.height };

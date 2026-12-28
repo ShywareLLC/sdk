@@ -180,6 +180,17 @@ function mountTwoListRoutes(app, o) {
     // The member registry zk polls prove membership in: every leaf, so a
     // device building its proof never names its own.
     app.get(`${prefix}/registry`, (_req, res) => relay(res, `${root}/${tenant}/members/query/registry`));
+    // A person's suspension of their own devices (registry tx 17): the enclave
+    // signs it after the tenant's identity check (membership.js suspendDevices)
+    // and the chain verifies that signature; this only forwards a tx 17 to the
+    // ledger API, which is private. It removes the leaves from the registry from
+    // the next block on: earlier payments, notes and releases stay as they are.
+    app.post(`${prefix}/suspend`, ...middleware, async (req, res) => {
+      const tx = req.body || {};
+      if (tx.type !== 17 || !tx.data || typeof tx.data !== "object" || !Array.isArray(tx.data.commitments) || !tx.data.commitments.length ||
+        tx.data.commitments.some((c) => !HEX32.test(c || ""))) return res.status(400).json({ error: "a suspension is the enclave-signed registry tx 17" });
+      return relay(res, `${root}/${tenant}/members/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tx) });
+    });
     app.post(`${prefix}/submit`, ...middleware, async (req, res) => {
       const { op, data } = req.body || {};
       if (op !== "register" || !data || typeof data !== "object" || data.scoping_id !== "registry") return res.status(400).json({ error: "a registration is {op: register, data} for scoping_id registry" });
