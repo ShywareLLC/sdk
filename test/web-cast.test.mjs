@@ -69,7 +69,7 @@ test("a zk poll's cast registers first, then carries a membership proof for its 
     const reg = calls.find((c) => c.url === "https://relay.test/membership/register").body;
     assert.equal(reg.op, "register");
     assert.equal(reg.data.commitment, await e.commitment(secretHex));
-    assert.equal(calls.find((c) => c.url === "https://enclave.test/attest").body.poll_id, "~membership");
+    assert.equal(calls.find((c) => c.url === "https://enclave.test/attest").body.poll_id, `~membership:${reg.data.commitment}`);
 
     leaves.push(reg.data.commitment);
     assert.equal(await client.ensureMembership({ device, secretHex }), true);
@@ -84,16 +84,18 @@ test("a zk poll's cast registers first, then carries a membership proof for its 
   }
 });
 
-test("a member registered from another device moves here only when asked", async () => {
-  const { newMembershipSecret } = await import("../clients/utilities/membership.js");
+test("a person's second device registers its own commitment, under its own scope", async () => {
+  const { membershipEngine, newMembershipSecret } = await import("../clients/utilities/membership.js");
+  const e = await membershipEngine();
+  const phone = await e.commitment(newMembershipSecret());
   const calls = [];
   const fetchStub = async (url, init = {}) => {
     const u = String(url);
     calls.push({ url: u, body: init.body ? JSON.parse(init.body) : null });
     const json = (value) => ({ ok: true, status: 200, json: async () => value, text: async () => JSON.stringify(value) });
-    if (u.endsWith("/attest")) return json({ idv_attestation_sig: "abcd", identity_hash: "aa".repeat(32) });
+    if (u.endsWith("/attest")) return json({ idv_attestation_sig: "abcd", identity_hash: "bb".repeat(32) });
     if (u.endsWith("/health")) return json({ result: { sync_info: { latest_block_height: "7", latest_block_hash: "AB".repeat(32) } } });
-    if (u.endsWith("/membership")) return json({ leaves: ["cc".repeat(32)], members: ["aa".repeat(32)] });
+    if (u.endsWith("/membership")) return json({ leaves: [phone], members: ["aa".repeat(32)] });
     return json({ queued: true });
   };
   const manifest = { contract_version: "shyvoting-v1", identity: { attestation_service_base_url: "https://enclave.test" } };
@@ -103,10 +105,11 @@ test("a member registered from another device moves here only when asked", async
     const client = createVotingClient({ defaultBase: "https://relay.test", fetchImpl: fetchStub, manifest });
     const device = { userId: "u", deviceId: "d", secretHex: "00".repeat(32), identityKeyHex: "11" };
     const secretHex = newMembershipSecret();
-    await assert.rejects(client.ensureMembership({ device, secretHex }), { code: "membership_elsewhere" });
-    assert.equal(calls.some((c) => c.url.endsWith("/membership/register")), false);
-    assert.equal(await client.ensureMembership({ device, secretHex, replace: true }), false);
-    assert.equal(calls.find((c) => c.url.endsWith("/membership/register")).body.op, "replace");
+    assert.equal(await client.ensureMembership({ device, secretHex }), false);
+    const reg = calls.find((c) => c.url.endsWith("/membership/register")).body;
+    assert.equal(reg.op, "register");
+    assert.equal(reg.data.commitment, await e.commitment(secretHex));
+    assert.equal(calls.find((c) => c.url.endsWith("/attest")).body.poll_id, `~membership:${reg.data.commitment}`);
   } finally {
     globalThis.fetch = previous;
   }

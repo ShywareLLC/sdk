@@ -45,7 +45,6 @@ const TWO_LIST = { contract: "shyware-two-list-reconcile-v1", identity: "shyware
 const contractOf = (core) => CONTRACTS[core] || TWO_LIST;
 const CHAIN_CONTRACT = "shyware-two-list-chain-reconcile-v1";
 const VOTE_CHAIN_CONTRACT = "shyvoting-chain-reconcile-v1";
-const MEMBERSHIP_REPLACE = "shyware-membership-replace-v1";
 
 class ReconcileError extends Error {
   constructor(status, message, code) { super(message); this.status = status; this.code = code; }
@@ -180,29 +179,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     return out;
   }
 
-  /**
-   * The member registry (core "membership"): a device that lost its secret
-   * registers a new commitment for the same enrolled identity. The RA names
-   * the old one, the registration it queued for that identity that is still
-   * a registry leaf, and signs {old, new}; the gate adds its signature.
-   */
-  async function membershipReplacement(identityHash, newCommitment) {
-    needRA();
-    if (core !== "membership") refuse(404, "Not the member registry", "no_scope");
-    if (!HEX32.test(identityHash || "") || !HEX32.test(newCommitment || "")) refuse(400, "Invalid replacement", "invalid_request");
-    let r;
-    try { r = await fetchImpl(`${root}/${tenant}/voting/query/membership`, { signal: AbortSignal.timeout(15000) }); }
-    catch { refuse(503, "Ledger unavailable", "ledger_unavailable"); }
-    const registry = await r.json().catch(() => ({}));
-    if (r.status !== 200 || !Array.isArray(registry.leaves)) refuse(503, "Registry unavailable", "records_unavailable");
-    const leaves = new Set(registry.leaves);
-    const mine = [...(await linked("registry", identityHash))].filter((c) => leaves.has(c));
-    if (mine.length !== 1) refuse(404, "No registration of yours to replace", "no_ballot");
-    const payload = Buffer.from(JSON.stringify({ contract: MEMBERSHIP_REPLACE, old: mine[0], new: newCommitment })).toString("base64");
-    return { payload, reconciliation_signature: crypto.sign(null, domainDigest(MEMBERSHIP_REPLACE, payload), ra).toString("base64") };
-  }
-
-  return { onQueued, linked, forgetScope, recoveryTarget, cosign, membershipReplacement, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
+  return { onQueued, linked, forgetScope, recoveryTarget, cosign, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
 }
 
 /** POST <prefix>/recovery/target and <prefix>/recovery/cosign. */

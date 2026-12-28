@@ -12,7 +12,7 @@ import { createIdentityResolver } from "../../protocol/identity/identityClient.j
 import { enrollDeviceSecret as sharedEnrollDeviceSecret, attestScope } from "../utilities/enrollment.js";
 import { ledgerTenant, voteScope } from "../utilities/tenancy.js";
 import { generateKey as generateMldsaKey } from "../utilities/mldsa.js";
-import { MEMBERSHIP_SCOPE, buildRegistration, isRegistered, proveMembership } from "../utilities/membership.js";
+import { buildRegistration, isRegistered, membershipEngine, proveMembership, registrationScope } from "../utilities/membership.js";
 
 export { createBrowserKey, openDelegatedCredential, sealDelegatedCredential, encodeApprovalQr, parseApprovalQr, delegationReceipt, browserKeyCommitment } from "./browserDelegation.js";
 
@@ -1119,26 +1119,22 @@ export function createVotingClient({
     },
 
     // The member registry (zk polls) on Thumbprint's own ledger: registers
-    // this device's commitment once, after its scan, or replaces it for the
-    // same enrolled identity (a lost device; the relay, as reconciling
-    // authority, approves). secretHex: 32 bytes the caller keeps with the
-    // device's credential (newMembershipSecret), never sent. Resolves true
-    // once the commitment is on the ledger, false while a registration just
-    // sent waits for the next release. A member holds one commitment, so a
-    // person already registered from another device gets code
-    // "membership_elsewhere" unless the caller asks to move it here
-    // (replace: true, the person's choice: the other device stops proving).
-    async ensureMembership({ device, secretHex, replace = false }) {
+    // this device's commitment, its empty vote, after its scan. Every device a
+    // person uses registers its own; each registration is attested for its
+    // own scope, so they share no identity hash. secretHex: 32 bytes the
+    // caller keeps with this device's credential (newMembershipSecret), never
+    // sent. Resolves true once the commitment is on the ledger, false while a
+    // registration just sent waits for the next release.
+    async ensureMembership({ device, secretHex }) {
       if (ledgerTenant(manifest)) throw new Error("A tenant's members register through its server (twoListRoutes core membership)");
       if (!device) throw new Error("This device isn't enrolled; verify your identity on it first");
       const registry = await get("/membership");
       if (await isRegistered({ secretHex, registry })) return true;
+      const commitment = await (await membershipEngine()).commitment(secretHex);
       const keypair = await generateMldsaKey();
-      const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: keypair.publicKeyHex, scope: MEMBERSHIP_SCOPE });
-      const op = (registry?.members || []).includes(a.identity_hash) ? "replace" : "register";
-      if (op === "replace" && !replace) throw Object.assign(new Error("Your membership is on another device; move it to this one to vote in this poll here"), { code: "membership_elsewhere" });
+      const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: keypair.publicKeyHex, scope: registrationScope(commitment) });
       const beacon = await fetchBeacon(get);
-      const envelope = await buildRegistration({ op, secretHex, keypair, voterPubHex: keypair.publicKeyHex,
+      const envelope = await buildRegistration({ secretHex, keypair, voterPubHex: keypair.publicKeyHex,
         enrollment: { identity_hash: a.identity_hash, idv_attestation_sig: a.idvAttestationSigHex }, beacon });
       await post("/membership/register", envelope);
       return false;

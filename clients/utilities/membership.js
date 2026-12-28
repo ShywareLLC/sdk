@@ -1,20 +1,21 @@
 // membership.js -- the device side of the member registry and zk polls.
 // Callers only, no UI.
 //
-// At its first IDV scan a device makes a 32-byte secret that never leaves it
+// After its IDV scan each device makes a 32-byte secret that never leaves it
 // and registers the commitment H(secret || 1 || 1) in the registry (core
-// domain/state/membership.go), with a key the enclave attested for the
-// registry scope ("~membership" on Thumbprint's chain, "<tenant>/membership/
-// registry" on a shared one). A zk poll's cast then carries a zero-knowledge
-// proof (hash-based, post-quantum, no trusted setup) that it comes from some
-// registered commitment, and the member's one tag for the poll. The enclave
-// never sees the secret, so it can't cast as the member.
+// domain/state/membership.go), its empty vote, with a key the enclave
+// attested for that registration's own scope (registrationScope: "~membership:
+// <commitment>" on Thumbprint's chain, "<tenant>/membership/<commitment>" on a
+// shared one), so a person's registrations share no identity hash. A zk
+// poll's cast then carries a zero-knowledge proof (hash-based, post-quantum,
+// no trusted setup) that it comes from some registered commitment, and that
+// commitment's one tag for the poll. The enclave never sees the secret, so it
+// can't cast as the device. A person registers every device they use; one
+// vote per person per poll is the poll's own rule. A device that lost its
+// secret makes a new one and registers it, as a new device does.
 //
-// Keep the secret like the device's other credentials (it is re-issuable): a
-// device that lost it makes a new one and registers it as a replacement; the
-// reconciling authority names the old commitment and both it and the enclave
-// sign. The proof system is the chain's own verifier crate (core
-// zk/membership), the same WebAssembly the validators run.
+// The proof system is the chain's own verifier crate (core zk/membership),
+// the same WebAssembly the validators run.
 
 const encoder = new TextEncoder();
 const HEX32 = /^[0-9a-f]{64}$/;
@@ -30,12 +31,16 @@ function toBase64(bytes) {
 
 /** Every registered commitment's weight (zk polls are unweighted). */
 export const MEMBERSHIP_WEIGHT = 1;
-/** Thumbprint's registry enrollment scope; a tenant's is membershipScope(tenant). */
-export const MEMBERSHIP_SCOPE = "~membership";
-export const membershipScope = (tenant) => {
-  if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("invalid tenant");
-  return `${tenant}/membership/registry`;
-};
+/**
+ * The scope one registration is attested for: Thumbprint's chain without a
+ * tenant, "<tenant>/membership/<commitment>" with one.
+ */
+export function registrationScope(commitment, tenant = null) {
+  if (!HEX32.test(commitment || "")) throw new Error("a commitment is 32 bytes of hex");
+  if (tenant == null) return `~membership:${commitment}`;
+  if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant)) throw new Error("invalid tenant");
+  return `${tenant}/membership/${commitment}`;
+}
 
 let engineOnce = null;
 
@@ -128,13 +133,12 @@ export async function membershipBallotMessage(pollId, voterPubHex, nonceHex) {
 export const registrationMessage = (op, nonceHex, commitment) => `membership-${op}:${nonceHex}:${commitment}`;
 
 /**
- * Builds a registration envelope {op, data}. op "register" the first time,
- * "replace" after losing the secret (the server, as reconciling authority,
- * adds its approval). keypair/voterPubHex: a key the enclave attested for the
- * registry scope; enrollment: its {identity_hash, idv_attestation_sig}.
+ * Builds a registration envelope {op: "register", data}. keypair/voterPubHex:
+ * a key the enclave attested for registrationScope(commitment); enrollment:
+ * its {identity_hash, idv_attestation_sig}.
  */
-export async function buildRegistration({ op = "register", secretHex, keypair, voterPubHex, enrollment, beacon, engine }) {
-  if (!["register", "replace"].includes(op)) throw new Error("op is register or replace");
+export async function buildRegistration({ secretHex, keypair, voterPubHex, enrollment, beacon, engine }) {
+  const op = "register";
   if (!HEX32.test(secretHex || "")) throw new Error("secretHex is 32 bytes of hex");
   if (!KEY_HEX.test(voterPubHex || "")) throw new Error("voterPubHex must be a 1952-byte ML-DSA-65 key in hex");
   const beaconHash = String(beacon?.hash || "").toLowerCase();

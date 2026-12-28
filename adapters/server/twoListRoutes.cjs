@@ -150,13 +150,10 @@ function submissionId(beaconHex, nonceHex) {
  * @param {function[]}[o.middleware]   e.g. [requireAuth] in front of submit
  * @param {string}   o.authorityPubKeyHex the admission gate's ML-DSA-65 key (hex): envelopes
  *                                   it did not enroll, or not signed by their device, are refused
- * @param {object} [o.ra]              core "membership": the reconciling authority
- *                                   (createReconcilingAuthority core "membership"), which
- *                                   approves a replacement of a lost commitment
  * @param {function}[o.fetchImpl]
  */
 function mountTwoListRoutes(app, o) {
-  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], fetchImpl = globalThis.fetch, ra } = o || {};
+  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], fetchImpl = globalThis.fetch } = o || {};
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountTwoListRoutes: tenant is required");
   if (!mldsa.PUB_HEX.test(authorityPubKeyHex || "")) throw new Error("mountTwoListRoutes: authorityPubKeyHex (ML-DSA-65, hex) is required");
   if (!["store", "chat", "voting", "notes", "cam", "membership"].includes(core)) throw new Error("mountTwoListRoutes: core must be store, chat, voting, notes, cam or membership");
@@ -184,20 +181,15 @@ function mountTwoListRoutes(app, o) {
     app.get(`${prefix}/registry`, (_req, res) => relay(res, `${root}/${tenant}/voting/query/membership`));
     app.post(`${prefix}/submit`, ...middleware, async (req, res) => {
       const { op, data } = req.body || {};
-      if (!["register", "replace"].includes(op) || !data || typeof data !== "object" || data.scoping_id !== "registry") return res.status(400).json({ error: "a registration is {op: register or replace, data} for scoping_id registry" });
+      if (op !== "register" || !data || typeof data !== "object" || data.scoping_id !== "registry") return res.status(400).json({ error: "a registration is {op: register, data} for scoping_id registry" });
       if (!HEX32.test(data.identity_hash || "") || !HEX32.test(data.commitment || "") || !HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
       let ok = false;
       try {
-        ok = mldsa.verify(authorityKey, enrollmentDigest(data.voter_pub_key, `${tenant}/membership/registry`, data.identity_hash), data.idv_attestation_sig) &&
+        ok = mldsa.verify(authorityKey, enrollmentDigest(data.voter_pub_key, `${tenant}/membership/${data.commitment}`, data.identity_hash), data.idv_attestation_sig) &&
           mldsa.verify(data.voter_pub_key, `membership-${op}:${data.submission_nonce}:${data.commitment}`, Buffer.from(String(data.voter_sig || ""), "base64"));
       } catch { ok = false; }
       if (!ok) return res.status(403).json({ error: "registration not enrolled or not signed by its device" });
       const body = { op, data: { ...data } };
-      if (op === "replace") {
-        if (!ra) return res.status(409).json({ error: "This tenant has no reconciling authority, so it has no recovery", code: "no_reconciling_authority" });
-        try { body.data.replacement = await ra.membershipReplacement(data.identity_hash, data.commitment); }
-        catch (e) { return res.status(e.status || 503).json({ error: e.status ? e.message : "Recovery is unavailable", code: e.code }); }
-      }
       const { status } = await relay(res, `${root}/${tenant}/membership/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       if (status === 202 && typeof onQueued === "function") {
         await Promise.resolve(onQueued({ op, scoping_id: "registry", identity_hash: data.identity_hash, old_submission_id: null, submission_id: data.commitment }))
