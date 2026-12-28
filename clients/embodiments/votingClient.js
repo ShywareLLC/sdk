@@ -1124,8 +1124,11 @@ export function createVotingClient({
     // authority, approves). secretHex: 32 bytes the caller keeps with the
     // device's credential (newMembershipSecret), never sent. Resolves true
     // once the commitment is on the ledger, false while a registration just
-    // sent waits for the next release.
-    async ensureMembership({ device, secretHex }) {
+    // sent waits for the next release. A member holds one commitment, so a
+    // person already registered from another device gets code
+    // "membership_elsewhere" unless the caller asks to move it here
+    // (replace: true, the person's choice: the other device stops proving).
+    async ensureMembership({ device, secretHex, replace = false }) {
       if (ledgerTenant(manifest)) throw new Error("A tenant's members register through its server (twoListRoutes core membership)");
       if (!device) throw new Error("This device isn't enrolled; verify your identity on it first");
       const registry = await get("/membership");
@@ -1133,6 +1136,7 @@ export function createVotingClient({
       const keypair = await generateMldsaKey();
       const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: keypair.publicKeyHex, scope: MEMBERSHIP_SCOPE });
       const op = (registry?.members || []).includes(a.identity_hash) ? "replace" : "register";
+      if (op === "replace" && !replace) throw Object.assign(new Error("Your membership is on another device; move it to this one to vote in this poll here"), { code: "membership_elsewhere" });
       const beacon = await fetchBeacon(get);
       const envelope = await buildRegistration({ op, secretHex, keypair, voterPubHex: keypair.publicKeyHex,
         enrollment: { identity_hash: a.identity_hash, idv_attestation_sig: a.idvAttestationSigHex }, beacon });
