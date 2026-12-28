@@ -12,6 +12,7 @@ import { createIdentityResolver } from "../../protocol/identity/identityClient.j
 import { enrollDeviceSecret as sharedEnrollDeviceSecret, attestScope } from "../utilities/enrollment.js";
 import { ledgerTenant, voteScope } from "../utilities/tenancy.js";
 import { generateKey as generateMldsaKey } from "../utilities/mldsa.js";
+import { MEMBERSHIP_SCOPE, buildRegistration, isRegistered, proveMembership } from "../utilities/membership.js";
 
 export { createBrowserKey, openDelegatedCredential, sealDelegatedCredential, encodeApprovalQr, parseApprovalQr, delegationReceipt, browserKeyCommitment } from "./browserDelegation.js";
 
@@ -241,7 +242,8 @@ async function buildVoteEnvelope({
   device = null,
   partitionId = undefined,
   getFn,
-  keypair = null
+  keypair = null,
+  membershipSecretHex = null
 }) {
   const nonceBytes = requiredWebCrypto().getRandomValues(new Uint8Array(32));
   const hexNonce = bufToHex(nonceBytes);
@@ -282,6 +284,20 @@ async function buildVoteEnvelope({
     voter_sig: voterSigBase64,
     ...(partitionId ? { partition_id: partitionId } : {})
   };
+
+  // A zk poll (Thumbprint's own ledger): the cast proves membership in the
+  // member registry for this key and nonce (clients/utilities/membership.js).
+  if (!ledgerTenant(manifest)) {
+    const poll = await getFn(`/polls/${encodeURIComponent(scopingId)}`).catch(() => null);
+    if ((poll?.poll || poll)?.zk === true) {
+      if (!membershipSecretHex) throw Object.assign(new Error("This poll needs this device's membership; verify your identity on it first"), { code: "membership_required" });
+      const registry = await getFn("/membership");
+      if (!(await isRegistered({ secretHex: membershipSecretHex, registry }))) {
+        throw Object.assign(new Error("Your membership is being registered on the ledger; try again in a minute"), { code: "membership_pending" });
+      }
+      data.membership = await proveMembership({ secretHex: membershipSecretHex, registry, pollId: scopingId, voterPubHex: voterPubKeyHex, nonce: hexNonce });
+    }
+  }
 
   // identity_hash is enclave-attested (sha256(didit_document_key || poll_id),
   // computed inside the enclave -- this client never sees the document data
@@ -1042,7 +1058,7 @@ export function createVotingClient({
     // Other identity modes (wallet, identus) are not yet wired into this
     // corrected envelope -- narrowing this fix to the embodiment this
     // deployment actually uses rather than guessing at the other two.
-    async buildVote({ scopingId, payload, device = null, partitionId, keypair = null }) {
+    async buildVote({ scopingId, payload, device = null, partitionId, keypair = null, membershipSecretHex = null }) {
       if (!scopingId || !payload) {
         throw new Error("scopingId and payload are required.");
       }
@@ -1053,7 +1069,8 @@ export function createVotingClient({
         device,
         partitionId,
         getFn: get,
-        keypair
+        keypair,
+        membershipSecretHex
       });
       const posture = resolveEffectivePosture(manifest, runtimeSignals);
       if (posture.writeOnly) {
@@ -1082,7 +1099,7 @@ export function createVotingClient({
     // location-gated deployment a browser votes only under one, unless its
     // exit country is restricted (then write-only); the relay says which in
     // `write_only`, and the result reports it.
-    async voteSubmission({ scopingId, payload, device = null, partitionId, keypair = null, webSession = null }) {
+    async voteSubmission({ scopingId, payload, device = null, partitionId, keypair = null, webSession = null, membershipSecretHex = null }) {
       const envelope = await buildVoteEnvelope({
         manifest,
         scopingId,
@@ -1090,7 +1107,8 @@ export function createVotingClient({
         device,
         partitionId,
         getFn: get,
-        keypair
+        keypair,
+        membershipSecretHex
       });
       const response = await post("/ballots", { tx: envelope.txJson, ...webSessionField(webSession) });
       const posture = resolveEffectivePosture(manifest, runtimeSignals);
@@ -1098,6 +1116,28 @@ export function createVotingClient({
         return { writeOnly: true };
       }
       return envelope;
+    },
+
+    // The member registry (zk polls) on Thumbprint's own ledger: registers
+    // this device's commitment once, after its scan, or replaces it for the
+    // same enrolled identity (a lost device; the relay, as reconciling
+    // authority, approves). secretHex: 32 bytes the caller keeps with the
+    // device's credential (newMembershipSecret), never sent. Resolves true
+    // once the commitment is on the ledger, false while a registration just
+    // sent waits for the next release.
+    async ensureMembership({ device, secretHex }) {
+      if (ledgerTenant(manifest)) throw new Error("A tenant's members register through its server (twoListRoutes core membership)");
+      if (!device) throw new Error("This device isn't enrolled; verify your identity on it first");
+      const registry = await get("/membership");
+      if (await isRegistered({ secretHex, registry })) return true;
+      const keypair = await generateMldsaKey();
+      const a = await attestScope({ gateBase: enclaveBase(manifest), device, devicePubHex: keypair.publicKeyHex, scope: MEMBERSHIP_SCOPE });
+      const op = (registry?.members || []).includes(a.identity_hash) ? "replace" : "register";
+      const beacon = await fetchBeacon(get);
+      const envelope = await buildRegistration({ op, secretHex, keypair, voterPubHex: keypair.publicKeyHex,
+        enrollment: { identity_hash: a.identity_hash, idv_attestation_sig: a.idvAttestationSigHex }, beacon });
+      await post("/membership/register", envelope);
+      return false;
     },
 
     // Device-receipt path (matches the real relay's two supported paths for
