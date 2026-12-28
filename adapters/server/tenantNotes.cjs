@@ -13,7 +13,7 @@
 //   supply      the asset's public record (supply from the ledger alone)
 //
 // The key opens assets and issues, nothing else: it can't spend a holder's
-// notes (that needs the holder's spend key) and holds no linkage.
+// notes (that needs the holder's spend secret) and holds no linkage.
 // Device-side notes are clients/utilities/notesClient.js; the server routes
 // devices call are twoListRoutes.cjs with core "notes".
 
@@ -75,11 +75,13 @@ function createTenantNotes({ tenant, chainId, authorityKey, apiBase = "http://12
     if (!ASSET.test(assetId || "")) throw new TenantNotesError(400, "Invalid asset id", "invalid_asset");
   }
 
-  async function issue(assetId, delta, reference) {
+  // A mint names the outputs hash of the notes it places (mintOutputs), so
+  // the chain checks the gate placed exactly those.
+  async function issue(assetId, delta, reference, mintOutputs) {
     checkAsset(assetId);
     if (reference !== undefined && !HEX32.test(reference)) throw new TenantNotesError(400, "A reference is 32 bytes of hex", "invalid_reference");
     const issuanceId = crypto.randomBytes(32).toString("hex");
-    const body = await send(2, { asset_id: assetId, issuance_id: issuanceId, delta, ...(reference ? { reference } : {}) }, "The ledger refused the issuance");
+    const body = await send(2, { asset_id: assetId, issuance_id: issuanceId, delta, ...(reference ? { reference } : {}), ...(mintOutputs ? { mint_outputs: mintOutputs } : {}) }, "The ledger refused the issuance");
     return { issuance_id: issuanceId, height: body.height };
   }
 
@@ -104,10 +106,10 @@ function createTenantNotes({ tenant, chainId, authorityKey, apiBase = "http://12
      */
     async mint({ assetId, address, amount, reference }) {
       if (!Number.isSafeInteger(amount) || amount < 1) throw new TenantNotesError(400, "An amount is a positive integer", "invalid_amount");
-      const { payTo, buildMint } = await client();
+      const { payTo, buildMint, outputsHash } = await client();
       const asset = await assetRecord(assetId);
       const output = await payTo(address, amount, { committed: asset?.committed === true, assetId });
-      const { issuance_id: issuanceId } = await issue(assetId, amount, reference);
+      const { issuance_id: issuanceId } = await issue(assetId, amount, reference, await outputsHash([output]));
       const { envelope, noteIds } = await buildMint({ tenant, assetId, beacon: await beacon(), issuanceId, outputs: [output], authorityKey: signer });
       await queue(envelope);
       return { issuance_id: issuanceId, note_ids: noteIds };

@@ -109,6 +109,39 @@ export async function membershipEngine({ wasm } = {}) {
         if (!n) throw new Error("this secret's commitment is not that leaf");
         return get(r + 4, n);
       }),
+      /** A note spend secret's public spend point (zk/membership notes.rs). */
+      notePoint: (secretHex) => run((x, put, get) => {
+        const o = put(new Uint8Array(32));
+        x.shy_note_point(put(fromHex(secretHex)), o);
+        return toHex(get(o, 32));
+      }),
+      /** A note's owner from its address's spend point and its 32-byte KEM tag. */
+      noteOwner: (pointHex, tagHex) => run((x, put, get) => {
+        if (!HEX32.test(pointHex) || !HEX32.test(tagHex)) throw new Error("a spend point and a tag are 32 bytes of hex");
+        const o = put(new Uint8Array(32));
+        if (x.shy_note_owner(put(fromHex(pointHex)), put(fromHex(tagHex)), o) !== 0) throw new Error("invalid spend point");
+        return toHex(get(o, 32));
+      }),
+      /** One proof that the holder of every input consents to msg: [{secretHex, tagHex}], in input order. */
+      proveSpend: ({ inputs, msg }) => run((x, put, get) => {
+        if (!inputs?.length || inputs.length > 8) throw new Error("a payment spends 1 to 8 notes");
+        const secrets = new Uint8Array(32 * inputs.length);
+        const tags = new Uint8Array(32 * inputs.length);
+        inputs.forEach((i, k) => {
+          if (!HEX32.test(i.secretHex) || !HEX32.test(i.tagHex)) throw new Error("a spend secret and a tag are 32 bytes of hex");
+          secrets.set(fromHex(i.secretHex), 32 * k);
+          tags.set(fromHex(i.tagHex), 32 * k);
+        });
+        const seed = globalThis.crypto.getRandomValues(new Uint8Array(32));
+        const r = x.shy_note_prove(put(secrets), put(tags), inputs.length, put(msg), msg.length, put(seed));
+        const n = new DataView(x.memory.buffer).getUint32(r, true);
+        if (!n) throw new Error("invalid spend");
+        return get(r + 4, n);
+      }),
+      verifySpend: ({ proof, owners, msg }) => run((x, put) => {
+        if (!owners?.length || owners.length > 8) return false;
+        return x.shy_note_verify(put(proof), proof.length, put(flat(owners)), owners.length, put(msg), msg.length) === 1;
+      }),
       verify: ({ proof, root, tag, pollId, msg }) => run((x, put) => {
         const poll = encoder.encode(pollId);
         return x.shy_verify(put(proof), proof.length, put(fromHex(root)), put(fromHex(tag)), put(poll), poll.length, MEMBERSHIP_WEIGHT, put(msg), msg.length) === 1;

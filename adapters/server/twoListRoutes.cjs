@@ -18,8 +18,8 @@
 // core "notes" (wire notes, clients/utilities/notesClient.js): envelopes are
 // {op: "pay" | "mint", data} against one asset (scoping_id); records/:asset
 // answers the asset's notes, and issuances/:asset and assets are added.
-// Every address must be one the gate issued and every spent note must carry
-// its spend key's signature; a notes envelope names no identity, so
+// Every address must be one the gate issued and every payment must carry its
+// spend proof (checked by the gate and the chain); a notes envelope names no identity, so
 // onQueued is not called (the RA keeps no linkage for notes).
 //
 // core "cam" (video integrity, clients/utilities/shycam.js): envelopes are a
@@ -110,24 +110,20 @@ function envelopeSigned({ op, data }, scope, authorityKey, entry) {
   }
 }
 
-// Wire notes (the gate's notesPublication.cjs builds the same bytes).
-const addressMessage = (a) => crypto.createHash("sha256").update(`shynotes-address-v1\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.holder}`).digest();
-function notesMessage(tenant, { op, data }) {
-  const outputs = sha256(data.outputs.map((o) => `${o.amount}:${sha256(String(o.kem_ct))}:${o.owner_hash}:${addressMessage(o.address || {}).toString("hex")}`).join("\n"));
-  const inputs = (data.inputs || []).map((i) => i.note_id).join(",");
-  return crypto.createHash("sha256").update(`shynotes-${op}-v1\0${tenant}\0${data.scoping_id}\0${data.submission_nonce}\0${data.beacon_block_hash}\0${(op === "mint" ? data.issuance_id : data.burn) || ""}\0${inputs}\0${outputs}`).digest();
-}
+// Wire notes (the gate's notesPublication.cjs builds the same address id).
+// The spend proof is the gate's and the chain's to verify (it needs the
+// input notes' owners); this only refuses what can't be admitted.
+const addressMessage = (a) => crypto.createHash("sha256").update(`shynotes-address-v2\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.spend_point}\0${a.holder}`).digest();
 
 function notesSigned(tenant, { op, data }, authorityKey) {
   try {
     const inputs = op === "pay" ? data.inputs : [];
-    if (!Array.isArray(data.outputs) || data.outputs.length > 64 || !Array.isArray(inputs) || inputs.length > 64) return false;
+    if (!Array.isArray(data.outputs) || data.outputs.length > 64 || !Array.isArray(inputs) || inputs.length > 8) return false;
     const addresses = [...inputs.map((i) => i?.address), ...data.outputs.map((o) => o?.address)];
-    if (addresses.some((a) => !a || a.tenant !== tenant || !mldsa.PUB_HEX.test(a.spend_pub || "") || !mldsa.verify(authorityKey, addressMessage(a), Buffer.from(String(a.sig || ""), "base64")))) return false;
+    if (addresses.some((a) => !a || a.tenant !== tenant || !mldsa.PUB_HEX.test(a.spend_pub || "") || !HEX32.test(a.spend_point || "") || !mldsa.verify(authorityKey, addressMessage(a), Buffer.from(String(a.sig || ""), "base64")))) return false;
     if (op === "mint") return true; // the gate checks the tenant authority's signature against the manifest
-    if (!inputs.length || !Array.isArray(data.signatures) || data.signatures.length !== inputs.length) return false;
-    const message = notesMessage(tenant, { op, data });
-    return inputs.every((i, k) => mldsa.verify(i.address.spend_pub, message, Buffer.from(String(data.signatures[k] || ""), "base64")));
+    const proof = Buffer.from(String(data.proof || ""), "base64");
+    return inputs.length > 0 && proof.length > 0 && proof.length <= 256 * 1024;
   } catch {
     return false;
   }
@@ -262,7 +258,7 @@ function mountTwoListRoutes(app, o) {
     if (!["pay", "mint"].includes(op) || !data || typeof data !== "object") return res.status(400).json({ error: "the body must be {op: pay or mint, data}" });
     if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
     if (!HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
-    if (!notesSigned(tenant, { op, data }, authorityKey)) return res.status(403).json({ error: "an address the gate did not issue, or a note not signed by its spend key" });
+    if (!notesSigned(tenant, { op, data }, authorityKey)) return res.status(403).json({ error: "an address the gate did not issue, or a payment without its spend proof" });
     return relay(res, `${root}/${tenant}/notes/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op, data }) });
   }
 
@@ -290,4 +286,4 @@ function mountTwoListRoutes(app, o) {
   }
 }
 
-module.exports = { mountTwoListRoutes, submissionId, ballotMessage, enrollmentDigest, notesMessage };
+module.exports = { mountTwoListRoutes, submissionId, ballotMessage, enrollmentDigest };

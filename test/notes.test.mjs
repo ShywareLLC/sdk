@@ -5,13 +5,14 @@ import { createRequire } from "node:module";
 
 import {
   addressId, addressRequestMessage, buildMint, buildPay, createReceiveKeys, findMyNotes, noteId, noteOwner, notesMessage,
-  payTo, planPayment, receiveKeysFromSeeds, receiveScope, requestReceiveAddress, signAsAuthority, tagFromSecret,
+  outputsHash, payMessage, payTo, planPayment, receiveKeysFromSeeds, receiveScope, requestReceiveAddress, signAsAuthority, tagFromSecret,
 } from "../clients/utilities/notesClient.js";
 import { generateKey } from "../clients/utilities/mldsa.js";
+import { membershipEngine } from "../clients/utilities/membership.js";
 import { mldsaKey } from "./_mldsa.mjs";
 
 const require = createRequire(import.meta.url);
-const { mountTwoListRoutes, notesMessage: serverNotesMessage } = require("../adapters/server/twoListRoutes.cjs");
+const { mountTwoListRoutes } = require("../adapters/server/twoListRoutes.cjs");
 
 const sha = (v) => crypto.createHash("sha256").update(v).digest("hex");
 const enclave = crypto.generateKeyPairSync("ml-dsa-65");
@@ -23,8 +24,8 @@ function fakeEnclave(calls = []) {
   return async (url, init) => {
     const body = JSON.parse(init.body);
     calls.push({ url, body });
-    const address = { tenant: body.tenant, kem_pub: body.kem_pub, spend_pub: body.spend_pub, holder: crypto.randomBytes(60).toString("base64") };
-    const msg = crypto.createHash("sha256").update(`shynotes-address-v1\0${address.tenant}\0${address.kem_pub}\0${address.spend_pub}\0${address.holder}`).digest();
+    const address = { tenant: body.tenant, kem_pub: body.kem_pub, spend_pub: body.spend_pub, spend_point: body.spend_point, holder: crypto.randomBytes(60).toString("base64") };
+    const msg = crypto.createHash("sha256").update(`shynotes-address-v2\0${address.tenant}\0${address.kem_pub}\0${address.spend_pub}\0${address.spend_point}\0${address.holder}`).digest();
     return new Response(JSON.stringify({ ...address, sig: crypto.sign(null, msg, enclave.privateKey).toString("base64") }), { status: 200 });
   };
 }
@@ -46,7 +47,18 @@ test("cross-platform vectors: receive keys from fixed seeds", async () => {
   // The same vector pins sdk-ios (CryptoKit / noble) and sdk-android (BouncyCastle).
   assert.equal(sha(Buffer.from(keys.kemPubHex, "hex")), "c12e9e39db6758fc2ba63a638785b04f8efe3d7df23ba09803b4e39ba2fbc707");
   assert.equal(await tagFromSecret(new Uint8Array(32)), sha(Buffer.concat([Buffer.from("shynotes-tag-v1\0"), Buffer.alloc(32)])));
-  assert.equal(await noteOwner("aa", "bb"), sha("shynotes-owner-v1:aa:bb"));
+  // Spend point and owner (Poseidon2), pinned by the crate and core.
+  const engine = await membershipEngine();
+  const point = await engine.notePoint("07".repeat(32));
+  assert.equal(point, "cb4c62575402824c8212726f02a3f26119ce001f54211a5fd9dd4c0b5cbcb04b");
+  assert.equal(await noteOwner(point, "09".repeat(32)), "d6b1372c8724b91ff4f3ce172fdf90233961d45bae92e8646a618a17dbe9f41c");
+  assert.equal(keys.spendSecretHex, sha(Buffer.concat([Buffer.from("shynotes-spend-secret-v1\0"), Buffer.alloc(32, 7)])));
+  // The chain's outputs hash and pay message (core shynotes TestTransferVectors).
+  const kem = Buffer.alloc(1088).toString("base64");
+  const oh = await outputsHash([{ owner_hash: sha("o"), amount: 5, kem_ct: kem }]);
+  assert.equal(oh, "17ab8988c2228e4a9f8e6833c4eacc50c0ec555dcf06313820a55b704b153309");
+  const msg = await payMessage({ data: { scoping_id: "usd", submission_nonce: sha("n"), beacon_block_hash: sha("b"), inputs: [{ note_id: sha("i") }], outputs: [{ owner_hash: sha("o"), amount: 5, kem_ct: kem }] } });
+  assert.equal(Buffer.from(msg).toString("hex"), "c141c71f08c7cefe1e61a1f69bb6fe5e63e5657929df5c96087802e180c81dca");
   assert.equal(await noteId("11".repeat(32), "22".repeat(32), 1), sha(Buffer.concat([Buffer.alloc(32, 0x11), Buffer.alloc(32, 0x22), Buffer.from([0, 0, 0, 1])])));
 });
 
@@ -56,8 +68,10 @@ test("an address request proves the spend key chose the receive key", async () =
   const sent = calls[0].body;
   assert.equal(calls[0].url, "https://enclave/notes/address");
   assert.equal(receiveScope("oneway"), "oneway/notes/receive");
-  assert.ok(mldsaKey.verify(keys.spendPubHex, addressRequestMessage("oneway", keys.kemPubHex), sent.proof));
+  assert.ok(mldsaKey.verify(keys.spendPubHex, addressRequestMessage("oneway", keys.kemPubHex, keys.spendPointHex), sent.proof));
   assert.equal(address.spend_pub, keys.spendPubHex);
+  assert.equal(address.spend_point, keys.spendPointHex);
+  assert.ok(!JSON.stringify(sent).includes(keys.spendSecretHex), "the spend secret never leaves the device");
 });
 
 test("a payee finds what it was paid, and no one else does", async () => {
@@ -70,9 +84,10 @@ test("a payee finds what it was paid, and no one else does", async () => {
   assert.equal(mine[0].tag, out.tag);
   assert.equal((await findMyNotes(records, bob.keys))[0].note.payload.amount, 5);
   assert.ok(!JSON.stringify(records).includes(alice.keys.spendPubHex), "the ledger never shows the spend key");
+  assert.ok(!JSON.stringify(records).includes(alice.keys.spendPointHex), "nor the spend point");
 });
 
-test("pay: change, signatures, and the server adapter's checks", async () => {
+test("pay: change, one spend proof, and the server adapter's checks", async () => {
   const alice = await holder("alice"), bob = await holder("bob");
   const a = await payTo(alice.address, 60), b = await payTo(alice.address, 30);
   const records = { submissions: [published(a, "01".repeat(32)), published(b, "02".repeat(32))] };
@@ -85,10 +100,21 @@ test("pay: change, signatures, and the server adapter's checks", async () => {
   const { envelope, noteIds } = await buildPay({ tenant: "oneway", assetId: "usd", beacon, spend: plan.spend, outputs: plan.outputs });
   assert.equal(noteIds.length, 2);
   assert.equal(noteIds[0], await noteId(envelope.data.beacon_block_hash, envelope.data.submission_nonce, 0));
-  const message = await notesMessage("oneway", envelope);
-  assert.deepEqual(Buffer.from(message), serverNotesMessage("oneway", envelope), "device and server build the same bytes");
-  assert.ok(mldsaKey.verify(alice.keys.spendPubHex, message, envelope.data.signatures[0]));
-  assert.equal(await addressId(bob.address), sha(`shynotes-address-v1\0oneway\0${bob.address.kem_pub}\0${bob.address.spend_pub}\0${bob.address.holder}`));
+  // The chain verifies the proof with only the inputs' owners and the message.
+  const engine = await membershipEngine();
+  const msg = await payMessage(envelope);
+  const proof = Buffer.from(envelope.data.proof, "base64");
+  const owners = plan.spend.map((s) => s.note.owner_hash);
+  assert.ok(await engine.verifySpend({ proof, owners, msg }));
+  assert.ok(!(await engine.verifySpend({ proof, owners: owners.slice(0, 1), msg })), "bound to every input");
+  const changed = structuredClone(envelope);
+  changed.data.outputs[0].amount = 71;
+  assert.ok(!(await engine.verifySpend({ proof, owners, msg: await payMessage(changed) })), "bound to the outputs");
+  assert.equal(envelope.data.signatures, undefined, "no spend key signs anything the chain sees");
+  // A payer knows the spend point and the tag, but not the secret.
+  const steal = await engine.proveSpend({ inputs: [{ secretHex: bob.keys.spendSecretHex, tagHex: plan.spend[0].tag }], msg });
+  assert.ok(!(await engine.verifySpend({ proof: steal, owners: owners.slice(0, 1), msg })));
+  assert.equal(await addressId(bob.address), sha(`shynotes-address-v2\0oneway\0${bob.address.kem_pub}\0${bob.address.spend_pub}\0${bob.address.spend_point}\0${bob.address.holder}`));
 
   // The server adapter forwards a signed payment and refuses tampering.
   const forwarded = [];
@@ -98,9 +124,9 @@ test("pay: change, signatures, and the server adapter's checks", async () => {
   const submit = app.handler("POST", "/api/notes/submit");
   assert.equal((await call(submit, envelope)).status, 202);
   assert.equal(forwarded[0].url, "http://127.0.0.1:8095/v1/oneway/notes/submit");
-  const stolen = structuredClone(envelope);
-  stolen.data.outputs[0].amount = 71;
-  assert.equal((await call(submit, stolen)).status, 403, "outputs changed after signing");
+  const unproved = structuredClone(envelope);
+  delete unproved.data.proof;
+  assert.equal((await call(submit, unproved)).status, 403, "a payment without its spend proof");
   const forged = structuredClone(envelope);
   forged.data.outputs[0].address = { ...forged.data.outputs[0].address, sig: forged.data.inputs[0].address.sig };
   assert.equal((await call(submit, forged)).status, 403, "an address the gate did not issue");
@@ -122,7 +148,9 @@ test("mint and burn carry the tenant authority's signature", async () => {
   await signAsAuthority("oneway", burn.envelope, authority);
   const message = await notesMessage("oneway", burn.envelope);
   assert.ok(mldsaKey.verify(authority.publicKeyHex, message, burn.envelope.data.authority_sig));
-  assert.ok(mldsaKey.verify(alice.keys.spendPubHex, message, burn.envelope.data.signatures[0]), "the co-signature does not change what the holder signed");
+  const engine = await membershipEngine();
+  assert.ok(await engine.verifySpend({ proof: Buffer.from(burn.envelope.data.proof, "base64"), owners: [mine.note.owner_hash], msg: await payMessage(burn.envelope) }),
+    "the co-signature does not change what the holder proved");
 });
 
 // A minimal Express stand-in.

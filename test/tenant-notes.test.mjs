@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 
-import { createReceiveKeys, notesMessage, findMyNotes } from "../clients/utilities/notesClient.js";
+import { createReceiveKeys, notesMessage, findMyNotes, outputsHash } from "../clients/utilities/notesClient.js";
 import { mldsaKey } from "./_mldsa.mjs";
 
 const require = createRequire(import.meta.url);
@@ -36,7 +36,7 @@ function fakeLedger() {
   return { state, fetchImpl };
 }
 
-const address = (k) => ({ tenant: "oneway", kem_pub: k.kemPubHex, spend_pub: k.spendPubHex, holder: "aG9sZGVy", sig: "c2ln" });
+const address = (k) => ({ tenant: "oneway", kem_pub: k.kemPubHex, spend_pub: k.spendPubHex, spend_point: k.spendPointHex, holder: "aG9sZGVy", sig: "c2ln" });
 
 test("openAsset and issuances are signed by the tenant authority over the open-scope message", async () => {
   const { state, fetchImpl } = fakeLedger();
@@ -59,6 +59,8 @@ test("mint records the issuance, then queues a note only the holder can find", a
   const { issuance_id, note_ids } = await notes.mint({ assetId: "usdce", address: address(holder), amount: 100, reference: "0c".repeat(32) });
   assert.equal(state.txs[0].data.delta, 100);
   assert.equal(state.txs[0].data.reference, "0c".repeat(32));
+  // The issuance names the notes the mint places, so the chain checks the gate placed exactly those.
+  assert.equal(state.txs[0].data.mint_outputs, await outputsHash(state.queued[0].data.outputs));
   const env = state.queued[0];
   assert.equal(env.op, "mint");
   assert.equal(env.data.issuance_id, issuance_id);

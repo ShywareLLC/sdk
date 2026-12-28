@@ -6,24 +6,29 @@
 // the gate can derive. Payments are payer initiated:
 //
 //   1. The payee keeps receive keys: an ML-KEM-768 key to receive with and an
-//      ML-DSA-65 key to spend with (createReceiveKeys; keep both seeds).
-//   2. It enrolls the spend key for "<tenant>/notes/receive" (attestScope,
+//      ML-DSA-65 device key (createReceiveKeys; keep both seeds). The device
+//      key's seed also gives the spend secret s, whose spend point
+//      P = Poseidon2(s || 3) the address publishes.
+//   2. It enrolls the device key for "<tenant>/notes/receive" (attestScope,
 //      enrollWithWallet or Identus, as for any scope) and asks the enclave for
 //      a reusable receive address (requestReceiveAddress). The address seals
 //      the payee's identity_hash to the enclave; share it with payers.
 //   3. A payer encapsulates to the address's receive key (payTo): the shared
-//      secret gives a one-time tag, the note's owner commitment is
-//      sha256("shynotes-owner-v1:" + spend_pub + ":" + tag), and the
-//      ciphertext rides in the note so the payee can find it (findMyNotes).
-//   4. Spending signs with the spend key and reveals the tag to the gate only
-//      (buildPay). The tenant authority signs mints and co-signs burns
-//      (buildMint, signAsAuthority).
+//      secret gives a one-time tag t, the note's owner is Poseidon2(P || t),
+//      and the ciphertext rides in the note so the payee can find it
+//      (findMyNotes).
+//   4. Spending proves, in zero knowledge, knowledge of s and t for every
+//      input, bound to the payment (buildPay; zk/membership notes.rs). The
+//      chain checks the proof itself and sees no spend key or address, so it
+//      can't link a holder's notes. The tenant authority names a mint's notes
+//      in its issuance and co-signs burns (buildMint, signAsAuthority).
 //
 // Amounts are public, so anyone can check supply from the ledger alone; a
 // rare amount can identify its holder, as a rare vote weight can.
 
 import { generateKey, keyFromSeed, PUBLIC_KEY_HEX } from "./mldsa.js";
 import { enclavePost } from "./enrollment.js";
+import { membershipEngine } from "./membership.js";
 
 export { attestScope, enrollWithWallet } from "./enrollment.js";
 
@@ -88,9 +93,12 @@ export async function receiveKeysFromSeeds({ spendSeedHex, kemSeedHex }) {
   const ml = await mlKem768();
   const { publicKey, secretKey } = ml.keygen(seed);
   const spend = await keyFromSeed(spendSeedHex);
+  const spendSecretHex = await sha256Hex(concat(encoder.encode("shynotes-spend-secret-v1\0"), fromHex(spendSeedHex)));
   return {
     spend,
     spendPubHex: spend.publicKeyHex,
+    spendSecretHex,
+    spendPointHex: await (await membershipEngine()).notePoint(spendSecretHex),
     kemPubHex: toHex(publicKey),
     /** The shared secret for a note's ciphertext (always returns; a wrong key gives a wrong secret). */
     decapsulate: async (cipherText) => ml.decapsulate(cipherText, secretKey),
@@ -105,42 +113,43 @@ export async function createReceiveKeys() {
   return receiveKeysFromSeeds({ spendSeedHex: spend.seedHex, kemSeedHex: toHex(kemSeed) });
 }
 
-/** What the spend key signs to ask for an address with this receive key. */
-export function addressRequestMessage(tenant, kemPubHex) {
-  return `shynotes-address-request-v1:${tenant}:${kemPubHex}`;
+/** What the device key signs to ask for an address with this receive key and spend point. */
+export function addressRequestMessage(tenant, kemPubHex, spendPointHex) {
+  return `shynotes-address-request-v2:${tenant}:${kemPubHex}:${spendPointHex}`;
 }
 
 /**
  * A reusable receive address from the enclave. enrollment: {identity_hash,
  * idv_attestation_sig (base64)} for receiveScope(tenant) and keys.spendPubHex.
- * Returns {tenant, kem_pub, spend_pub, holder, sig}: give it to payers.
+ * Returns {tenant, kem_pub, spend_pub, spend_point, holder, sig}: give it to payers.
  */
 export async function requestReceiveAddress({ gateBase, ledger, tenant, keys, enrollment, fetchImpl }) {
   receiveScope(tenant);
   if (!HEX32.test(enrollment?.identity_hash || "") || typeof enrollment.idv_attestation_sig !== "string") throw new Error("an enrollment for the receive scope is required");
-  const proof = toBase64(await keys.spend.sign(encoder.encode(addressRequestMessage(tenant, keys.kemPubHex))));
+  const proof = toBase64(await keys.spend.sign(encoder.encode(addressRequestMessage(tenant, keys.kemPubHex, keys.spendPointHex))));
   const address = await enclavePost(gateBase, "/notes/address", {
-    ledger, tenant, kem_pub: keys.kemPubHex, spend_pub: keys.spendPubHex,
+    ledger, tenant, kem_pub: keys.kemPubHex, spend_pub: keys.spendPubHex, spend_point: keys.spendPointHex,
     identity_hash: enrollment.identity_hash, idv_attestation_sig: enrollment.idv_attestation_sig, proof,
   }, fetchImpl);
-  if (address.spend_pub !== keys.spendPubHex || address.kem_pub !== keys.kemPubHex || address.tenant !== tenant) throw new Error("unexpected address response");
+  if (address.spend_pub !== keys.spendPubHex || address.spend_point !== keys.spendPointHex || address.kem_pub !== keys.kemPubHex || address.tenant !== tenant) throw new Error("unexpected address response");
   return address;
 }
 
 function checkAddressShape(a) {
-  if (!a || typeof a.tenant !== "string" || !PUBLIC_KEY_HEX.test(a.spend_pub || "") || typeof a.kem_pub !== "string"
+  if (!a || typeof a.tenant !== "string" || !PUBLIC_KEY_HEX.test(a.spend_pub || "") || !HEX32.test(a.spend_point || "") || typeof a.kem_pub !== "string"
     || !/^[0-9a-f]+$/.test(a.kem_pub) || a.kem_pub.length !== KEM_PUBLIC_KEY_BYTES * 2 || typeof a.holder !== "string" || typeof a.sig !== "string") {
     throw new Error("not a receive address");
   }
 }
 
-/** The address's id: what a payment's signature binds each output to. */
+/** The address's id (what the enclave signs). */
 export function addressId(a) {
-  return sha256Hex(`shynotes-address-v1\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.holder}`);
+  return sha256Hex(`shynotes-address-v2\0${a.tenant}\0${a.kem_pub}\0${a.spend_pub}\0${a.spend_point}\0${a.holder}`);
 }
 
-export function noteOwner(spendPubHex, tagHex) {
-  return sha256Hex(`shynotes-owner-v1:${spendPubHex}:${tagHex}`);
+/** A note's owner: Poseidon2(spend point || tag), as the chain's spend proof sees it. */
+export async function noteOwner(spendPointHex, tagHex) {
+  return (await membershipEngine()).noteOwner(spendPointHex, tagHex);
 }
 
 /** The one-time tag from a note's KEM shared secret. */
@@ -155,10 +164,17 @@ export function noteId(beaconHex, nonceHex, index) {
   return sha256Hex(concat(fromHex(beaconHex), fromHex(nonceHex), i));
 }
 
-// A committed asset's output also signs its commitment and masked amount.
+/**
+ * What a transfer fixes about its outputs (core shynotes.OutputsHash): per
+ * note "owner:amount:sha256(kem_ct)", or on a committed asset
+ * "owner:commitment:amount_ct:sha256(kem_ct)"; the chain recomputes it.
+ */
 export async function outputsHash(outputs) {
   const lines = [];
-  for (const o of outputs) lines.push(`${o.amount}:${await sha256Hex(String(o.kem_ct))}:${o.owner_hash}:${await addressId(o.address)}` + (o.commitment !== undefined ? `:${o.commitment}:${o.amount_ct}` : ""));
+  for (const o of outputs) {
+    const k = await sha256Hex(String(o.kem_ct));
+    lines.push(o.commitment !== undefined ? `${o.owner_hash}:${o.commitment}:${o.amount_ct}:${k}` : `${o.owner_hash}:${o.amount}:${k}`);
+  }
   return sha256Hex(lines.join("\n"));
 }
 
@@ -188,11 +204,16 @@ function unmaskAmount(amountCt, mask) {
   return v <= BigInt(MAX_SUPPLY) ? Number(v) : null;
 }
 
-/** The 32 bytes the spend keys (pay) and the tenant authority (mint, burn) sign. */
+/** The 32 bytes a payment's spend proof is bound to (core shynotes.PayMessage). */
+export async function payMessage({ data }) {
+  const inputs = (data.inputs || []).map((i) => i.note_id).join(",");
+  return sha256(`shynotes-pay-v2\0${data.scoping_id}\0${data.submission_nonce}\0${data.beacon_block_hash}\0${data.burn || ""}\0${inputs}\0${await outputsHash(data.outputs)}`);
+}
+
+/** The 32 bytes the tenant authority signs on a mint or a burning payment (to the gate). */
 export async function notesMessage(tenant, { op, data }) {
   const issuance = op === "mint" ? data.issuance_id : data.burn;
-  const inputs = (data.inputs || []).map((i) => i.note_id).join(",");
-  return sha256(`shynotes-${op}-v1\0${tenant}\0${data.scoping_id}\0${data.submission_nonce}\0${data.beacon_block_hash}\0${issuance || ""}\0${inputs}\0${await outputsHash(data.outputs)}`);
+  return sha256(`shynotes-${op}-authority-v2\0${tenant}\0${data.scoping_id}\0${data.submission_nonce}\0${data.beacon_block_hash}\0${issuance || ""}\0${(data.inputs || []).map((i) => i.note_id).join(",")}\0${await outputsHash(data.outputs)}`);
 }
 
 /**
@@ -207,7 +228,7 @@ export async function payTo(address, amount, { committed = false, assetId } = {}
   if (!Number.isSafeInteger(amount) || amount < 1) throw new Error("an amount is a positive integer in the asset's smallest unit");
   const { cipherText, sharedSecret } = (await mlKem768()).encapsulate(fromHex(address.kem_pub));
   const tag = await tagFromSecret(sharedSecret);
-  const out = { amount, kem_ct: toBase64(cipherText), owner_hash: await noteOwner(address.spend_pub, tag), tag, address };
+  const out = { amount, kem_ct: toBase64(cipherText), owner_hash: await noteOwner(address.spend_point, tag), tag, address };
   if (!committed) return out;
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(assetId || "")) throw new Error("a committed output names its asset");
   const { blind, mask } = await amountKeys(sharedSecret);
@@ -230,7 +251,7 @@ export async function findMyNotes(records, keys) {
     if (ct.length !== KEM_CIPHERTEXT_BYTES) continue;
     const secret = await keys.decapsulate(ct);
     const tag = await tagFromSecret(secret);
-    if (note.owner_hash !== await noteOwner(keys.spendPubHex, tag)) continue;
+    if (note.owner_hash !== await noteOwner(keys.spendPointHex, tag)) continue;
     if (note.payload.commitment === undefined) { mine.push({ note, tag, amount: note.payload.amount }); continue; }
     const { blind, mask } = await amountKeys(secret);
     let amount = null;
@@ -260,8 +281,9 @@ async function withIds(envelope) {
 }
 
 /**
- * A payment. spend: [{note, tag, keys, address}] -- notes from findMyNotes,
- * with the receive keys and address that own them. outputs: from payTo,
+ * A payment. spend: [{note, tag, keys, address}] -- notes from findMyNotes
+ * (1 to 8), with the receive keys and address that own them. One spend
+ * proof covers them all. outputs: from payTo,
  * summing to the notes spent (less burnAmount when burn names a pending
  * burn issuance; the tenant authority then co-signs with signAsAuthority).
  * Returns {envelope, noteIds}.
@@ -274,10 +296,10 @@ export async function buildPay({ tenant, assetId, beacon, spend, outputs, burn }
     if (!HEX32.test(burn)) throw new Error("burn is a pending issuance id");
     data.burn = burn;
   }
+  if (spend.length > 8) throw new Error("a payment spends at most 8 notes; pay yourself first to combine them");
   const envelope = { op: "pay", data };
-  const message = await notesMessage(tenant, envelope);
-  data.signatures = [];
-  for (const s of spend) data.signatures.push(toBase64(await s.keys.spend.sign(message)));
+  const proof = await (await membershipEngine()).proveSpend({ inputs: spend.map((s) => ({ secretHex: s.keys.spendSecretHex, tagHex: s.tag })), msg: await payMessage(envelope) });
+  data.proof = toBase64(proof);
   return withIds(envelope);
 }
 
@@ -309,11 +331,15 @@ export async function planPayment({ mine, amount, payee, changeAddress, committe
   const spend = [];
   let total = 0;
   for (const m of sorted) {
-    if (total >= amount) break;
+    if (total >= amount || spend.length === 8) break;
     spend.push(m);
     total += m.amount;
   }
-  if (total < amount) throw Object.assign(new Error("insufficient funds"), { code: "insufficient_funds" });
+  if (total < amount) {
+    const all = mine.reduce((t, m) => t + m.amount, 0);
+    if (all >= amount) throw Object.assign(new Error("more than 8 notes needed: pay yourself first to combine them"), { code: "combine_notes" });
+    throw Object.assign(new Error("insufficient funds"), { code: "insufficient_funds" });
+  }
   const options = { committed, assetId };
   const outputs = [await payTo(payee, amount, options)];
   if (total > amount) outputs.push(await payTo(changeAddress, total - amount, options));
