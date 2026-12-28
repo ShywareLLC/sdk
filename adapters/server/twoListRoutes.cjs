@@ -168,11 +168,13 @@ function submissionId(beaconHex, nonceHex) {
  * @param {function[]}[o.middleware]   e.g. [requireAuth] in front of submit
  * @param {string}   o.authorityPubKeyHex the admission gate's ML-DSA-65 key (hex): envelopes
  *                                   it did not enroll, or not signed by their device, are refused
- * @param {string}  [o.locationProof]  the location secret shared with the ledger API (>= 32 bytes)
+ * @param {string}  [o.locationProof]  the location secret shared with the ledger API (>= 32 bytes);
+ *                                   default: the mode-600 file SHYWARE_LOCATION_PROOF_FILE names
  * @param {function}[o.fetchImpl]
  */
 function mountTwoListRoutes(app, o) {
-  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], locationProof, fetchImpl = globalThis.fetch } = o || {};
+  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], fetchImpl = globalThis.fetch } = o || {};
+  const locationProof = o?.locationProof !== undefined ? o.locationProof : deploymentLocationProof();
   if (locationProof !== undefined && String(locationProof).length < 32) throw new Error("mountTwoListRoutes: locationProof must be at least 32 bytes");
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountTwoListRoutes: tenant is required");
   if (!mldsa.PUB_HEX.test(authorityPubKeyHex || "")) throw new Error("mountTwoListRoutes: authorityPubKeyHex (ML-DSA-65, hex) is required");
@@ -399,6 +401,17 @@ function mountTwoListRoutes(app, o) {
       })).catch((err) => console.error(`two-list linkage for ${tenant}: ${err.message}`));
     }
   }
+}
+
+// The deployment's location secret (one for every consumer on the host, the
+// file shyware-api --location-secret-file reads), or undefined.
+function deploymentLocationProof() {
+  const file = process.env.SHYWARE_LOCATION_PROOF_FILE;
+  if (!file) return undefined;
+  const fs = require("node:fs");
+  const info = fs.statSync(file);
+  if ((info.mode & 0o077) !== 0) throw new Error(`${file} must be readable only by its owner`);
+  return fs.readFileSync(file, "utf8").trim();
 }
 
 // The dispatch's exact bytes (an attestation may cover them), or null when a

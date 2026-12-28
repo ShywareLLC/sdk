@@ -276,3 +276,22 @@ test("cover traffic: a dummy and a checked envelope pass on as the dispatch's ex
   assert.equal(calls.at(-1).headers["X-Shyware-Location-Proof"], secret);
   assert.equal(p.code, 200);
 });
+
+test("the location secret defaults to the deployment's mode-600 file", async () => {
+  const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "loc-")), "secret");
+  fs.writeFileSync(file, "S".repeat(64) + "\n", { mode: 0o600 });
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => { calls.push(init.headers || {}); return { status: 200, json: async () => ({}) }; };
+  process.env.SHYWARE_LOCATION_PROOF_FILE = file;
+  try {
+    const app = fakeApp();
+    mountTwoListRoutes(app, { tenant: "keybox", authorityPubKeyHex, fetchImpl });
+    await call(app.routes["GET /api/ledger/presence"], { ip: "172.64.1.1", get: (h) => (h === "cf-ipcountry" ? "DE" : undefined), params: {} });
+    assert.equal(calls[0]["X-Shyware-Location-Proof"], "S".repeat(64));
+    fs.chmodSync(file, 0o644);
+    assert.throws(() => mountTwoListRoutes(fakeApp(), { tenant: "keybox", authorityPubKeyHex, fetchImpl }), /only by its owner/);
+  } finally {
+    delete process.env.SHYWARE_LOCATION_PROOF_FILE;
+  }
+});
