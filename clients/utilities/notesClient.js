@@ -27,7 +27,7 @@
 // rare amount can identify its holder, as a rare vote weight can.
 
 import { generateKey, keyFromSeed, PUBLIC_KEY_HEX } from "./mldsa.js";
-import { enclavePost } from "./enrollment.js";
+import { deviceProof, enclavePost } from "./enrollment.js";
 import { membershipEngine } from "./membership.js";
 
 export { attestScope, enrollWithWallet } from "./enrollment.js";
@@ -350,6 +350,61 @@ export async function planPayment({ mine, amount, payee, changeAddress, committe
  * Talks to the consumer's own server (twoListRoutes.cjs with core "notes"):
  * GET beacon, assets, records/:asset, issuances/:asset; POST submit.
  */
+/** What a device signs to ask the RA which of its person's notes to recover (as recoveryTargetMessage in twoListClient.js). */
+export const notesRecoveryTargetMessage = (tenant, assetId, identityHash, timestamp) =>
+  `shyware-recovery-target:v1:${tenant}/notes/${assetId}:${identityHash}:${timestamp}`;
+
+/**
+ * Registers a receive address with the tenant's reconciling authority, so
+ * notes paid to it can be recovered after a lost phone. enrollment: the
+ * receive-scope enrollment the address was issued from. Call once per address.
+ */
+export async function registerReceiveAddress({ client, address, enrollment }) {
+  checkAddressShape(address);
+  return client.registerAddress({ address, identity_hash: enrollment.identity_hash, idv_attestation_sig: enrollment.idv_attestation_sig });
+}
+
+/**
+ * After a lost phone: moves the person's notes of an asset to this device's
+ * new address. The new device has its Didit credential (device), new receive
+ * keys and an address for them, issued from enrollment (receive scope, the
+ * same identity_hash). The RA names the notes by id, the enclave approves this
+ * exact move (inputs, outputs), the RA co-signs, and the gate and the chain
+ * check both. Public assets only. Returns {queued, noteIds, inputs, amount};
+ * null when there is nothing to recover.
+ */
+export async function recoverNotes({ client, gateBase, ledger, tenant, assetId, device, keys, address, enrollment, now = () => Math.floor(Date.now() / 1000), fetchImpl = globalThis.fetch }) {
+  checkAddressShape(address);
+  if (address.spend_pub !== keys.spendPubHex) throw new Error("the address isn't these keys'");
+  const timestamp = now();
+  const sig = await keys.spend.sign(encoder.encode(notesRecoveryTargetMessage(tenant, assetId, enrollment.identity_hash, timestamp)));
+  let target;
+  try {
+    target = await client.recoveryTarget({ scoping_id: assetId, identity_hash: enrollment.identity_hash, device_pub_key: keys.spendPubHex,
+      idv_attestation_sig: enrollment.idv_attestation_sig, timestamp, device_sig: toBase64(sig) });
+  } catch (e) {
+    if (e.status === 404) return null;
+    throw e;
+  }
+  const { records } = await client.records(assetId);
+  const live = new Map((records?.submissions || []).map((n) => [n.submission_id, n]));
+  const inputs = (target.note_ids || []).filter((id) => live.has(id)).slice(0, 32);
+  if (!inputs.length) return null;
+  const amount = inputs.reduce((t, id) => t + live.get(id).payload.amount, 0);
+  if (!Number.isSafeInteger(amount) || amount < 1) throw new Error("only a public asset's notes can be recovered");
+  const outputs = [await payTo(address, amount)];
+  const data = { ...base({ assetId, beacon: await client.beacon() }), inputs, outputs };
+  const scope = `${tenant}/notes/${assetId}`;
+  const approval = await enclavePost(gateBase, "/recovery/tenant/authorize", { ledger, scope, op: "recover", voter_pub_key: keys.spendPubHex,
+    data: { scoping_id: assetId, identity_hash: enrollment.identity_hash, inputs, submission_nonce: data.submission_nonce, beacon_block_hash: data.beacon_block_hash,
+      outputs_hash: await outputsHash(outputs) },
+    ...(await deviceProof({ device, devicePubHex: keys.spendPubHex, scope })) }, fetchImpl);
+  const { reconciliation_signature, chain_reconciliation_signature } = await client.cosignRecovery(approval);
+  data.recovery_authorization = { ...approval, reconciliation_signature, chain_reconciliation_signature };
+  const { envelope, noteIds } = await withIds({ op: "recover", data });
+  return { queued: await client.submit(envelope), noteIds, inputs, amount };
+}
+
 export function createNotesClient({ base: root = "/api/notes", fetchImpl = globalThis.fetch, getHeaders } = {}) {
   const prefix = root.replace(/\/$/, "");
   async function call(path, init = {}) {
@@ -369,6 +424,12 @@ export function createNotesClient({ base: root = "/api/notes", fetchImpl = globa
     },
     issuances: (assetId) => call(`/issuances/${encodeURIComponent(assetId)}`),
     submit: (envelope) => call("/submit", { method: "POST", body: JSON.stringify(envelope) }),
+    /** The RA (reconcilingAuthority.cjs, mounted at this base): a receive address for recovery. */
+    registerAddress: (body) => call("/recovery/address", { method: "POST", body: JSON.stringify(body) }),
+    /** The RA: this identity's live note ids. */
+    recoveryTarget: (body) => call("/recovery/target", { method: "POST", body: JSON.stringify(body) }),
+    /** The RA's co-signature on the enclave's recovery approval. */
+    cosignRecovery: (approval) => call("/recovery/cosign", { method: "POST", body: JSON.stringify(approval) }),
     /** This device's notes of an asset and their total. */
     async balance(assetId, keys) {
       const { records } = await this.records(assetId);

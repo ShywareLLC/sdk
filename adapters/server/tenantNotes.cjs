@@ -38,8 +38,11 @@ const client = async () => (notesClient ||= await import("../../clients/utilitie
  *   authorityKey: the tenant authority's ML-DSA-65 private key (32-byte seed
  *     in hex, a PEM, or a KeyObject), whose public key the manifest names in
  *     governance.authority_keys.
+ *   onQueued: the RA's linkage hook, called with {core: "notes", op, scoping_id,
+ *     data} for every envelope this queues (mints, co-signed burns), as
+ *     twoListRoutes calls it for holders' payments.
  */
-function createTenantNotes({ tenant, chainId, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
+function createTenantNotes({ tenant, chainId, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, onQueued } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createTenantNotes: tenant is required");
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantNotes: chainId (shyconfig app.chain_id) is required");
   const authority = mldsa.privateKey(authorityKey, "createTenantNotes: authorityKey");
@@ -65,7 +68,13 @@ function createTenantNotes({ tenant, chainId, authorityKey, apiBase = "http://12
     return body;
   }
 
-  const queue = (envelope) => call(`/${tenant}/notes/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(envelope) }, "The ledger API refused the envelope");
+  async function queue(envelope) {
+    const body = await call(`/${tenant}/notes/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(envelope) }, "The ledger API refused the envelope");
+    if (typeof onQueued === "function") {
+      await Promise.resolve(onQueued({ core: "notes", op: envelope.op, scoping_id: envelope.data?.scoping_id, data: envelope.data })).catch((err) => console.error(`notes linkage for ${tenant}: ${err.message}`));
+    }
+    return body;
+  }
   const beacon = () => call("/beacon");
   const query = (what, assetId) => call(`/${tenant}/notes/query/${what}/${encodeURIComponent(assetId)}`);
 
