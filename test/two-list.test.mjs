@@ -295,3 +295,44 @@ test("the location secret defaults to the deployment's mode-600 file", async () 
     delete process.env.SHYWARE_LOCATION_PROOF_FILE;
   }
 });
+
+test("a write-only answer from the ledger API keeps no linkage; attestation rides only a dispatch", async () => {
+  const { DISPATCH_BYTES } = require("../adapters/server/twoListRoutes.cjs");
+  const { encodeDispatch } = await import("../adapters/ledger/coverTraffic.js");
+  const pad = (o) => { const j = JSON.stringify(o); return Buffer.concat([Buffer.from(j), Buffer.alloc(DISPATCH_BYTES - Buffer.byteLength(j), " ")]); };
+  let posture = "write_only";
+  const calls = [], linked = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, headers: init.headers || {}, body: init.body });
+    if (url.endsWith("/dispatch")) return { status: 200, arrayBuffer: async () => pad({ status: 202, body: { submission_id: "x", posture } }) };
+    return { status: url.endsWith("/register") ? 200 : 202, json: async () => ({ queued: true, posture }) };
+  };
+  const app = fakeApp();
+  mountTwoListRoutes(app, { tenant: "keybox", authorityPubKeyHex, scopes: ["vault-1"], fetchImpl, locationProof: "L".repeat(48), onQueued: (l) => linked.push(l) });
+  const { keypair, devicePubHex } = await createDeviceKey();
+  const envelope = async () => (await buildEnvelope({ op: "submit", scope, keypair, devicePubHex, enrollment: enrolled(devicePubHex), beacon, payload: { a: 1 } })).envelope;
+  const headers = { "cf-ipcountry": "DE", "x-shyware-posture": "write_only", "x-attest-token": "k:a:" + "0".repeat(64), "x-attest-platform": "ios" };
+  const req = (body) => ({ body, params: {}, ip: "172.64.1.1", get: (h) => headers[h.toLowerCase()] });
+
+  assert.equal((await call(app.routes["POST /api/ledger/submit"], req(await envelope()))).code, 202);
+  assert.equal(linked.length, 0, "write-only: no linkage");
+  assert.equal(calls[0].headers["X-Shyware-Country"], "DE");
+  assert.equal(calls[0].headers["X-Shyware-Posture"], "write_only");
+  assert.equal(calls[0].headers["X-Attest-Token"], undefined, "a re-encoded /submit body can't carry the device's attestation");
+
+  posture = "recoverable";
+  assert.equal((await call(app.routes["POST /api/ledger/submit"], req(await envelope()))).code, 202);
+  assert.equal(linked.length, 1);
+
+  posture = "write_only";
+  const res = { status() { return this; }, json() { return this; }, set() { return this; }, send(b) { this.sent = b; return this; } };
+  await app.routes["POST /api/ledger/dispatch"][0](req(Buffer.from(encodeDispatch("store", await envelope(), ["store"]))), res);
+  assert.equal(res.sent.length, DISPATCH_BYTES);
+  assert.equal(calls.at(-1).headers["X-Attest-Token"], headers["x-attest-token"]);
+  assert.equal(calls.at(-1).headers["X-Attest-Platform"], "ios");
+  assert.equal(linked.length, 1, "a write-only dispatch keeps no linkage either");
+
+  assert.equal((await call(app.routes["POST /api/ledger/attest/register"], { body: { keyId: "k" }, params: {} })).code, 400);
+  assert.equal((await call(app.routes["POST /api/ledger/attest/register"], { body: { keyId: "k", attestation: "a", challenge: "c" }, params: {} })).code, 200);
+  assert.equal(calls.at(-1).url, "http://127.0.0.1:8095/v1/keybox/attest/register");
+});
