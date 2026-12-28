@@ -130,6 +130,7 @@ function notesSigned(tenant, { op, data }, authorityKey) {
     const addresses = [...inputs.map((i) => i?.address), ...data.outputs.map((o) => o?.address)];
     if (addresses.some((a) => !a || a.tenant !== tenant || !mldsa.PUB_HEX.test(a.spend_pub || "") || !HEX32.test(a.spend_point || "") || !mldsa.verify(authorityKey, addressMessage(a), Buffer.from(String(a.sig || ""), "base64")))) return false;
     if (op === "mint") return true; // the gate checks the tenant authority's signature against the manifest
+    if (op === "recover") return true; // no spend proof: the enclave's approval and the RA's co-sign stand in for the lost key
     const proof = Buffer.from(String(data.proof || ""), "base64");
     return inputs.length > 0 && proof.length > 0 && proof.length <= 256 * 1024;
   } catch {

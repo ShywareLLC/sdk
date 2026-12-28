@@ -12,7 +12,7 @@ import { recoverNotes, createReceiveKeys, payTo, noteId, outputsHash, notesRecov
 
 const require = createRequire(import.meta.url);
 const { createReconcilingAuthority, addressId } = require("../adapters/server/reconcilingAuthority.cjs");
-const { enrollmentDigest } = require("../adapters/server/twoListRoutes.cjs");
+const { enrollmentDigest, mountTwoListRoutes } = require("../adapters/server/twoListRoutes.cjs");
 const N = require("../../idv-enclave/notesPublication.cjs");
 const approvals = require("../../idv-enclave/recoveryAuthorizations.cjs");
 const { recordsRoot } = require("../../idv-enclave/twoListPublication.cjs");
@@ -102,6 +102,24 @@ test("a lost phone's notes: registered addresses, the RA's target and co-sign, t
   assert.equal(out.amount, 100);
   assert.deepEqual(out.inputs, aliceNotes, "the new phone's own note stays where it is");
   assert.equal(submitted.op, "recover");
+
+  // The consumer's notes route forwards the recover (it carries no spend proof: the approval stands in).
+  const table = new Map();
+  const app = { get: (p, ...h) => table.set("GET " + p, h), post: (p, ...h) => table.set("POST " + p, h) };
+  const forwarded = [];
+  mountTwoListRoutes(app, { tenant: TENANT, core: "notes", authorityPubKeyHex: hex(enclave), prefix: "/api/notes",
+    fetchImpl: async (url, init) => { forwarded.push(JSON.parse(init.body)); return new Response(JSON.stringify({ queued: true }), { status: 202 }); } });
+  const post = (body) => new Promise((resolve) => {
+    const handlers = table.get("POST /api/notes/submit");
+    const res = { statusCode: 200, status(c) { this.statusCode = c; return this; }, json(b) { resolve({ status: this.statusCode, body: b }); return this; } };
+    const run = (i) => handlers[i]({ body, params: {} }, res, () => run(i + 1));
+    run(0);
+  });
+  assert.equal((await post(submitted)).status, 202, "the route forwards a recover");
+  const unapproved = structuredClone(submitted);
+  delete unapproved.data.recovery_authorization;
+  assert.equal((await post(unapproved)).status, 403, "a recover without its approval stops at the route");
+  assert.equal(forwarded.length, 1);
 
   const moved = N.buildNotesRelease({ tenant: TENANT, asset_id: ASSET, snapshot: snapshot(), issuances: [], envelopes: [submitted],
     authorityKeys: [hex(authority)], beacons: { 9: BEACON }, reconcileKey: raKey.publicKey }, ctx);
