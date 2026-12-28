@@ -176,7 +176,7 @@ function mountTwoListRoutes(app, o) {
   if (core === "membership") {
     // The member registry zk polls prove membership in: every leaf, so a
     // device building its proof never names its own.
-    app.get(`${prefix}/registry`, (_req, res) => relay(res, `${root}/${tenant}/voting/query/membership`));
+    app.get(`${prefix}/registry`, (_req, res) => relay(res, `${root}/${tenant}/members/query/registry`));
     app.post(`${prefix}/submit`, ...middleware, async (req, res) => {
       const { op, data } = req.body || {};
       if (op !== "register" || !data || typeof data !== "object" || data.scoping_id !== "registry") return res.status(400).json({ error: "a registration is {op: register, data} for scoping_id registry" });
