@@ -12,7 +12,7 @@
  *   release; recoverAndChangeVote after an erase.
  *
  * Server side: adapters/server/orgRoles.cjs and tenantGovernance.cjs.
- * See docs.shyware.fyi/docs/sdk/web/governance.
+ * See docs.shyware.fyi/sdk/web/governance.
  */
 
 export const SHARES_MANIFEST_CONTRACT_VERSION = "shyshares-v1";
@@ -67,7 +67,7 @@ export function assertSharesManifest(shyconfig) {
 
 const RETIRED =
   "The shyshares REST client is retired: no server serves /organizations, /proposals or /ballots. " +
-  "Use createOrgClient with the tenant governance adapters (docs.shyware.fyi/docs/sdk/web/governance).";
+  "Use createOrgClient with the tenant governance adapters (docs.shyware.fyi/sdk/web/governance).";
 
 /** Retired. Throws; see the file header for the tenant flow that replaces it. */
 export function createSharesClient() {
