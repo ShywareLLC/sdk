@@ -25,7 +25,9 @@
 //   commitment  one sealed ballot per person per item (List 1: a commitment;
 //               List 2: the enclave's identity hash; nothing pairs them). The
 //               ballot key then hands the operator its terms, checked against
-//               the ballot's commitment on the chain and kept sealed.
+//               the ballot's commitment on the chain and kept sealed, with
+//               the key's signature over them (so a disputed award or plan can
+//               be checked against what the committer signed).
 //   own read    by the ballot key, or (no key on this phone) through the RA
 //               from a safe country; only a live ballot's terms are read.
 //   pause       pause/resume the item's poll (no timers).
@@ -47,6 +49,8 @@ class ProgramError extends Error {
   constructor(status, message, code) { super(message); this.status = status; this.code = code; }
 }
 const refuse = (status, message, code) => { throw new ProgramError(status, message, code); };
+/** Terms without the kept proof (the ballot key and its signature over them). */
+const bare = (t) => { if (!t || !("_proof" in t)) return t; const { _proof, ...rest } = t; return rest; };
 
 /** An Express handler that answers JSON, and a ProgramError's status and code. */
 const reply = (fn, ok = 200) => async (req, res) => {
@@ -118,13 +122,23 @@ function mountSealedProgram(app, o) {
     const id = row[ID];
     const ballots = new Set((await liveBallots(id)).map((v) => v.ballot_id));
     const { rows } = await db.query(`SELECT * FROM ${termsTable} WHERE ${ID} = $1`, [id]);
-    return rows.filter((r) => ballots.has(r.ballot_id)).map((r) => ({ ballot_id: r.ballot_id, ...unseal(r.terms_ct, termsAad(id, r.owner_hash)) }));
+    return rows.filter((r) => ballots.has(r.ballot_id)).map((r) => ({ ballot_id: r.ballot_id, ...bare(unseal(r.terms_ct, termsAad(id, r.owner_hash))) }));
   }
   /** Every terms row opened, by ballot id (operator side only; live or not). */
   async function allTerms(row) {
     const id = row[ID];
     const { rows } = await db.query(`SELECT * FROM ${termsTable} WHERE ${ID} = $1`, [id]);
-    return new Map(rows.map((r) => [r.ballot_id, unseal(r.terms_ct, termsAad(id, r.owner_hash))]));
+    return new Map(rows.map((r) => [r.ballot_id, bare(unseal(r.terms_ct, termsAad(id, r.owner_hash)))]));
+  }
+  /** Each live ballot's signed terms as the ballot key signed them: what an award or plan can be checked against. */
+  async function signedTerms(row) {
+    const id = row[ID];
+    const ballots = new Set((await liveBallots(id)).map((v) => v.ballot_id));
+    const { rows } = await db.query(`SELECT * FROM ${termsTable} WHERE ${ID} = $1`, [id]);
+    return rows.filter((r) => ballots.has(r.ballot_id)).map((r) => {
+      const t = unseal(r.terms_ct, termsAad(id, r.owner_hash));
+      return { ballot_id: r.ballot_id, terms: bare(t), proof: t._proof || null };
+    });
   }
 
   // ── Commitments: sealed ballots (twoListRoutes, core "voting") + the RA ──
@@ -159,14 +173,14 @@ function mountSealedProgram(app, o) {
     if (ballot.voter_pub_key_hash !== owner) refuse(403, "that ballot is not this key's", "not_owner");
     if (ballot.commitment !== rules.sealedCommitment(c[ID], [o.choiceOf(terms)], b.salt)) refuse(422, "the terms do not open the ballot's commitment", "commitment_mismatch");
     await db.query(`UPSERT INTO ${termsTable} (${ID}, owner_hash, ballot_id, terms_ct, updated_at) VALUES ($1,$2,$3,$4, now())`,
-      [c[ID], owner, b.ballot_id, seal(terms, termsAad(c[ID], owner))]);
+      [c[ID], owner, b.ballot_id, seal({ ...terms, _proof: { voter_pub_key: b.voter_pub_key, signature: b.signature } }, termsAad(c[ID], owner))]);
     return { ok: true, [ID]: c[ID], ballot_id: b.ballot_id, choice: o.choiceOf(terms), ...(o.termsReply ? o.termsReply(terms) : {}) };
   }, 201));
 
   async function mine(c, row) {
     // Only a live ballot's terms: after a change or a recovery the old key reads nothing.
     if (!row || !(await liveBallots(c[ID])).some((v) => v.ballot_id === row.ballot_id)) refuse(404, "no terms for this commitment", "not_found");
-    const terms = unseal(row.terms_ct, termsAad(c[ID], row.owner_hash));
+    const terms = bare(unseal(row.terms_ct, termsAad(c[ID], row.owner_hash)));
     return { [ID]: c[ID], ballot_id: row.ballot_id, ...(await o.mineView(c, terms, row.ballot_id)) };
   }
 
@@ -250,7 +264,7 @@ function mountSealedProgram(app, o) {
     if (!rows[0]) refuse(409, `the ${items.replace(/s$/, "")} changed; try again`, "conflict");
   }
 
-  return { tenant: TENANT, polls, ra, served, init, need, itemRow, liveBallots, liveTerms, allTerms, seal, unseal, signHex, state, setState,
+  return { tenant: TENANT, polls, ra, served, init, need, itemRow, liveBallots, liveTerms, allTerms, signedTerms, seal, unseal, signHex, state, setState,
     enabled: Boolean(polls), raOn: Boolean(o.raSeed) };
 }
 
