@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.78",
+  "version": "0.13.79",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -73,6 +73,10 @@
     "./adapters/server/sealer": {
       "require": "./adapters/server/sealer.cjs",
       "default": "./adapters/server/sealer.cjs"
+    },
+    "./adapters/server/sealedProgram": {
+      "require": "./adapters/server/sealedProgram.cjs",
+      "default": "./adapters/server/sealedProgram.cjs"
     },
     "./adapters/server/ballotRules": {
       "require": "./adapters/server/ballotRules.cjs",
