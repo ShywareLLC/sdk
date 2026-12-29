@@ -86,7 +86,8 @@ test("messenger end to end: conversations, invites, one enrollment per message, 
     enrolls.push({ uid, ...b });
     assert.match(b.message_nonce, /^[0-9a-f]{64}$/);
     const identity_hash = crypto.createHash("sha256").update(`${uid}\n${b.scope}\n${b.message_nonce}`).digest("hex");
-    const idv_attestation_sig = crypto.sign(null, enrollmentDigest(b.device_pub_key, b.scope, identity_hash), gate.privateKey).toString("base64");
+    // As the enclave signs a message's enrollment: bound to that message's own entry id.
+    const idv_attestation_sig = crypto.sign(null, crypto.createHash("sha256").update(b.device_pub_key + b.scope + identity_hash + ":entry:" + b.message_nonce).digest(), gate.privateKey).toString("base64");
     return { ok: true, status: 200, json: async () => ({ identity_hash, idv_attestation_sig }) };
   };
   const seen = [];

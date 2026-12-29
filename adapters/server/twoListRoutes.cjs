@@ -133,7 +133,10 @@ function envelopeSigned({ op, data }, scope, authorityKey, entry) {
     const message = `${op}:${data.submission_nonce}:${scope}:${payloadHash}`;
     if (!mldsa.verify(data.device_pub_key, message, Buffer.from(data.device_sig || "", "base64"))) return false;
     const enrolled = (suffix) => mldsa.verify(authorityKey, crypto.createHash("sha256").update(data.device_pub_key + scope + data.identity_hash + suffix).digest(), data.idv_attestation_sig);
-    return Boolean((entry && enrolled(":entry:" + submissionId(data.beacon_block_hash, data.submission_nonce))) || (entry !== "required" && enrolled("")));
+    // A per-entry enrollment names its entry: a new entry's own id, or, for a
+    // withdraw or replace, the entry it acts on (enrolled for this same key).
+    const entryId = (op === "withdraw" || op === "replace") && HEX32.test(data.old_submission_id || "") ? data.old_submission_id : submissionId(data.beacon_block_hash, data.submission_nonce);
+    return Boolean((entry && enrolled(":entry:" + entryId)) || (entry !== "required" && enrolled("")));
   } catch {
     return false;
   }
