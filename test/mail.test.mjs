@@ -9,6 +9,7 @@ import { verify as mldsaVerify } from "../clients/utilities/mldsa.js";
 import { passkeyKeySource, mailKeySeedsFromRoot } from "../clients/utilities/passkeyKeys.js";
 import { submissionId } from "../clients/utilities/twoListClient.js";
 import { nodeKey } from "./_mldsa.mjs";
+import { withDispatch } from "./_dispatch.mjs";
 
 const require = createRequire(import.meta.url);
 const { createTenantMail, mountMailRoutes, addressHash } = require("../adapters/server/tenantMail.cjs");
@@ -93,6 +94,7 @@ function fakeLedger() {
     }
     return ok(404, { error: "no route " + u.pathname });
   };
+  ledger.fetch = withDispatch(ledger.fetch, "keybox-mail", "chat");
   return ledger;
 }
 

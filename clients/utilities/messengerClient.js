@@ -75,7 +75,7 @@ export function createMessenger({ tenant, ledger, gateBase, getIdToken, getHeade
   const root = base.replace(/\/$/, "");
   // Envelopes go out without the account's headers: each proves itself by its
   // enrollment, and the server never sees an account next to a message.
-  const chain = createTwoListClient({ base: `${root}/ledger`, fetchImpl });
+  const chain = createTwoListClient({ base: `${root}/ledger`, core: "chat", fetchImpl });
   const keys = new Map();
 
   async function api(path, init = {}) {

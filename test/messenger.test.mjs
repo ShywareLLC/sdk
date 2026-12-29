@@ -7,6 +7,7 @@ import express from "express";
 import { createMessenger, sealMessage, openMessage, MESSAGE_CONTRACT } from "../clients/utilities/messengerClient.js";
 import { submissionId } from "../clients/utilities/twoListClient.js";
 import { nodeKey } from "./_mldsa.mjs";
+import { withDispatch } from "./_dispatch.mjs";
 
 const require = createRequire(import.meta.url);
 const { createTenantChat, mountMessengerRoutes } = require("../adapters/server/tenantChat.cjs");
@@ -68,11 +69,12 @@ test("messenger end to end: conversations, invites, one enrollment per message, 
     }
     return ok(404, { error: "no route " + u.pathname });
   };
-  const chat = createTenantChat({ tenant: "shychat", chainId: "testchain", authorityKey: authority.privateKey, sealerSecret: "5a".repeat(32), query, apiBase: "http://ledger.test", fetchImpl: ledgerFetch });
+  const ledgerApi = withDispatch(ledgerFetch, "shychat", "chat");
+  const chat = createTenantChat({ tenant: "shychat", chainId: "testchain", authorityKey: authority.privateKey, sealerSecret: "5a".repeat(32), query, apiBase: "http://ledger.test", fetchImpl: ledgerApi });
   const app = express();
   app.use(express.json());
   const signIn = (req, _res, next) => { req.uid = req.get("x-test-uid") || null; next(); };
-  mountMessengerRoutes(app, { chat, uidOf: (req) => req.uid, middleware: [signIn], authorityPubKeyHex: gate.hex, apiBase: "http://ledger.test", fetchImpl: ledgerFetch });
+  mountMessengerRoutes(app, { chat, uidOf: (req) => req.uid, middleware: [signIn], authorityPubKeyHex: gate.hex, apiBase: "http://ledger.test", fetchImpl: ledgerApi });
   const server = app.listen(0);
   const base = `http://127.0.0.1:${server.address().port}/api/messenger`;
 

@@ -17,6 +17,7 @@ import { deviceProof, enclavePost, hexToBase64 } from "./enrollment.js";
 import { submissionId, sha256Hex, recoveryTargetMessage } from "./twoListClient.js";
 import { proveMembership } from "./membership.js";
 import { toHex, toBase64 } from "./encoding.js";
+import { createTwoListClient } from "./twoListClient.js";
 
 const encoder = new TextEncoder();
 const HEX32 = /^[0-9a-f]{64}$/;
@@ -151,7 +152,8 @@ export async function authorizeRecovery({ gateBase, ledger, tenant, device, data
  * The consumer server's org, proposal and ballot routes (orgRoles.cjs,
  * tenantGovernance.cjs, twoListRoutes.cjs core "voting").
  */
-export function createOrgClient({ base = "/api/orgs", ledgerBase = "/api/ledger/voting", fetchImpl = globalThis.fetch, getHeaders } = {}) {
+export function createOrgClient({ base = "/api/orgs", ledgerBase = "/api/ledger/voting", fetchImpl = globalThis.fetch, getHeaders, transport, writeOnly } = {}) {
+  const chain = createTwoListClient({ base: ledgerBase, core: "voting", fetchImpl, getHeaders, transport, writeOnly });
   const join = (root, path) => root.replace(/\/$/, "") + path;
   async function call(url, init = {}) {
     const headers = { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(getHeaders ? await getHeaders() : {}) };
@@ -161,7 +163,6 @@ export function createOrgClient({ base = "/api/orgs", ledgerBase = "/api/ledger/
     return body;
   }
   const o = (p, init) => call(join(base, p), init);
-  const l = (p, init) => call(join(ledgerBase, p), init);
   const post = (body) => ({ method: "POST", body: JSON.stringify(body ?? {}) });
   const id = encodeURIComponent;
   return {
@@ -183,10 +184,14 @@ export function createOrgClient({ base = "/api/orgs", ledgerBase = "/api/ledger/
     deleteProposal: (orgId, pollId) => o(`/${id(orgId)}/proposals/${id(pollId)}`, { method: "DELETE" }),
     records: (orgId, pollId) => o(`/${id(orgId)}/proposals/${id(pollId)}/records`),
     fetchGrant: (orgId, pollId, holderRef) => o(`/${id(orgId)}/proposals/${id(pollId)}/grant`, post({ holder_ref: holderRef })),
-    beacon: () => l("/beacon"),
-    submitBallot: (envelope) => l("/submit", post(envelope)),
-    recoveryTarget: (body) => l("/recovery/target", post(body)),
-    cosignRecovery: (approval) => l("/recovery/cosign", post(approval)),
+    beacon: chain.beacon,
+    /** Sends a cast, change or reveal through the one submitter (a dispatch of kind "voting"). */
+    submitBallot: chain.submit,
+    presence: chain.presence,
+    startCoverTraffic: chain.startCoverTraffic,
+    stopCoverTraffic: chain.stopCoverTraffic,
+    recoveryTarget: chain.recoveryTarget,
+    cosignRecovery: chain.cosignRecovery,
     /** This key's ballot in the poll's records, or null. */
     async ownBallot(orgId, pollId, voterPubHex) {
       const { records } = await this.records(orgId, pollId);

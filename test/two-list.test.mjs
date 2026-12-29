@@ -356,3 +356,54 @@ test("recovery routes answer only from a country the ledger API allows for the t
   assert.throws(() => mountRecoveryRoutes(fakeApp(), { ra, prefix: "/x" }), /tenant is required/);
   assert.throws(() => recoveryLocationGate({}), /tenant is required/);
 });
+
+test("the one submitter sends a write as a fixed-size dispatch of its core, falls back to /submit, and fills cover-traffic slots", async () => {
+  const { createTwoListClient } = await import("../clients/utilities/twoListClient.js");
+  const { DISPATCH_BYTES } = await import("../adapters/ledger/coverTraffic.js");
+  const seen = [];
+  let dispatchRoute = true;
+  const fetchImpl = async (url, init = {}) => {
+    seen.push({ url, init });
+    if (url.endsWith("/dispatch")) {
+      if (!dispatchRoute) return new Response("{}", { status: 404 });
+      const d = JSON.parse(init.body);
+      const frame = d.kind === "dummy" ? { status: 202, body: {} } : { status: 202, body: { queued: true, submission_id: "s1", posture: "write_only", linkage: "kept" } };
+      return new Response(JSON.stringify(frame), { status: 200 });
+    }
+    return new Response(JSON.stringify({ queued: true, via: "submit" }), { status: 202 });
+  };
+  const c = createTwoListClient({ base: "/api/ledger", core: "chat", fetchImpl, writeOnly: true });
+  const out = await c.submit({ op: "submit", data: { a: 1 } });
+  assert.deepEqual(out, { queued: true, submission_id: "s1", posture: "write_only", linkage: "kept" });
+  const sent = seen.at(-1);
+  assert.equal(sent.url, "/api/ledger/dispatch");
+  assert.equal(sent.init.headers["Content-Type"], "application/octet-stream");
+  assert.equal(sent.init.headers["X-Shyware-Posture"], "write_only");
+  assert.equal(new TextEncoder().encode(sent.init.body).length, DISPATCH_BYTES);
+  assert.equal(JSON.parse(sent.init.body).kind, "chat");
+
+  // A refusal inside the frame is the inner status.
+  const refusing = createTwoListClient({ core: "store", fetchImpl: async () => new Response(JSON.stringify({ status: 403, body: { error: "not enrolled", code: "x" } }), { status: 200 }) });
+  await assert.rejects(refusing.submit({}), (e) => e.status === 403 && e.code === "x");
+
+  // An older server: one 404 on /dispatch, then plain /submit.
+  dispatchRoute = false;
+  const old = createTwoListClient({ core: "store", fetchImpl });
+  assert.equal((await old.submit({})).via, "submit");
+  const n = seen.length;
+  assert.equal((await old.submit({})).via, "submit");
+  assert.equal(seen.length, n + 1, "no second dispatch try");
+
+  // Cover traffic: the write waits for a slot; an empty slot sends a dummy.
+  dispatchRoute = true;
+  const covered = createTwoListClient({ core: "chat", fetchImpl });
+  covered.startCoverTraffic({ ratePerMinute: 600 });
+  const before = seen.length;
+  const queued = await covered.submit({ op: "submit" });
+  assert.equal(queued.submission_id, "s1");
+  await new Promise((r) => setTimeout(r, 250));
+  covered.stopCoverTraffic();
+  const kinds = seen.slice(before).map((x) => JSON.parse(x.init.body).kind);
+  assert.equal(kinds[0], "chat");
+  assert.ok(kinds.slice(1).every((k) => k === "dummy") && kinds.length >= 2, kinds.join(","));
+});

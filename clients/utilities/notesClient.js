@@ -43,6 +43,7 @@ import { keyFromSeed } from "./mldsa.js";
 import { enclavePost } from "./enrollment.js";
 import { membershipEngine, MAX_NOTE_AMOUNT } from "./membership.js";
 import { toHex, fromHex, toBase64, fromBase64, concat, sha256, sha256Hex } from "./encoding.js";
+import { createTwoListClient } from "./twoListClient.js";
 
 export { attestScope, enrollWithWallet } from "./enrollment.js";
 
@@ -426,8 +427,9 @@ export async function planRedemption({ mine, amount, changeAddress }) {
  * records/:asset, tree/:asset, nullifiers/:asset, issuances/:asset,
  * registry; POST submit, wire-half.
  */
-export function createNotesClient({ base: root = "/api/notes", fetchImpl = globalThis.fetch, getHeaders } = {}) {
+export function createNotesClient({ base: root = "/api/notes", fetchImpl = globalThis.fetch, getHeaders, transport, writeOnly } = {}) {
   const prefix = root.replace(/\/$/, "");
+  const chain = createTwoListClient({ base: root, core: "notes", fetchImpl, getHeaders, transport, writeOnly });
   async function call(path, init = {}) {
     const headers = { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(getHeaders ? await getHeaders() : {}) };
     const res = await fetchImpl(prefix + path, { ...init, headers });
@@ -450,7 +452,11 @@ export function createNotesClient({ base: root = "/api/notes", fetchImpl = globa
     issuances: (assetId) => call(`/issuances/${encodeURIComponent(assetId)}`),
     /** The tenant's member registry {leaves, roots}. */
     registry: () => call("/registry"),
-    submit: (envelope) => call("/submit", { method: "POST", body: JSON.stringify(envelope) }),
+    /** Sends a pay or mint through the one submitter (a dispatch of kind "notes"). */
+    submit: chain.submit,
+    presence: chain.presence,
+    startCoverTraffic: chain.startCoverTraffic,
+    stopCoverTraffic: chain.stopCoverTraffic,
     /** The RA's half of the wire key, sealed to the ticket's one-time key (pass as fetchWireKey's raHalf). */
     raHalf: (ticket) => call("/wire-half", { method: "POST", body: JSON.stringify({ ticket }) }),
     /** The person's unspent notes of an asset and their total. */

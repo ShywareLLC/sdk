@@ -172,7 +172,7 @@ export async function verifySegments(records, segmentHashes, { from = 0 } = {}) 
 export function createCamClient({ tenant, chainId, base = "/api/cam", enroll, keys, fetchImpl = globalThis.fetch } = {}) {
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "") || !chainId) throw new Error("createCamClient: tenant and chainId are required");
   const root = base.replace(/\/$/, "");
-  const ledger = createTwoListClient({ base: root, fetchImpl });
+  const ledger = createTwoListClient({ base: root, core: "cam", fetchImpl });
   async function call(path, init = {}) {
     const res = await fetchImpl(root + path, { ...init, headers: init.body ? { "Content-Type": "application/json" } : {} });
     const body = await res.json().catch(() => ({}));

@@ -122,7 +122,7 @@ export function createMail({ tenant, keySource = null, ledger, gateBase, ohttpCo
   if (!tenant) throw new Error("createMail: tenant is required");
   const needLedger = () => { if (!ledger || !gateBase || typeof getIdToken !== "function") throw new Error("Keybox x Shyware needs ledger, gateBase and getIdToken"); };
   const root = base.replace(/\/$/, "");
-  const chain = createTwoListClient({ base: `${root}/ledger`, fetchImpl });
+  const chain = createTwoListClient({ base: `${root}/ledger`, core: "chat", fetchImpl });
   const pinned = new Map(); // address -> {mailbox_id, version, kem_pub} last seen on the ledger
   const keyCache = new Map(); // `${mailbox_id}:${version}` -> keys
 

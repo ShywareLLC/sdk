@@ -26,6 +26,7 @@ export { walletEnrollmentMessage, enrollWithWallet, walletHolderRef, enrollWithA
 import { generateKey, keyFromSeed } from "./mldsa.js";
 import { deviceProof, enclavePost } from "./enrollment.js";
 import { toHex, fromHex, toBase64, sha256Hex } from "./encoding.js";
+import { CoverTrafficDispatcher, encodeDispatch } from "../../adapters/ledger/coverTraffic.js";
 export { sha256Hex };
 
 const encoder = new TextEncoder();
@@ -129,27 +130,94 @@ export async function buildEnvelope({ op, scope, keypair, devicePubHex, enrollme
  * Talks to the consumer's own server (twoListRoutes.cjs), which forwards to
  * the ledger API for its tenant: GET beacon, GET records/:scopingId, POST submit.
  */
-export function createTwoListClient({ base = "/api/ledger", fetchImpl = globalThis.fetch, getHeaders } = {}) {
+/**
+ * The one submitter every core's client uses (store, chat, mail, cam, notes,
+ * voting): the consumer server's twoListRoutes at `base`.
+ *
+ *   submit(envelope)  sends the envelope as a fixed-size dispatch
+ *                     (DISPATCH_BYTES, application/octet-stream) of kind
+ *                     `core`, so a real write looks like cover traffic. A
+ *                     server without /dispatch (404, 405, 415) gets /submit.
+ *                     With cover traffic running, the write takes the next
+ *                     scheduled slot instead of making a request of its own.
+ *                     Returns the server's answer ({queued, submission_id,
+ *                     posture, linkage, ...}).
+ *   startCoverTraffic({ratePerMinute}) / stopCoverTraffic()
+ *                     one dispatch per slot, a dummy when nothing is queued.
+ *   presence()        the ledger API's frame for this request's network
+ *                     ({location_assessed, recovery_location_allowed, ...}).
+ *   writeOnly         true (or a function returning it): the device asks for
+ *                     write-only. It keeps nothing; the RA still keeps the
+ *                     linkage, so the entry is recoverable from a safe country.
+ */
+export function createTwoListClient({ base = "/api/ledger", core = "store", fetchImpl = globalThis.fetch, getHeaders, transport = "dispatch", writeOnly = false } = {}) {
   const root = base.replace(/\/$/, "");
+  const fail = (status, body) => Object.assign(new Error(body?.error || `HTTP ${status}`), { status, code: body?.code, reason: body?.reason });
+  const headersFor = async (extra = {}) => ({ ...extra, ...(getHeaders ? await getHeaders() : {}),
+    ...((typeof writeOnly === "function" ? await writeOnly() : writeOnly) ? { "X-Shyware-Posture": "write_only" } : {}) });
   async function call(path, init = {}) {
-    const headers = { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(getHeaders ? await getHeaders() : {}) };
+    const headers = await headersFor(init.body ? { "Content-Type": "application/json" } : {});
     const res = await fetchImpl(root + path, { ...init, headers });
     const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw Object.assign(new Error(body.error || `HTTP ${res.status}`), { status: res.status });
+    if (!res.ok) throw fail(res.status, body);
     return body;
   }
+
+  // One dispatch on the wire: the padded frame {status, body, ...}, or null
+  // when this server has no dispatch route.
+  let dispatchRoute = transport === "dispatch";
+  async function sendDispatch(encoded) {
+    const res = await fetchImpl(root + "/dispatch", { method: "POST", body: encoded, headers: await headersFor({ "Content-Type": "application/octet-stream" }) });
+    if ([404, 405, 415].includes(res.status)) return null;
+    let frame = null;
+    try { frame = JSON.parse(await res.text()); } catch { frame = null; }
+    // Not a dispatch frame: no dispatch route here (an unprocessed dispatch
+    // wrote nothing, and a nonce is accepted once, so /submit is safe).
+    return frame && typeof frame.status === "number" ? frame : null;
+  }
+  const unwrap = (frame) => {
+    if (!frame || typeof frame.status !== "number") throw fail(502, { error: "Not a dispatch reply" });
+    if (frame.status >= 300) throw fail(frame.status, frame.body);
+    return frame.body ?? {};
+  };
+
+  let cover = null;
+  async function submit(envelope) {
+    if (cover) return unwrap(await cover.submit(core, envelope));
+    if (dispatchRoute) {
+      const frame = await sendDispatch(encodeDispatch(core, envelope, [core]));
+      if (frame) return unwrap(frame);
+      dispatchRoute = false; // an older server: plain submits from now on
+    }
+    return call("/submit", { method: "POST", body: JSON.stringify(envelope) });
+  }
+
   return {
+    core,
     beacon: () => call("/beacon"),
+    presence: () => call("/presence"),
     /** {records: {period, submissions, participants}, records_root} */
     async records(scopingId) {
       const out = await call(`/records/${encodeURIComponent(scopingId)}`);
       return { records: typeof out.records === "string" ? JSON.parse(out.records) : out.records, records_root: out.records_root };
     },
-    submit: (envelope) => call("/submit", { method: "POST", body: JSON.stringify(envelope) }),
+    submit,
+    /** Starts cover traffic: one dispatch per slot (a real write, or a dummy). */
+    startCoverTraffic({ ratePerMinute = 6, onCoverError } = {}) {
+      if (cover) return;
+      cover = new CoverTrafficDispatcher(async (encoded) => {
+        const frame = await sendDispatch(encoded);
+        if (!frame) throw fail(404, { error: "This server has no dispatch route" });
+        return frame;
+      }, { ratePerMinute, kinds: [core], ...(onCoverError ? { onCoverError } : {}) });
+      cover.start();
+    },
+    stopCoverTraffic() { cover?.stop(); cover = null; },
     /** The RA (reconcilingAuthority.cjs, mounted at this base): which live entry is this identity's, by id only. */
     recoveryTarget: (body) => call("/recovery/target", { method: "POST", body: JSON.stringify(body) }),
     /** The RA's co-signature on the enclave's recovery approval. */
     cosignRecovery: (approval) => call("/recovery/cosign", { method: "POST", body: JSON.stringify(approval) }),
+    call,
     /** The device's current entry in the scope, found by its owner_hash. */
     async ownEntry({ scope, devicePubHex }) {
       const { records } = await this.records(scope.scopingId);
