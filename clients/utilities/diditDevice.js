@@ -37,6 +37,27 @@ import { createEnrollmentCommitment, enrollDeviceSecret } from "./enrollment.js"
 import { deriveVoteKeypair, newSeedHex } from "./voteKeys.js";
 import { scopeKeys } from "./scopeKeys.js";
 
+/**
+ * The client half of the SDK's server route POST <base>/identity/didit-session
+ * (adapters/server/diditSession, {deviceCommitment, platform}), as start's
+ * openSession. base is where the route is mounted under /identity, e.g. "/api"
+ * or "https://quorum.bigglom.com/api"; getHeaders adds the sign-in.
+ * The twin of sdk-ios / sdk-android DiditSessionClient.
+ */
+export function diditSessionRoute({ base = "/api", getHeaders = async () => ({}), platform = "web", fetchImpl = globalThis.fetch } = {}) {
+  const url = `${String(base).replace(/\/$/, "")}/identity/didit-session`;
+  return async ({ commitmentHex }) => {
+    const r = await fetchImpl(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(await getHeaders()) },
+      body: JSON.stringify({ deviceCommitment: commitmentHex, platform }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok || !body.sessionId || !body.url) throw new Error(body.error || "Verification couldn't start. Try again.");
+    return { sessionId: body.sessionId, url: body.url, userId: body.userId };
+  };
+}
+
 const HEX = /^[0-9a-f]+$/i;
 const SEED = /^[0-9a-f]{64}$/;
 const CHOICES = ["on", "off"];
