@@ -13,25 +13,14 @@
 // it opens nothing in another tenant.
 
 const crypto = require("node:crypto");
-const mldsa = require("./mldsaKey.cjs");
+const { createTenantAuthority, openScopeMessage, TenantAuthorityError } = require("./tenantAuthority.cjs");
 
 const TENANT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const POLL_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
-/**
- * The core's open-scope message, bound to the chain (its genesis chain_id, the
- * shyconfig's app.chain_id), the tenant and the core. protocol is the
- * envelope's ("shyvoting"), not the URL's core name.
- */
-function openScopeMessage(chainId, tenant, protocol, dataJSON) {
-  return Buffer.from(`shyware-open-scope:v2:${chainId}:${tenant}:${protocol}:` + crypto.createHash("sha256").update(dataJSON).digest("hex"));
-}
-
 const CHAIN = /^[A-Za-z0-9._-]{1,64}$/;
 
-class TenantPollError extends Error {
-  constructor(status, message, code) { super(message); this.status = status; this.code = code; }
-}
+class TenantPollError extends TenantAuthorityError {}
 
 /**
  * createTenantPolls({tenant, chainId, authorityKey, apiBase?, fetchImpl?, now?}) -> {open}
@@ -44,8 +33,8 @@ class TenantPollError extends Error {
 function createTenantPolls({ tenant, chainId, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, now = () => Math.floor(Date.now() / 1000) } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createTenantPolls: tenant is required");
   if (!CHAIN.test(chainId || "")) throw new Error("createTenantPolls: chainId (shyconfig app.chain_id) is required");
-  const authority = mldsa.privateKey(authorityKey, "createTenantPolls: authorityKey");
-  const root = apiBase.replace(/\/$/, "") + "/v1";
+  if (!authorityKey) throw new Error("createTenantPolls: authorityKey is required");
+  const ledger = createTenantAuthority({ tenant, chainId, authorityKey, apiBase, fetchImpl, Err: TenantPollError, label: "createTenantPolls" });
 
   /**
    * Opens a poll. Returns {poll_id, scope, start_time, end_time, weighted, sealed, height}.
@@ -75,18 +64,7 @@ function createTenantPolls({ tenant, chainId, authorityKey, apiBase = "http://12
     return { poll_id: pollId, scope: `${tenant}/voting/${pollId}`, start_time: start, end_time: duration ? start + duration : 0, weighted: !!weighted, sealed: !!sealed, height: body.height };
   }
 
-  async function send(type, dataJSON, refused) {
-    const message = openScopeMessage(chainId, tenant, "shyvoting", dataJSON);
-    const signature = crypto.sign(null, message, authority).toString("base64");
-    let r;
-    try {
-      r = await fetchImpl(`${root}/${tenant}/voting/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}`, signal: AbortSignal.timeout(15000) });
-    } catch { throw new TenantPollError(503, "Ledger unavailable", "ledger_unavailable"); }
-    const body = await r.json().catch(() => ({}));
-    if (r.status !== 200 || !body.ok) throw new TenantPollError(r.status === 422 ? 422 : 503, body.error || refused, "ledger_refused");
-    return body;
-  }
+  const send = (type, dataJSON, refused) => ledger.send("voting", type, dataJSON, refused);
 
   /**
    * The poll's lifecycle round (0 before the chain counts rounds). A pause or
@@ -94,14 +72,12 @@ function createTenantPolls({ tenant, chainId, authorityKey, apiBase = "http://12
    * replay a pause or resume they have seen.
    */
   async function round(pollId) {
-    let r;
-    try { r = await fetchImpl(`${root}/${tenant}/voting/query/poll/${encodeURIComponent(pollId)}`, { signal: AbortSignal.timeout(15000) }); }
-    catch { throw new TenantPollError(503, "Ledger unavailable", "ledger_unavailable"); }
-    const body = await r.json().catch(() => ({}));
-    if (r.status === 404) throw new TenantPollError(404, "No such poll", "not_found");
-    if (r.status !== 200) throw new TenantPollError(503, "Ledger unavailable", "ledger_unavailable");
+    const body = await ledger.call(`/${tenant}/voting/query/poll/${encodeURIComponent(pollId)}`).catch((e) => {
+      throw e.code === "not_found" ? new TenantPollError(404, "No such poll", "not_found") : new TenantPollError(503, "Ledger unavailable", "ledger_unavailable");
+    });
     return Number.isSafeInteger(body.lifecycle_round) ? body.lifecycle_round : 0;
   }
+
 
   /**
    * Closes a poll with the tenant's authority: an open-ended poll, or a

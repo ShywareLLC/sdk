@@ -18,7 +18,6 @@
 
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
-const { openScopeMessage } = require("./tenantPolls.cjs");
 
 const TENANT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const CHAIN = /^[A-Za-z0-9._-]{1,64}$/;
@@ -26,47 +25,68 @@ const SCOPE = /^[A-Za-z0-9._:-]{1,128}$/;
 const PROTOCOLS = { store: "shystore", chat: "shychat", cam: "shycam", voting: "shyvoting", notes: "shynotes" };
 const LIFECYCLE = { pause: 18, resume: 13, delete: 14 };
 
+/**
+ * The core's open-scope message, bound to the chain (its genesis chain_id, the
+ * shyconfig's app.chain_id), the tenant and the core. protocol is the
+ * envelope's ("shyvoting"), not the URL's core name.
+ */
+function openScopeMessage(chainId, tenant, protocol, dataJSON) {
+  return Buffer.from(`shyware-open-scope:v2:${chainId}:${tenant}:${protocol}:` + crypto.createHash("sha256").update(dataJSON).digest("hex"));
+}
+
 class TenantAuthorityError extends Error {
   constructor(status, message, code) { super(message); this.status = status; this.code = code; }
 }
 
 /**
- * createTenantAuthority({tenant, chainId, authorityKey, apiBase?, fetchImpl?})
- *   -> {send, pause, resume, delete, scope}
+ * createTenantAuthority({tenant, chainId, authorityKey, apiBase?, fetchImpl?, Err?, label?})
+ *   -> {tenant, root, fetchJSON, call, send, pause, resume, delete, scope}
  *   authorityKey: the ML-DSA-65 private key (seed hex, PEM or KeyObject) whose
- *     public key the manifest names in governance.authority_keys.
+ *     public key the manifest names in governance.authority_keys. Optional
+ *     for an adapter that only reads (then send refuses, and chainId may be
+ *     absent).
+ *   Err: the calling adapter's error class (a TenantAuthorityError), so each
+ *     core's adapter keeps its own errors over this one ledger client.
  */
-function createTenantAuthority({ tenant, chainId, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
-  if (!TENANT.test(tenant || "")) throw new Error("createTenantAuthority: tenant is required");
-  if (!CHAIN.test(chainId || "")) throw new Error("createTenantAuthority: chainId (shyconfig app.chain_id) is required");
-  const authority = mldsa.privateKey(authorityKey, "createTenantAuthority: authorityKey");
+function createTenantAuthority({ tenant, chainId, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch, Err = TenantAuthorityError, label = "createTenantAuthority" } = {}) {
+  if (!TENANT.test(tenant || "")) throw new Error(`${label}: tenant is required`);
+  if ((authorityKey || chainId) && !CHAIN.test(chainId || "")) throw new Error(`${label}: chainId (shyconfig app.chain_id) is required`);
+  const authority = authorityKey ? mldsa.privateKey(authorityKey, `${label}: authorityKey`) : null;
   const root = apiBase.replace(/\/$/, "") + "/v1";
 
-  async function call(path, init) {
+  /** {status, body} of a ledger API call (path under /v1); throws only when the ledger can't be reached. */
+  async function fetchJSON(path, init) {
     let r;
     try { r = await fetchImpl(root + path, { ...init, signal: AbortSignal.timeout(15000) }); }
-    catch { throw new TenantAuthorityError(503, "Ledger unavailable", "ledger_unavailable"); }
-    const body = await r.json().catch(() => ({}));
-    if (r.status === 404) throw new TenantAuthorityError(404, body.error || "Not found", "not_found");
-    if (r.status >= 300 || body?.ok === false) throw new TenantAuthorityError(r.status === 422 ? 422 : 503, body.error || "The ledger refused it", "ledger_refused");
+    catch { throw new Err(503, "Ledger unavailable", "ledger_unavailable"); }
+    return { status: r.status, body: await r.json().catch(() => ({})) };
+  }
+
+  /** The body of a ledger API call; a 404 is not_found, any other failure ledger_refused. */
+  async function call(path, init, refused = "The ledger refused it") {
+    const { status, body } = await fetchJSON(path, init);
+    if (status === 404) throw new Err(404, body.error || "Not found", "not_found");
+    if (status >= 300 || body?.ok === false) throw new Err(status === 422 || (status < 300 && body?.ok === false) ? 422 : 503, body.error || refused, "ledger_refused");
     return body;
   }
 
-  /** Signs dataJSON for core and posts it as tx type. Returns the ledger's answer ({ok, height, ...}). */
-  async function send(core, type, dataJSON) {
+  /** Signs dataJSON (a string, or an object to encode) for core and posts it as tx type. Returns the ledger's answer ({ok, height, ...}). */
+  async function send(core, type, data, refused) {
     const protocol = PROTOCOLS[core];
-    if (!protocol) throw new TenantAuthorityError(400, "Unknown core", "invalid_core");
+    if (!protocol) throw new Err(400, "Unknown core", "invalid_core");
+    if (!authority) throw new Err(500, `${label}: authorityKey is needed for this act`, "no_authority");
+    const dataJSON = typeof data === "string" ? data : JSON.stringify(data);
     const signature = crypto.sign(null, openScopeMessage(chainId, tenant, protocol, dataJSON), authority).toString("base64");
     return call(`/${tenant}/${core}/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}` });
+      body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}` }, refused);
   }
 
   /** A two-list scope's period record ({period_id, status, round, ...}) from the ledger. */
   async function scope(core, scopingId) {
-    if (!["store", "chat", "cam"].includes(core) || !SCOPE.test(scopingId || "")) throw new TenantAuthorityError(400, "Invalid scope", "invalid_scope");
+    if (!["store", "chat", "cam"].includes(core) || !SCOPE.test(scopingId || "")) throw new Err(400, "Invalid scope", "invalid_scope");
     const snapshot = await call(`/${tenant}/${core}/query/records/${encodeURIComponent(scopingId)}`);
     const period = JSON.parse(snapshot.records || "{}").period;
-    if (!period) throw new TenantAuthorityError(404, "No such scope", "not_found");
+    if (!period) throw new Err(404, "No such scope", "not_found");
     return { ...period, round: Number.isSafeInteger(period.round) ? period.round : 0 };
   }
 
@@ -76,7 +96,7 @@ function createTenantAuthority({ tenant, chainId, authorityKey, apiBase = "http:
     return { core, scoping_id: scopingId, op, round, height: body.height };
   };
 
-  return { send, scope, pause: act("pause"), resume: act("resume"), delete: act("delete") };
+  return { tenant, root, fetchJSON, call, send, scope, pause: act("pause"), resume: act("resume"), delete: act("delete") };
 }
 
 // -- The eligibility authority (core protocol/eligibility) ------------------
@@ -159,4 +179,4 @@ function createEligibilityAuthority({ tenant, ledger, eligibilityKey, enclave, a
   return { act, flush };
 }
 
-module.exports = { createTenantAuthority, createEligibilityAuthority, targetCommitment, requestMessage, TenantAuthorityError, LIFECYCLE };
+module.exports = { createTenantAuthority, createEligibilityAuthority, openScopeMessage, PROTOCOLS, targetCommitment, requestMessage, TenantAuthorityError, LIFECYCLE };

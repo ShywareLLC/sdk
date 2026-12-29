@@ -19,15 +19,12 @@
 
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
-const { openScopeMessage } = require("./tenantPolls.cjs");
+const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 
-const TENANT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const ASSET = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const HEX32 = /^[0-9a-f]{64}$/;
 
-class TenantNotesError extends Error {
-  constructor(status, message, code) { super(message); this.status = status; this.code = code; }
-}
+class TenantNotesError extends TenantAuthorityError {}
 
 let notesClient;
 const client = async () => (notesClient ||= await import("../../clients/utilities/notesClient.js"));
@@ -40,30 +37,13 @@ const client = async () => (notesClient ||= await import("../../clients/utilitie
  *     governance.authority_keys.
  */
 function createTenantNotes({ tenant, chainId, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
-  if (!TENANT.test(tenant || "")) throw new Error("createTenantNotes: tenant is required");
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantNotes: chainId (shyconfig app.chain_id) is required");
+  if (!authorityKey) throw new Error("createTenantNotes: authorityKey is required");
   const authority = mldsa.privateKey(authorityKey, "createTenantNotes: authorityKey");
   const signer = { sign: async (message) => new Uint8Array(crypto.sign(null, Buffer.from(message), authority)) };
-  const root = apiBase.replace(/\/$/, "") + "/v1";
-
-  async function call(path, init, refused) {
-    let r;
-    try { r = await fetchImpl(root + path, { ...init, signal: AbortSignal.timeout(15000) }); }
-    catch { throw new TenantNotesError(503, "Ledger unavailable", "ledger_unavailable"); }
-    const body = await r.json().catch(() => ({}));
-    if (r.status === 404 && !init) throw new TenantNotesError(404, body.error || "Not found", "not_found");
-    if (r.status >= 300) throw new TenantNotesError(r.status === 422 ? 422 : 503, body.error || refused, "ledger_refused");
-    return body;
-  }
-
-  async function send(type, data, refused) {
-    const dataJSON = JSON.stringify(data);
-    const signature = crypto.sign(null, openScopeMessage(chainId, tenant, "shynotes", dataJSON), authority).toString("base64");
-    const body = await call(`/${tenant}/notes/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
-      body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}` }, refused);
-    if (body.ok === false) throw new TenantNotesError(422, body.error || refused, "ledger_refused");
-    return body;
-  }
+  const ledger = createTenantAuthority({ tenant, chainId, authorityKey: authority, apiBase, fetchImpl, Err: TenantNotesError, label: "createTenantNotes" });
+  const call = ledger.call;
+  const send = (type, data, refused) => ledger.send("notes", type, data, refused);
 
   async function queue(envelope) {
     return call(`/${tenant}/notes/submit`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(envelope) }, "The ledger API refused the envelope");

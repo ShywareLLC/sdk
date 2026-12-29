@@ -25,17 +25,14 @@
 
 const crypto = require("node:crypto");
 const { createReconcilingAuthority } = require("./reconcilingAuthority.cjs");
-const mldsa = require("./mldsaKey.cjs");
-const { openScopeMessage } = require("./tenantPolls.cjs");
+const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
 
 const TENANT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const CONVERSATION = /^c-[0-9a-f]{32}$/;
 const CODE = /^[A-Za-z0-9_-]{22,64}$/;
 
-class TenantChatError extends Error {
-  constructor(status, message, code) { super(message); this.status = status; this.code = code; }
-}
+class TenantChatError extends TenantAuthorityError {}
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS shychat_conversations (
@@ -60,9 +57,9 @@ function createTenantChat({ tenant, chainId, authorityKey, sealerSecret, query, 
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantChat: chainId (shyconfig app.chain_id) is required");
   if (!/^[0-9a-f]{64,}$/i.test(sealerSecret || "")) throw new Error("createTenantChat: sealerSecret (32+ bytes, hex) is required");
   if (typeof query !== "function") throw new Error("createTenantChat: query(sql, params) is required");
-  const authority = mldsa.privateKey(authorityKey, "createTenantChat: authorityKey");
+  if (!authorityKey) throw new Error("createTenantChat: authorityKey is required");
+  const ledger = createTenantAuthority({ tenant, chainId, authorityKey, apiBase, fetchImpl, Err: TenantChatError, label: "createTenantChat" });
   const secret = Buffer.from(sealerSecret, "hex");
-  const root = apiBase.replace(/\/$/, "") + "/v1";
   let ready;
   const migrate = () => (ready ||= (async () => { for (const sql of SCHEMA) await query(sql, []); })().catch((e) => { ready = null; throw e; }));
   const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "chat", apiBase, fetchImpl });
@@ -71,18 +68,7 @@ function createTenantChat({ tenant, chainId, authorityKey, sealerSecret, query, 
   const codeHash = (code) => crypto.createHash("sha256").update(`shychat-invite-v1\0${tenant}\0${code}`).digest("hex");
   const checkId = (id) => { if (!CONVERSATION.test(id || "")) throw new TenantChatError(400, "Invalid conversation id", "invalid_conversation"); return id; };
 
-  async function ledgerTx(type, data, refused) {
-    const dataJSON = JSON.stringify(data);
-    const signature = crypto.sign(null, openScopeMessage(chainId, tenant, "shychat", dataJSON), authority).toString("base64");
-    let r;
-    try {
-      r = await fetchImpl(`${root}/${tenant}/chat/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}`, signal: AbortSignal.timeout(15000) });
-    } catch { throw new TenantChatError(503, "Ledger unavailable", "ledger_unavailable"); }
-    const body = await r.json().catch(() => ({}));
-    if (r.status >= 300 || body.ok === false) throw new TenantChatError(r.status === 422 ? 422 : 503, body.error || refused, "ledger_refused");
-    return body;
-  }
+  const ledgerTx = (type, data, refused) => ledger.send("chat", type, data, refused);
 
   async function requireMember(id, uid) {
     await migrate();

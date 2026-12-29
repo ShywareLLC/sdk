@@ -17,15 +17,12 @@
 
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
-const { openScopeMessage } = require("./tenantPolls.cjs");
+const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 
-const TENANT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const CHANNEL = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const HEX32 = /^[0-9a-f]{64}$/;
 
-class TenantCamError extends Error {
-  constructor(status, message, code) { super(message); this.status = status; this.code = code; }
-}
+class TenantCamError extends TenantAuthorityError {}
 
 let shycam;
 const client = async () => (shycam ||= await import("../../clients/utilities/shycam.js"));
@@ -37,20 +34,9 @@ const client = async () => (shycam ||= await import("../../clients/utilities/shy
  *     or KeyObject), needed only to open channels.
  */
 function createTenantCam({ tenant, chainId, authorityKey, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
-  if (!TENANT.test(tenant || "")) throw new Error("createTenantCam: tenant is required");
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantCam: chainId (shyconfig app.chain_id) is required");
-  const authority = authorityKey ? mldsa.privateKey(authorityKey, "createTenantCam: authorityKey") : null;
-  const root = apiBase.replace(/\/$/, "") + "/v1";
-
-  async function call(path, init, refused = "The ledger refused it") {
-    let r;
-    try { r = await fetchImpl(root + path, { ...init, signal: AbortSignal.timeout(15000) }); }
-    catch { throw new TenantCamError(503, "Ledger unavailable", "ledger_unavailable"); }
-    const body = await r.json().catch(() => ({}));
-    if (r.status === 404 && !init) throw new TenantCamError(404, body.error || "Not found", "not_found");
-    if (r.status >= 300 || body?.ok === false) throw new TenantCamError(r.status === 422 ? 422 : 503, body.error || refused, "ledger_refused");
-    return body;
-  }
+  const ledger = createTenantAuthority({ tenant, chainId, authorityKey, apiBase, fetchImpl, Err: TenantCamError, label: "createTenantCam" });
+  const call = ledger.call;
   const sendTx = (tx) => call(`/${tenant}/cam/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tx) });
 
   const reads = {
@@ -64,14 +50,10 @@ function createTenantCam({ tenant, chainId, authorityKey, apiBase = "http://127.
 
     /** Opens a channel. source "provider" needs providerKeyHex (the ML-DSA-65 public key that will sign its records). */
     async openChannel({ channelId, name, source, providerKeyHex }) {
-      if (!authority) throw new TenantCamError(500, "createTenantCam: authorityKey is needed to open channels", "no_authority");
       if (!CHANNEL.test(channelId || "") || !name || String(name).length > 128) throw new TenantCamError(400, "A channel needs an id and a name", "invalid_channel");
       if (!["creator", "provider"].includes(source) || (source === "provider") !== Boolean(providerKeyHex)) throw new TenantCamError(400, "A provider channel names its key; a creator channel names none", "invalid_channel");
       const data = { channel_id: channelId, name: String(name), source, ...(providerKeyHex ? { provider_key: providerKeyHex } : {}) };
-      const dataJSON = JSON.stringify(data);
-      const signature = crypto.sign(null, openScopeMessage(chainId, tenant, "shycam", dataJSON), authority).toString("base64");
-      return call(`/${tenant}/cam/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
-        body: `{"type":1,"signature":${JSON.stringify(signature)},"data":${dataJSON}}` }, "The ledger refused the channel");
+      return ledger.send("cam", 1, data, "The ledger refused the channel");
     },
 
     /**

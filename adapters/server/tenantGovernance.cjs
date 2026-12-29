@@ -28,6 +28,7 @@ const crypto = require("node:crypto");
 const { enrollmentDigest } = require("./twoListRoutes.cjs");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantPolls, openScopeMessage, TenantPollError } = require("./tenantPolls.cjs");
+const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 const { createReconcilingAuthority, recoveryTargetMessage } = require("./reconcilingAuthority.cjs");
 
 const GRANT_CONTRACT = "shyware-grant-v1";
@@ -69,9 +70,7 @@ function tallyOf(records) {
   return { counts, total_weight: total, ballots, participants, count_match: ballots === participants };
 }
 
-class GovernanceError extends Error {
-  constructor(status, message, code) { super(message); this.status = status; this.code = code; }
-}
+class GovernanceError extends TenantAuthorityError {}
 const refuse = (status, message, code) => { throw new GovernanceError(status, message, code); };
 
 /**
@@ -92,7 +91,7 @@ function createTenantGovernance({ db, tenant, chainId, orgs, authorityKey, recon
   const ra = reconcileKey ? mldsa.privateKey(reconcileKey, "createTenantGovernance: reconcileKey") : null;
   if (ra && pubHex(ra) === pubHex(authority)) throw new Error("createTenantGovernance: the RA key must differ from the tenant authority key (Claim 56)");
   const enclaveKey = mldsa.publicKeyFromHex(enclavePubKeyHex, "enclavePubKeyHex");
-  const root = apiBase.replace(/\/$/, "") + "/v1";
+  const chain = createTenantAuthority({ tenant, chainId, authorityKey: authority, apiBase, fetchImpl, Err: GovernanceError, label: "createTenantGovernance" });
   const polls = createTenantPolls({ tenant, chainId, authorityKey: authority, apiBase, fetchImpl, now });
   const T = { proposals: `${table}_proposals` };
 
@@ -103,12 +102,7 @@ function createTenantGovernance({ db, tenant, chainId, orgs, authorityKey, recon
       PRIMARY KEY (tenant, poll_id))`);
   })().catch((e) => { ready = undefined; throw e; }));
 
-  async function ledger(path, init) {
-    let r;
-    try { r = await fetchImpl(root + path, { ...init, signal: AbortSignal.timeout(15000) }); } catch { refuse(503, "Ledger unavailable", "ledger_unavailable"); }
-    const body = await r.json().catch(() => ({}));
-    return { status: r.status, body };
-  }
+  const ledger = chain.fetchJSON;
   async function inspection(pollId) {
     const { status, body } = await ledger(`/${tenant}/voting/query/inspection/${encodeURIComponent(pollId)}`);
     if (status !== 200 || typeof body.records !== "string") refuse(status === 404 ? 404 : 503, "Proposal records unavailable", "records_unavailable");

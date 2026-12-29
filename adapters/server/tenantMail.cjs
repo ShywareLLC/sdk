@@ -45,7 +45,7 @@
 const crypto = require("node:crypto");
 const { createReconcilingAuthority } = require("./reconcilingAuthority.cjs");
 const mldsa = require("./mldsaKey.cjs");
-const { openScopeMessage } = require("./tenantPolls.cjs");
+const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
 
 const TENANT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -60,9 +60,7 @@ const RESERVED = new Set(["abuse", "admin", "administrator", "hostmaster", "info
 const MAX_ENTRIES = 5;
 const MAX_TEXT = 48 * 1024;
 
-class TenantMailError extends Error {
-  constructor(status, message, code) { super(message); this.status = status; this.code = code; }
-}
+class TenantMailError extends TenantAuthorityError {}
 
 /** How the ledger names an address (core tx.AddressHash). */
 function addressHash(address) {
@@ -113,33 +111,23 @@ function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, qu
   if (!DOMAIN.test(domain || "")) throw new Error("createTenantMail: domain is required");
   if (!/^[0-9a-f]{64,}$/i.test(refSecret || "")) throw new Error("createTenantMail: refSecret (32+ bytes, hex) is required");
   if (typeof query !== "function") throw new Error("createTenantMail: query(sql, params) is required");
-  const authority = premium ? mldsa.privateKey(authorityKey, "createTenantMail: authorityKey") : null;
+  if (premium && !authorityKey) throw new Error("createTenantMail: authorityKey is required for the ledger tier");
+  const chain = createTenantAuthority({ tenant, chainId: premium ? chainId : undefined, authorityKey: premium ? authorityKey : undefined, apiBase, fetchImpl, Err: TenantMailError, label: "createTenantMail" });
   const secret = Buffer.from(refSecret, "hex");
-  const root = apiBase.replace(/\/$/, "") + "/v1";
   let ready;
   const migrate = () => (ready ||= (async () => { for (const sql of SCHEMA) await query(sql, []); })().catch((e) => { ready = null; throw e; }));
   const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "mail", ledgerCore: "chat", apiBase, fetchImpl });
   const ownerRef = (uid) => crypto.createHmac("sha256", secret).update(`shymail-owner-v1\0${tenant}\0${uid}`).digest("hex");
   const isLocal = (address) => String(address).toLowerCase().endsWith("@" + domain);
 
-  async function ledger(path, init) {
-    let r;
-    try { r = await fetchImpl(`${root}/${tenant}/chat/${path}`, { ...init, signal: AbortSignal.timeout(15000) }); } catch {
-      throw new TenantMailError(503, "Ledger unavailable", "ledger_unavailable");
-    }
-    return { status: r.status, body: await r.json().catch(() => ({})) };
-  }
-  async function submit(type, dataJSON, signature, refused) {
-    const { status, body } = await ledger("tx", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}` });
-    if (status >= 300 || body.ok === false) throw new TenantMailError(status === 422 ? 422 : 503, body.error || refused, "ledger_refused");
-    return body;
-  }
+  const ledger = (path, init) => chain.fetchJSON(`/${tenant}/chat/${path}`, init);
+  // A tx signed elsewhere (a rekey carries the mailbox owner's signature).
+  const submit = (type, dataJSON, signature, refused) => chain.call(`/${tenant}/chat/tx`, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}` }, refused);
   // Opens a mail or key entry under the tenant authority (tx 1).
   function open(kind, address, { mailbox_id, kem_pub, owner_pub }) {
     const dataJSON = JSON.stringify({ mailbox_id, surface_model: kind, address_hash: addressHash(address), kem_pub, owner_pub });
-    const signature = crypto.sign(null, openScopeMessage(chainId, tenant, "shychat", dataJSON), authority).toString("base64");
-    return submit(1, dataJSON, signature, "The ledger refused the entry");
+    return chain.send("chat", 1, dataJSON, "The ledger refused the entry");
   }
   function checkKeys({ mailbox_id, kem_pub, owner_pub } = {}) {
     if (!MAILBOX.test(mailbox_id || "")) throw new TenantMailError(400, "mailbox_id must be m- and 32 hex digits", "invalid_id");
