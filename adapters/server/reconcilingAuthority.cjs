@@ -245,9 +245,15 @@ function mountWireHalfRoute(app, { ra, prefix } = {}) {
   });
 }
 
-/** POST <prefix>/recovery/target and <prefix>/recovery/cosign. */
-function mountRecoveryRoutes(app, { ra, prefix, middleware = [] } = {}) {
+/**
+ * POST <prefix>/recovery/target and <prefix>/recovery/cosign, only from a
+ * safe country (twoListRoutes recoveryLocationGate for o.tenant on o.apiBase):
+ * a write-only submission keeps its linkage and is recoverable from there.
+ */
+function mountRecoveryRoutes(app, { ra, prefix, tenant, apiBase, locationProof, fetchImpl, middleware = [] } = {}) {
   if (!ra || typeof prefix !== "string") throw new Error("mountRecoveryRoutes: ra and prefix are required");
+  const { recoveryLocationGate } = require("./twoListRoutes.cjs");
+  middleware = [recoveryLocationGate({ tenant, apiBase, locationProof, fetchImpl }), ...middleware];
   const handle = (fn) => async (req, res) => {
     res.set("Cache-Control", "no-store");
     try { res.json(await fn(req.body || {})); } catch (e) {

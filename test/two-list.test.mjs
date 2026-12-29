@@ -296,16 +296,16 @@ test("the location secret defaults to the deployment's mode-600 file", async () 
   }
 });
 
-test("a write-only answer from the ledger API keeps no linkage; attestation rides only a dispatch", async () => {
+test("a write-only submission keeps its linkage (recoverable from a safe country); only linkage \"none\" keeps none; attestation rides only a dispatch", async () => {
   const { DISPATCH_BYTES } = require("../adapters/server/twoListRoutes.cjs");
   const { encodeDispatch } = await import("../adapters/ledger/coverTraffic.js");
   const pad = (o) => { const j = JSON.stringify(o); return Buffer.concat([Buffer.from(j), Buffer.alloc(DISPATCH_BYTES - Buffer.byteLength(j), " ")]); };
-  let posture = "write_only";
+  let posture = "write_only", linkage = "kept";
   const calls = [], linked = [];
   const fetchImpl = async (url, init = {}) => {
     calls.push({ url, headers: init.headers || {}, body: init.body });
-    if (url.endsWith("/dispatch")) return { status: 200, arrayBuffer: async () => pad({ status: 202, body: { submission_id: "x", posture } }) };
-    return { status: url.endsWith("/register") ? 200 : 202, json: async () => ({ queued: true, posture }) };
+    if (url.endsWith("/dispatch")) return { status: 200, arrayBuffer: async () => pad({ status: 202, body: { submission_id: "x", posture, linkage } }) };
+    return { status: url.endsWith("/register") ? 200 : 202, json: async () => ({ queued: true, posture, linkage }) };
   };
   const app = fakeApp();
   mountTwoListRoutes(app, { tenant: "keybox", authorityPubKeyHex, scopes: ["vault-1"], fetchImpl, locationProof: "L".repeat(48), onQueued: (l) => linked.push(l) });
@@ -315,24 +315,44 @@ test("a write-only answer from the ledger API keeps no linkage; attestation ride
   const req = (body) => ({ body, params: {}, ip: "172.64.1.1", get: (h) => headers[h.toLowerCase()] });
 
   assert.equal((await call(app.routes["POST /api/ledger/submit"], req(await envelope()))).code, 202);
-  assert.equal(linked.length, 0, "write-only: no linkage");
+  assert.equal(linked.length, 1, "write-only: the linkage is kept");
   assert.equal(calls[0].headers["X-Shyware-Country"], "DE");
   assert.equal(calls[0].headers["X-Shyware-Posture"], "write_only");
   assert.equal(calls[0].headers["X-Attest-Token"], undefined, "a re-encoded /submit body can't carry the device's attestation");
 
-  posture = "recoverable";
+  linkage = "none"; // the tenant's default is coercion_resistant
   assert.equal((await call(app.routes["POST /api/ledger/submit"], req(await envelope()))).code, 202);
-  assert.equal(linked.length, 1);
+  assert.equal(linked.length, 1, "linkage none: nothing kept");
 
-  posture = "write_only";
   const res = { status() { return this; }, json() { return this; }, set() { return this; }, send(b) { this.sent = b; return this; } };
   await app.routes["POST /api/ledger/dispatch"][0](req(Buffer.from(encodeDispatch("store", await envelope(), ["store"]))), res);
   assert.equal(res.sent.length, DISPATCH_BYTES);
   assert.equal(calls.at(-1).headers["X-Attest-Token"], headers["x-attest-token"]);
   assert.equal(calls.at(-1).headers["X-Attest-Platform"], "ios");
-  assert.equal(linked.length, 1, "a write-only dispatch keeps no linkage either");
+  assert.equal(linked.length, 1, "a linkage-none dispatch keeps none either");
 
   assert.equal((await call(app.routes["POST /api/ledger/attest/register"], { body: { keyId: "k" }, params: {} })).code, 400);
   assert.equal((await call(app.routes["POST /api/ledger/attest/register"], { body: { keyId: "k", attestation: "a", challenge: "c" }, params: {} })).code, 200);
   assert.equal(calls.at(-1).url, "http://127.0.0.1:8095/v1/keybox/attest/register");
+});
+
+test("recovery routes answer only from a country the ledger API allows for the tenant", async () => {
+  const { recoveryLocationGate } = require("../adapters/server/twoListRoutes.cjs");
+  const { mountRecoveryRoutes } = require("../adapters/server/reconcilingAuthority.cjs");
+  const seen = [];
+  const fetchImpl = async (url, init = {}) => {
+    seen.push({ url, headers: init.headers });
+    return { ok: true, json: async () => ({ location_assessed: true, recovery_location_allowed: init.headers["X-Shyware-Country"] !== "IR" }) };
+  };
+  const ra = { recoveryTarget: async () => ({ submission_id: "s" }), cosign: async () => ({ ok: true }) };
+  const app = fakeApp();
+  mountRecoveryRoutes(app, { ra, prefix: "/api/ledger", tenant: "keybox", locationProof: "L".repeat(48), fetchImpl });
+  const at = (country, ip = "172.64.1.1") => ({ body: {}, params: {}, ip, get: (h) => ({ "cf-ipcountry": country })[h.toLowerCase()] });
+  assert.equal((await call(app.routes["POST /api/ledger/recovery/target"], at("DE"))).code, 200);
+  assert.equal(seen[0].url, "http://127.0.0.1:8095/v1/keybox/presence");
+  assert.equal((await call(app.routes["POST /api/ledger/recovery/cosign"], at("IR"))).code, 403, "a restricted country");
+  assert.equal((await call(app.routes["POST /api/ledger/recovery/cosign"], at("DE", "203.0.113.9"))).code, 403, "not through Cloudflare: unassessed");
+  assert.equal((await call(app.routes["POST /api/ledger/recovery/cosign"], at(""))).code, 403, "no country");
+  assert.throws(() => mountRecoveryRoutes(fakeApp(), { ra, prefix: "/x" }), /tenant is required/);
+  assert.throws(() => recoveryLocationGate({}), /tenant is required/);
 });

@@ -45,8 +45,11 @@
 //                                    /submit is, then the same bytes go on
 // Every submission gets the tenant's posture from the ledger API (manifest
 // default_posture and runtime_fallbacks; device attestation, carried by a
-// dispatch); a "write_only" one is queued but onQueued is not called: no
-// linkage, so no recovery, as on Thumbprint's relay.
+// dispatch). A "write_only" one leaves nothing on the device, but its linkage
+// is kept, so it is recoverable once the person is in a safe country
+// (recoveryLocationGate guards the RA's recovery routes), as on Thumbprint's
+// relay. Only a tenant whose default is coercion_resistant keeps none: the
+// ledger API answers linkage "none" and onQueued is not called.
 // The country is the one Cloudflare saw, passed on with o.locationProof (the
 // secret shyware-api --location-secret-file holds) only when the request came
 // through Cloudflare. Without locationProof nothing is assessed.
@@ -323,7 +326,7 @@ function mountTwoListRoutes(app, o) {
     if (!ok) return res.status(403).json({ error: "registration not enrolled or not signed by its device" });
     const body = { op, data: { ...data } };
     const { status, body: queued } = await relay(res, `${root}/${tenant}/membership/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify(body) });
-    if (status === 202 && queued?.posture !== "write_only" && typeof onQueued === "function") {
+    if (status === 202 && queued?.linkage !== "none" && typeof onQueued === "function") {
       await Promise.resolve(onQueued({ op, scoping_id: "registry", identity_hash: data.identity_hash, old_submission_id: null, submission_id: data.commitment }))
         .catch((err) => console.error(`membership linkage for ${tenant}: ${err.message}`));
     }
@@ -388,7 +391,7 @@ function mountTwoListRoutes(app, o) {
     const { status, body: queued } = await relay(res, `${root}/${tenant}/${core}/submit`, {
       method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ op, data }),
     });
-    if (status === 202 && queued?.posture !== "write_only" && typeof onQueued === "function") {
+    if (status === 202 && queued?.linkage !== "none" && typeof onQueued === "function") {
       await Promise.resolve(onQueued({
         op, scoping_id: data.scoping_id, identity_hash: data.identity_hash, old_submission_id: data.old_submission_id || null,
         submission_id: submissionId(data.beacon_block_hash, data.submission_nonce),
@@ -420,13 +423,37 @@ function mountTwoListRoutes(app, o) {
     const { status, body: queued } = await relay(res, `${root}/${tenant}/voting/submit`, {
       method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ type, data }),
     });
-    if (status === 202 && queued?.posture !== "write_only" && typeof onQueued === "function") {
+    if (status === 202 && queued?.linkage !== "none" && typeof onQueued === "function") {
       await Promise.resolve(onQueued({
         op: type === 2 ? "cast" : "update", scoping_id: data.scoping_id, identity_hash: data.identity_hash, old_submission_id: data.old_submission_id || null,
         submission_id: submissionId(data.beacon_block_hash, nonce),
       })).catch((err) => console.error(`two-list linkage for ${tenant}: ${err.message}`));
     }
   }
+}
+
+/**
+ * Express middleware for recovery routes: the request must come through
+ * Cloudflare from a country the ledger API assessed for this tenant and found
+ * outside its restricted regions (its presence frame), else 403. A write-only
+ * submission becomes recoverable only from there.
+ */
+function recoveryLocationGate({ tenant, apiBase = "http://127.0.0.1:8095", locationProof, fetchImpl = globalThis.fetch } = {}) {
+  if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("recoveryLocationGate: tenant is required");
+  const proof = locationProof !== undefined ? locationProof : deploymentLocationProof();
+  const url = `${apiBase.replace(/\/$/, "")}/v1/${tenant}/presence`;
+  return async (req, res, next) => {
+    const country = typeof req.get === "function" ? req.get("cf-ipcountry") : "";
+    let allowed = false;
+    if (proof && country && cloudflare(req.ip)) {
+      try {
+        const r = await fetchImpl(url, { headers: { "X-Shyware-Country": String(country), "X-Shyware-Location-Proof": String(proof) }, signal: AbortSignal.timeout(15000) });
+        allowed = r.ok && (await r.json()).recovery_location_allowed === true;
+      } catch { allowed = false; }
+    }
+    if (!allowed) return res.status(403).set("Cache-Control", "no-store").json({ error: "recovery requires an assessed location outside restricted regions", code: "recovery_location" });
+    next();
+  };
 }
 
 // The deployment's location secret (one for every consumer on the host, the
@@ -454,4 +481,4 @@ function readRaw(req) {
   });
 }
 
-module.exports = { mountTwoListRoutes, submissionId, ballotMessage, enrollmentDigest, DISPATCH_BYTES };
+module.exports = { mountTwoListRoutes, recoveryLocationGate, submissionId, ballotMessage, enrollmentDigest, DISPATCH_BYTES };
