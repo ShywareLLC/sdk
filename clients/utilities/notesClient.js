@@ -42,6 +42,7 @@
 import { keyFromSeed } from "./mldsa.js";
 import { enclavePost } from "./enrollment.js";
 import { membershipEngine, MAX_NOTE_AMOUNT } from "./membership.js";
+import { toHex, fromHex, toBase64, fromBase64, concat, sha256, sha256Hex } from "./encoding.js";
 
 export { attestScope, enrollWithWallet } from "./enrollment.js";
 
@@ -52,37 +53,11 @@ export const KEM_CIPHERTEXT_BYTES = 1088;
 /** The largest amount one note holds (the transfer circuit's range). */
 export const MAX_AMOUNT = MAX_NOTE_AMOUNT;
 
-const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
-const fromHex = (hex) => Uint8Array.from(String(hex).match(/../g) || [], (h) => parseInt(h, 16));
-
 function webCrypto() {
   const c = globalThis.crypto;
   if (!c?.subtle) throw new Error("WebCrypto is required");
   return c;
 }
-
-function toBase64(bytes) {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s);
-}
-
-function fromBase64(text) {
-  const s = atob(text);
-  return Uint8Array.from(s, (c) => c.charCodeAt(0));
-}
-
-function concat(...parts) {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
-}
-
-async function sha256(value) {
-  return new Uint8Array(await webCrypto().subtle.digest("SHA-256", typeof value === "string" ? encoder.encode(value) : value));
-}
-const sha256Hex = async (value) => toHex(await sha256(value));
 
 let kem;
 async function mlKem768() {

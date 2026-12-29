@@ -10,10 +10,9 @@
 // wallet (e.g. an Identus edge agent) to accept.
 
 import { attestScope } from "./enrollment.js";
+import { toHex, toBase64 } from "./encoding.js";
 
 const encoder = new TextEncoder();
-const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
-const toBase64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
 
 export const recoveryScope = (tenant) => `${tenant}/recovery/holder`;
 export const issueMessage = (scope, timestamp, nonce) => `credential-issue:${scope}:${timestamp}:${nonce}`;

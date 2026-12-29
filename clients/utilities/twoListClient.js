@@ -25,6 +25,8 @@ export { walletEnrollmentMessage, enrollWithWallet, walletHolderRef, enrollWithA
 
 import { generateKey, keyFromSeed } from "./mldsa.js";
 import { deviceProof, enclavePost } from "./enrollment.js";
+import { toHex, fromHex, toBase64, sha256Hex } from "./encoding.js";
+export { sha256Hex };
 
 const encoder = new TextEncoder();
 
@@ -34,20 +36,7 @@ function webCrypto() {
   return c;
 }
 
-const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
-const fromHex = (hex) => Uint8Array.from(hex.match(/../g) || [], (h) => parseInt(h, 16));
 const HEX32 = /^[0-9a-f]{64}$/;
-
-function toBase64(bytes) {
-  let s = "";
-  for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
-  return btoa(s);
-}
-
-export async function sha256Hex(value) {
-  const bytes = typeof value === "string" ? encoder.encode(value) : value;
-  return toHex(await webCrypto().subtle.digest("SHA-256", bytes));
-}
 
 export const TWO_LIST_CORES = Object.freeze(["store", "chat", "cam"]);
 

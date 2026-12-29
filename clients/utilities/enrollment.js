@@ -19,14 +19,13 @@
 // Every function takes the enclave's base URL; a voting manifest's
 // identity.attestation_service_base_url is one source of it.
 
+import { toHex, fromHex } from "./encoding.js";
 const encoder = new TextEncoder();
 
 function webCrypto() {
   if (!globalThis.crypto?.subtle) throw new Error("WebCrypto is required");
   return globalThis.crypto;
 }
-const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
-const fromHex = (hex) => Uint8Array.from(hex.match(/../g) || [], (h) => parseInt(h, 16));
 const HEX32 = /^[0-9a-f]{64}$/;
 // A device or per-scope key: ML-DSA-65, 1952 bytes (clients/utilities/mldsa.js).
 const KEY_HEX = /^[0-9a-f]{3904}$/;

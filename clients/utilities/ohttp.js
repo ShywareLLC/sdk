@@ -18,6 +18,7 @@
 // Requests are sealed to the first pinned configuration this code supports.
 // @hpke loads on first use, so this module (and every SDK entry point) loads
 // without it installed.
+import { fromHex, concat } from "./encoding.js";
 let hpkeModules;
 const hpke = () => (hpkeModules ??= Promise.all([import("@hpke/core"), import("@hpke/hybridkem-x-wing")]));
 
@@ -34,13 +35,6 @@ const cipherSuite = (suite) => {
   return ciphers.get(suite.name);
 };
 const text = new TextEncoder();
-const fromHex = (hex) => Uint8Array.from(hex.match(/../g), (b) => parseInt(b, 16));
-const concat = (...parts) => {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let at = 0;
-  for (const p of parts) { out.set(p, at); at += p.length; }
-  return out;
-};
 
 // ── QUIC variable-length integers and Binary HTTP ─────────────────────────
 

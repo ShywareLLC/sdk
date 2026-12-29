@@ -26,6 +26,7 @@
 //
 // No UI: callers decide when to show links, progress or errors.
 
+import { toHex } from "./encoding.js";
 const OFFER = "https://didcomm.org/issue-credential/3.0/offer-credential";
 const ISSUE = "https://didcomm.org/issue-credential/3.0/issue-credential";
 const REQUEST_PRESENTATION = "https://didcomm.atalaprism.io/present-proof/3.0/request-presentation";
@@ -42,7 +43,6 @@ const fromHex = (hex) => {
   if (!/^(?:[0-9a-f]{2})+$/i.test(hex || "")) throw new Error("expected a hex string");
   return Uint8Array.from(hex.match(/../g), (b) => parseInt(b, 16));
 };
-const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
 /**
  * Derives the holder's seed (64 bytes) and store password from the Didit

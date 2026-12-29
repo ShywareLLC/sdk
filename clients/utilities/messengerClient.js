@@ -21,6 +21,7 @@
 
 import { buildEnvelope, createDeviceKey, createTwoListClient, deviceKeyFromSeed, entryNonce } from "./twoListClient.js";
 import { enrollWithAccount } from "./enrollment.js";
+import { toHex, toBase64, fromBase64 } from "./encoding.js";
 
 export const MESSAGE_CONTRACT = "shychat-message-v1";
 const encoder = new TextEncoder();
@@ -29,9 +30,6 @@ const ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const MAX_TEXT = 16 * 1024;
 
 const webCrypto = () => globalThis.crypto;
-const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-const toBase64 = (bytes) => btoa(String.fromCharCode(...bytes));
-const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 /** The scope string a conversation's messages are signed and enrolled under. */
 export const conversationScope = (tenant, conversationId) => ({ tenant, core: "chat", scopingId: conversationId });

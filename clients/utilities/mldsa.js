@@ -10,13 +10,11 @@
 // (audited, pure JS), loaded on first use so the SDK imports with no
 // dependencies installed.
 
+import { toHex, fromHex } from "./encoding.js";
 export const ALGORITHM = "ML-DSA-65";
 export const PUBLIC_KEY_BYTES = 1952;
 export const SIGNATURE_BYTES = 3309;
 export const PUBLIC_KEY_HEX = /^[0-9a-f]{3904}$/;
-
-const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-const fromHex = (hex) => Uint8Array.from(String(hex).match(/../g) || [], (h) => parseInt(h, 16));
 
 let noble;
 async function mlDsa65() {

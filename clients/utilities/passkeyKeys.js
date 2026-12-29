@@ -14,8 +14,8 @@
 // Google Password Manager, recent Windows Hello. Where it isn't, prfSupported
 // is false and the app should say so rather than fall back to a stored key.
 
+import { toHex } from "./encoding.js";
 const encoder = new TextEncoder();
-const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const fromB64url = (s) => Uint8Array.from(atob(String(s).replace(/-/g, "+").replace(/_/g, "/") + "===".slice((String(s).length + 3) % 4)), (c) => c.charCodeAt(0));
 const MAILBOX = /^m-[0-9a-f]{32}$/;

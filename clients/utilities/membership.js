@@ -17,17 +17,10 @@
 // The proof system is the chain's own verifier crate (core zk/membership),
 // the same WebAssembly the validators run.
 
+import { toHex, fromHex, toBase64 } from "./encoding.js";
 const encoder = new TextEncoder();
 const HEX32 = /^[0-9a-f]{64}$/;
 const KEY_HEX = /^[0-9a-f]{3904}$/;
-const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
-const fromHex = (hex) => Uint8Array.from(String(hex).match(/../g) || [], (h) => parseInt(h, 16));
-function toBase64(bytes) {
-  let s = "";
-  const b = new Uint8Array(bytes);
-  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
-  return btoa(s);
-}
 
 /** Every registered commitment's weight (zk polls are unweighted). */
 export const MEMBERSHIP_WEIGHT = 1;

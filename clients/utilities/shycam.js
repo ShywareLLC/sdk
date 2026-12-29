@@ -20,6 +20,7 @@
 // it when the stream ends.
 
 import { buildEnvelope, createTwoListClient, entryNonce } from "./twoListClient.js";
+import { toHex, fromHex, toBase64, concat, sha256 } from "./encoding.js";
 
 export const SOURCES = Object.freeze(["creator", "provider"]);
 export const KINDS = Object.freeze(["live", "upload"]);
@@ -34,20 +35,6 @@ const subtle = () => {
   if (!c?.subtle) throw new Error("WebCrypto is required");
   return c.subtle;
 };
-const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
-const fromHex = (hex) => Uint8Array.from(String(hex).match(/../g) || [], (h) => parseInt(h, 16));
-const toBase64 = (bytes) => {
-  let s = "";
-  for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
-  return btoa(s);
-};
-const concat = (...parts) => {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let i = 0;
-  for (const p of parts) { out.set(p, i); i += p.length; }
-  return out;
-};
-const sha256 = async (bytes) => new Uint8Array(await subtle().digest("SHA-256", bytes));
 
 /** SHA-256 of one segment's bytes (hex): what a batch's root is built from. */
 export async function segmentHash(bytes) {

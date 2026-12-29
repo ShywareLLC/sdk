@@ -24,6 +24,7 @@ import { buildEnvelope, createDeviceKey, createTwoListClient, deviceKeyFromSeed,
 import { enrollWithAccount } from "./enrollment.js";
 import { keyFromSeed } from "./mldsa.js";
 import { preferredConfig, sealedFetch } from "./ohttp.js";
+import { toHex, fromHex, toBase64, fromBase64 } from "./encoding.js";
 
 export const MAIL_CONTRACT = "shymail-v1";
 const encoder = new TextEncoder();
@@ -32,10 +33,6 @@ const MAILBOX = /^m-[0-9a-f]{32}$/;
 const MAX_TEXT = 40 * 1024;
 
 const webCrypto = () => globalThis.crypto;
-const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-const fromHex = (hex) => Uint8Array.from((String(hex).match(/.{2}/g) || []).map((b) => parseInt(b, 16)));
-const toBase64 = (bytes) => { let s = ""; for (const b of bytes) s += String.fromCharCode(b); return btoa(s); };
-const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 let kem;
 const mlKem768 = async () => (kem ||= (await import("@noble/post-quantum/ml-kem.js")).ml_kem768);
 

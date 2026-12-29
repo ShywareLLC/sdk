@@ -13,6 +13,7 @@
 // are byte-identical.
 
 import { keyFromSeed } from "./mldsa.js";
+import { toHex } from "./encoding.js";
 
 export const CORE_KEY_LABELS = Object.freeze({
   voting: "shyware-vote-key-v1",
@@ -28,8 +29,6 @@ const subtle = () => {
   if (!s) throw new Error("Web Crypto is not available");
   return s;
 };
-
-const toHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
 /** The label a core derives under (CORE_KEY_LABELS). */
 export function keyLabel(core) {

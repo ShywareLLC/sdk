@@ -16,16 +16,11 @@
 import { deviceProof, enclavePost, hexToBase64 } from "./enrollment.js";
 import { submissionId, sha256Hex, recoveryTargetMessage } from "./twoListClient.js";
 import { proveMembership } from "./membership.js";
+import { toHex, toBase64 } from "./encoding.js";
 
 const encoder = new TextEncoder();
 const HEX32 = /^[0-9a-f]{64}$/;
 const KEY_HEX = /^[0-9a-f]{3904}$/; // ML-DSA-65 public key
-const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
-function toBase64(bytes) {
-  let s = "";
-  for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
-  return btoa(s);
-}
 
 /** "tenant/voting/<poll>". */
 export function pollScope(tenant, pollId) {
