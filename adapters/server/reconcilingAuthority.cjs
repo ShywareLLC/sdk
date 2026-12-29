@@ -33,6 +33,7 @@
 
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
+const { createTenantAuthority } = require("./tenantAuthority.cjs");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const TABLE = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -86,7 +87,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   if (reconcileKey && !enclaveKey) throw new Error("createReconcilingAuthority: a reconcileKey needs enclavePubKeyHex");
   const spec = contractOf(core);
   const chainCore = ledgerCore || core;
-  const root = apiBase.replace(/\/$/, "") + "/v1";
+  const ledger = createTenantAuthority({ tenant, apiBase, fetchImpl, label: "createReconcilingAuthority" });
 
   let ready;
   const ensure = () => (ready ||= db.query(`CREATE TABLE IF NOT EXISTS ${table} (
@@ -119,12 +120,11 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   }
 
   async function liveIds(scopingId) {
-    let r;
-    try { r = await fetchImpl(`${root}/${tenant}/${chainCore}/query/${spec.records}/${encodeURIComponent(scopingId)}`, { signal: AbortSignal.timeout(15000) }); }
-    catch { refuse(503, "Ledger unavailable", "ledger_unavailable"); }
-    const body = await r.json().catch(() => ({}));
-    if (r.status !== 200 || typeof body.records !== "string") refuse(r.status === 404 ? 404 : 503, "Records unavailable", "records_unavailable");
-    return new Set(spec.live(JSON.parse(body.records)));
+    let records;
+    try { records = await ledger.records(chainCore, scopingId); }
+    catch (e) { if (e.status === 400) refuse(404, "No such scope", "no_scope"); refuse(503, e.message, e.code); }
+    if (!records) refuse(404, "Records unavailable", "records_unavailable");
+    return new Set(spec.live(records));
   }
 
   const needRA = () => { if (!ra) refuse(409, "This tenant has no reconciling authority, so it has no recovery", "no_reconciling_authority"); };

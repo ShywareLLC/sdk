@@ -81,6 +81,19 @@ function createTenantAuthority({ tenant, chainId, authorityKey, apiBase = "http:
       body: `{"type":${type},"signature":${JSON.stringify(signature)},"data":${dataJSON}}` }, refused);
   }
 
+  /**
+   * A scope's public records from the ledger, parsed: a poll's inspection
+   * ({poll, votes, voters}) for core "voting", the two lists for the others.
+   * null when the ledger has no such scope.
+   */
+  async function records(core, scopingId) {
+    if (!PROTOCOLS[core] || !SCOPE.test(scopingId || "")) throw new Err(400, "Invalid scope", "invalid_scope");
+    const { status, body } = await fetchJSON(`/${tenant}/${core}/query/${core === "voting" ? "inspection" : "records"}/${encodeURIComponent(scopingId)}`);
+    if (status === 404) return null;
+    if (status !== 200 || typeof body.records !== "string") throw new Err(503, "Records unavailable", "records_unavailable");
+    return JSON.parse(body.records);
+  }
+
   /** A two-list scope's period record ({period_id, status, round, ...}) from the ledger. */
   async function scope(core, scopingId) {
     if (!["store", "chat", "cam"].includes(core) || !SCOPE.test(scopingId || "")) throw new Err(400, "Invalid scope", "invalid_scope");
@@ -96,7 +109,7 @@ function createTenantAuthority({ tenant, chainId, authorityKey, apiBase = "http:
     return { core, scoping_id: scopingId, op, round, height: body.height };
   };
 
-  return { tenant, root, fetchJSON, call, send, scope, pause: act("pause"), resume: act("resume"), delete: act("delete") };
+  return { tenant, root, fetchJSON, call, send, records, scope, pause: act("pause"), resume: act("resume"), delete: act("delete") };
 }
 
 // -- The eligibility authority (core protocol/eligibility) ------------------

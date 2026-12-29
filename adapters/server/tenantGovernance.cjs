@@ -36,20 +36,13 @@ const GRANT_TTL_S = 10 * 60;
 const HEX32 = /^[0-9a-f]{64}$/;
 const FRESH_S = 120;
 
-// Must match the enclave's tenantGrants.cjs byte for byte.
-function canonical(value) {
-  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
-  if (value && typeof value === "object") return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
-  return JSON.stringify(value);
-}
+const { canonical, ballotOwnerHash } = require("./ballotRules.cjs");
 const grantDigest = (payload) => crypto.createHash("sha256").update(GRANT_CONTRACT + "\0" + canonical(payload)).digest();
 const domainDigest = (domain, payload) => crypto.createHash("sha256").update(domain + "\0" + payload).digest();
 const pubHex = mldsa.rawPublicHex;
 
 /** What the device signs to ask which of its person's ballots to recover. */
 
-/** The owner hash on a ballot (finds a device's own ballot in the records). */
-const ballotOwnerHash = (voterPubHex, pollId) => crypto.createHash("sha256").update("partition-migration-auth:" + voterPubHex + ":" + pollId).digest("hex");
 
 /** Sums a poll's public List 1: weights on weighted polls, one per ballot otherwise. */
 function tallyOf(records) {

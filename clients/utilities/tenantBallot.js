@@ -17,6 +17,7 @@ import { deviceProof, enclavePost, hexToBase64 } from "./enrollment.js";
 import { submissionId, sha256Hex, recoveryTargetMessage } from "./twoListClient.js";
 import { proveMembership } from "./membership.js";
 import { toHex, toBase64 } from "./encoding.js";
+import { encodeChoices, ballotMessage, sealedCommitment, sealedBallotMessage, revealMessage } from "./ballotRules.js";
 import { createTwoListClient } from "./twoListClient.js";
 
 const encoder = new TextEncoder();
@@ -29,34 +30,8 @@ export function pollScope(tenant, pollId) {
   return `${tenant}/voting/${pollId}`;
 }
 
-/** What the device signs (core ballotrules): "[update:]nonce:poll:" + count, then "|<utf8 length>:<choice>" each. */
-export function ballotMessage(type, nonceHex, pollId, choices) {
-  return (type === 6 ? "update:" : "") + nonceHex + ":" + pollId + ":" + encodeChoices(choices);
-}
-
-function encodeChoices(choices) {
-  const list = Array.isArray(choices) ? choices : [];
-  return [String(list.length), ...list.map((c) => encoder.encode(String(c)).length + ":" + c)].join("|");
-}
-
-/**
- * A sealed poll's ballot commitment (core ballotrules.SealedCommitment):
- * sha256("shyvoting-sealed-v1\0" + poll + "\0" + encoded choices + "\0" + salt), hex.
- */
-export function sealedCommitment(pollId, choices, saltHex) {
-  return sha256Hex("shyvoting-sealed-v1\0" + pollId + "\0" + encodeChoices(choices) + "\0" + saltHex);
-}
-
-/** What the device signs to cast or change a sealed ballot: the commitment stands for the choices. */
-export const sealedBallotMessage = (type, nonceHex, pollId, commitment) => (type === 6 ? "update:" : "") + nonceHex + ":" + pollId + ":sealed:" + commitment;
-
-/** What the device signs to reveal its sealed ballot while the poll is paused. */
-export const revealMessage = (ballotId, pollId, choices, saltHex) => "reveal:" + ballotId + ":" + pollId + ":" + encodeChoices(choices) + ":" + saltHex;
-
-/** The owner hash on this key's ballot: finds the device's own ballot in a poll's records. */
-export function ballotOwnerHash(voterPubHex, pollId) {
-  return sha256Hex(`partition-migration-auth:${voterPubHex}:${pollId}`);
-}
+// The ballot rules (core ballotrules) are shared: ballotRules.js.
+export { ballotMessage, sealedCommitment, sealedBallotMessage, revealMessage, ballotOwnerHash } from "./ballotRules.js";
 
 /** What the device signs to ask its server which ballot of its person's to recover. */
 export { recoveryTargetMessage };

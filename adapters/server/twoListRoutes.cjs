@@ -76,25 +76,13 @@ const sha256 = (v) => crypto.createHash("sha256").update(v).digest("hex");
 // signature), made here too so a forged envelope never reaches the linkage store.
 // /attest answers base64, /identus/attest hex (mldsa.verify reads either).
 
-// Thumbprint's ballot signature (core ballotrules): "[update:]nonce:poll:" +
-// count, then each choice as "|<utf8 byte length>:<choice>".
-function encodeChoices(choices) {
-  const list = Array.isArray(choices) ? choices : [];
-  return [String(list.length), ...list.map((c) => Buffer.byteLength(String(c), "utf8") + ":" + c)].join("|");
-}
-function ballotMessage(type, nonce, pollId, choices) {
-  return (type === 6 ? "update:" : "") + nonce + ":" + pollId + ":" + encodeChoices(choices);
-}
+// The ballot rules (core ballotrules) are shared: ballotRules.cjs.
+const { encodeChoices, ballotMessage, sealedBallotMessage, revealMessage } = require("./ballotRules.cjs");
 
 /** What the enrollment authority signs for a device key; a weighted poll's also binds the weight. */
 function enrollmentDigest(pub, scope, identityHash, weight) {
   return crypto.createHash("sha256").update(pub + scope + identityHash + (weight === undefined ? "" : ":weight:" + weight)).digest();
 }
-
-// A sealed poll's cast or change signs its commitment in place of the choices;
-// a reveal (type 8) signs the ballot id, choices and salt.
-const sealedBallotMessage = (type, nonce, pollId, commitment) => (type === 6 ? "update:" : "") + nonce + ":" + pollId + ":sealed:" + commitment;
-const revealMessage = (ballotId, pollId, choices, salt) => "reveal:" + ballotId + ":" + pollId + ":" + encodeChoices(choices) + ":" + salt;
 
 function ballotSigned({ type, data }, scope, authorityKey) {
   try {

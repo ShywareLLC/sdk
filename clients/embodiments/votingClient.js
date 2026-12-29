@@ -11,6 +11,7 @@ import { CoverTrafficDispatcher, DISPATCH_BYTES } from "../../adapters/ledger/co
 import { createIdentityResolver } from "../../protocol/identity/identityClient.js";
 import { enrollDeviceSecret as sharedEnrollDeviceSecret, attestScope } from "../utilities/enrollment.js";
 import { ledgerTenant, voteScope } from "../utilities/tenancy.js";
+import { encodeChoices, ballotOwnerHash } from "../utilities/ballotRules.js";
 import { generateKey as generateMldsaKey } from "../utilities/mldsa.js";
 import { buildRegistration, isRegistered, membershipEngine, proveMembership, registrationScope } from "../utilities/membership.js";
 
@@ -197,7 +198,7 @@ function bufToBase64(buf) {
 // stored anywhere but the ledger. Only a device holding the key can do this;
 // a device that lost it goes through recovery.
 export async function ballotOwnerCommitment(voterPubKeyHex, scopingId) {
-  return sha256hex(`partition-migration-auth:${voterPubKeyHex}:${scopingId}`);
+  return ballotOwnerHash(voterPubKeyHex, scopingId);
 }
 
 export function pickOwnBallot(votes, ownerCommitment) {
@@ -207,16 +208,8 @@ export function pickOwnBallot(votes, ownerCommitment) {
   return { submissionId: mine[0].ballot_id, choices: mine[0].choices || [] };
 }
 
-// The device-signed form of a ballot's choices, matching
-// ballotrules.EncodeChoices in ShywareLLC/core: the count, then each choice
-// as its UTF-8 byte length and the choice, joined by "|" ("2|3:yes|2:no";
-// a withdrawal is "0"). The signature covers the direction, so nothing
-// between this device and the chain can change which way the ballot points.
-export function encodeChoices(choices) {
-  const list = choices || [];
-  const utf8 = new TextEncoder();
-  return [String(list.length), ...list.map((c) => `${utf8.encode(String(c)).length}:${c}`)].join("|");
-}
+// The device-signed form of a ballot's choices: ballotRules.encodeChoices (core ballotrules).
+export { encodeChoices };
 
 export function castSigMessage(nonceHex, scopingId, choices) {
   return new TextEncoder().encode(`${nonceHex}:${scopingId}:${encodeChoices(choices)}`);

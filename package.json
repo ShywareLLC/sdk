@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.76",
+  "version": "0.13.77",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -69,6 +69,14 @@
     "./adapters/server/notesTenant": {
       "require": "./adapters/server/notesTenant.cjs",
       "default": "./adapters/server/notesTenant.cjs"
+    },
+    "./adapters/server/sealer": {
+      "require": "./adapters/server/sealer.cjs",
+      "default": "./adapters/server/sealer.cjs"
+    },
+    "./adapters/server/ballotRules": {
+      "require": "./adapters/server/ballotRules.cjs",
+      "default": "./adapters/server/ballotRules.cjs"
     },
     "./adapters/server/twoListRoutes": {
       "require": "./adapters/server/twoListRoutes.cjs",
@@ -145,6 +153,7 @@
     "./clients/ohttp": "./clients/utilities/ohttp.js",
     "./clients/sealedFetch": "./clients/utilities/sealedFetch.js",
     "./clients/tenantBallot": "./clients/utilities/tenantBallot.js",
+    "./clients/ballotRules": "./clients/utilities/ballotRules.js",
     "./clients/membership": "./clients/utilities/membership.js",
     "./clients/membership.wasm": "./clients/utilities/membership.wasm",
     "./clients/enrollment": "./clients/utilities/enrollment.js",

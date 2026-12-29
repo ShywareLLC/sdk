@@ -131,7 +131,10 @@ function createTenantPolls({ tenant, chainId, authorityKey, apiBase = "http://12
     return { poll_id: pollId, deleted: true, height: body.height };
   }
 
-  return { open, close, reopen, delete: remove };
+  /** The poll's public records ({poll, votes, voters}; a sealed poll's votes carry commitments), or null. */
+  const records = (pollId) => ledger.records("voting", pollId);
+
+  return { open, close, reopen, delete: remove, records };
 }
 
 module.exports = { createTenantPolls, openScopeMessage, TenantPollError };
