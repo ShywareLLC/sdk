@@ -5,7 +5,7 @@
  * and stay independent from any single domain surface such as shystream.
  */
 
-import { createStoreClient, formatStoreError } from "../embodiments/storeClient.js";
+import { formatStoreError } from "../embodiments/storeClient.js";
 import {
   applyStoreAnonLayerDefaults,
   assertStoreBackedAnonLayer
@@ -32,121 +32,19 @@ export function assertUtilityManifest(shyconfig, utilityName = "utility") {
   assertStoreBackedAnonLayer(shyconfig, utilityName);
 }
 
-export function createUtilityClient({
-  utilityName = "utility",
-  utilityConfigKey = "utility",
-  defaultBase = "/api",
-  storageKey = "shyware_utility_api_base",
-  fetchImpl = globalThis.fetch?.bind(globalThis),
-  getAuthHeaders = null,
-  manifest = null,
-  deriveSealerKey = null,
-  signMessage = null,
-  getIdentityAttestation = null
-} = {}) {
-  if (!fetchImpl) {
-    throw new Error(`fetch is required by ${utilityName}.`);
-  }
+const RETIRED =
+  "The shared utility client is retired (it wrote through the retired shystore client). Store records go through createTwoListClient (clients/twoList) with the server's twoListRoutes (docs.shyware.fyi/sdk/web/two-list).";
 
-  const storeClient = createStoreClient({
-    defaultBase,
-    storageKey,
-    fetchImpl,
-    getAuthHeaders,
-    manifest,
-    deriveSealerKey,
-    signMessage,
-    getIdentityAttestation
-  });
-
-  return {
-    initialize() {
-      const base = storeClient.initialize();
-      return {
-        ...base,
-        chainId: manifest?.app?.chain_id ?? null,
-        productType: manifest?.app?.product_type ?? null,
-        deployment: manifest?.deployment ?? null,
-        signing: manifest?.signing ?? null,
-        [utilityConfigKey]: manifest?.[utilityConfigKey] ?? null,
-        requiredFlows: manifest?.anon_layer?.required_flows ?? []
-      };
-    },
-
-    getBase: storeClient.getBase,
-    setBase: storeClient.setBase,
-    getManifest: storeClient.getManifest,
-
-    createBucket: storeClient.createBucket,
-    listBuckets: storeClient.listBuckets,
-    getBucket: storeClient.getBucket,
-    closeBucket: storeClient.closeBucket,
-    getBucketClosure: storeClient.getBucketClosure,
-
-    sealPayload: storeClient.sealSecret,
-    openPayload: storeClient.openSecret,
-
-    writeUtilityRecord({
-      bucketID,
-      payload,
-      category = "utility_event",
-      partitionID = "sealed"
-    }) {
-      return storeClient.storeSecret({
-        bucketID,
-        plaintext: payload,
-        category,
-        partitionID
-      });
-    },
-
-    readUtilityRecord({ bucketID, secretID }) {
-      return storeClient.revealAndDecryptSecret({ bucketID, secretID });
-    },
-
-    rotateUtilityRecord({ bucketID, oldSecretID, payload }) {
-      return storeClient.rotateSecret({
-        bucketID,
-        oldSecretID,
-        newPlaintext: payload
-      });
-    }
-  };
+/** Retired. Throws; the message names the client that replaces it. */
+export function createUtilityClient() {
+  throw Object.assign(new Error(RETIRED), { code: "utility_client_retired" });
 }
 
-export function initializeUtilityFromShyConfig(
-  shyconfig,
-  {
-    utilityName = "utility",
-    storageKey = "shyware_utility_api_base",
-    ...options
-  } = {}
-) {
+/** Retired. Checks the manifest, then throws like createUtilityClient. */
+export function initializeUtilityFromShyConfig(shyconfig, { utilityName = "utility" } = {}) {
   applyStoreAnonLayerDefaults(shyconfig);
   assertUtilityManifest(shyconfig, utilityName);
-
-  const requiresAuth =
-    shyconfig.api?.requires_auth === true ||
-    (shyconfig.api?.auth_scheme && shyconfig.api.auth_scheme !== "none");
-
-  if (requiresAuth && typeof options.getAuthHeaders !== "function") {
-    throw new Error(
-      `${utilityName} manifest requires authenticated API access, but no auth header provider was supplied.`
-    );
-  }
-
-  return createUtilityClient({
-    defaultBase: shyconfig.api?.base_url ?? "/api",
-    storageKey: shyconfig.api?.storage_key ?? options.storageKey ?? storageKey,
-    fetchImpl: options.fetchImpl,
-    getAuthHeaders: options.getAuthHeaders,
-    manifest: shyconfig,
-    deriveSealerKey: options.deriveSealerKey,
-    signMessage: options.signMessage,
-    getIdentityAttestation: options.getIdentityAttestation,
-    utilityName,
-    utilityConfigKey: options.utilityConfigKey ?? utilityName
-  });
+  return createUtilityClient();
 }
 
 export function formatUtilityError(error) {

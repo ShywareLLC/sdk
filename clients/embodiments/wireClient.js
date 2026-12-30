@@ -1,17 +1,26 @@
 // Sealer stub: This embodiment does not currently require PII/high-risk payload sealing.
 // To enable, gate all PII/high-risk payloads with manifest.sealer and use shared sealer logic from shywareSealer.js.
 /**
- * App-facing web SDK for the shywire transfer-rail embodiment.
+ * shywire manifest checks and the settlement-rail intents (issue / redeem
+ * through the manifest's provider, operator only).
  *
- * Apps should treat this client as the only entrypoint into wrapper flows:
- * account registration, issuance, anonymous transfer, redemption, and lookup.
+ * The paired wire ledger client (accounts, mint, transfer, burn, balances) is
+ * retired: the community chain refuses paired transfers. Holdings are notes,
+ * written with createNotesClient (clients/notes) and the server's
+ * notesTenant / twoListRoutes adapters.
  */
 
 import { createIdentityResolver } from "../../protocol/identity/identityClient.js";
-import { createWalletProofBase64 } from "../../protocol/walletProof.js";
 import { warnFoldedAuthority } from "../shywareConfig.js";
 
 export const WIRE_MANIFEST_CONTRACT_VERSION = "shywire-v1";
+
+const RETIRED_LEDGER =
+  "The paired wire ledger client is retired: the community chain refuses paired transfers. Holdings are notes: use createNotesClient (clients/notes) with the server's notesTenant adapter (docs.shyware.fyi/sdk/web/two-list). Settlement intents stay on this client.";
+
+function retiredLedger() {
+  throw Object.assign(new Error(RETIRED_LEDGER), { code: "wire_ledger_retired" });
+}
 
 function requiredWebCrypto() {
   if (!globalThis.crypto?.subtle) {
@@ -29,10 +38,6 @@ function joinBaseAndPath(base, path) {
   return `${normalizeBase(base)}${path}`;
 }
 
-function nowUnix() {
-  return Math.floor(Date.now() / 1000);
-}
-
 function randomHex(bytes = 32) {
   const arr = requiredWebCrypto().getRandomValues(new Uint8Array(bytes));
   return Array.from(arr)
@@ -47,20 +52,6 @@ async function sha256hex(value) {
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-}
-
-async function buildEnvelope(type, data) {
-  const tx = {
-    type,
-    signature: "AQ==",
-    data
-  };
-
-  return {
-    txJson: JSON.stringify(tx),
-    type,
-    data
-  };
 }
 
 function assertOperatorMode(operatorMode, action) {
@@ -176,24 +167,6 @@ export function createWireClient({
     };
   }
 
-  async function get(path) {
-    let res;
-    try {
-      res = await fetchImpl(joinBaseAndPath(getBase(), path), {
-        headers: await resolveHeaders()
-      });
-    } catch {
-      throw new Error(
-        "API not reachable - check Settings or your network connection."
-      );
-    }
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.error ?? `HTTP ${res.status}`);
-    }
-    return res.json();
-  }
-
   async function post(path, body) {
     let res;
     try {
@@ -239,105 +212,20 @@ export function createWireClient({
     setBase,
     getSubmitBase,
     getManifest: () => manifest,
-    createWalletProof(args) {
-      return createWalletProofBase64(args);
-    },
     isOperatorMode: () => operatorMode,
-    createIdentityCommitment(input, options = {}) {
-      return identityResolver.createCommitment(input, options);
-    },
-    createIdentityProofHash(input, options = {}) {
-      return identityResolver.createProofHash(input, options);
-    },
     getProviderProfile: () => providerProfile,
     listSupportedNetworks: () => providerProfile.supportedNetworks.slice(),
     listSupportedRails: () => providerProfile.supportedRails.slice(),
-    getAsset: (assetId) => get(`/assets/${assetId}`),
-    getSupply: (assetId) => get(`/supply/${assetId}`),
-    getBalance: (assetId, accountCommitment) =>
-      get(`/balance/${assetId}/${accountCommitment}`),
-    async buildRegisterAsset({ assetId, name, decimals = 2 }) {
-      return buildEnvelope(1, {
-        asset_id: assetId,
-        name,
-        decimals: Number(decimals)
-      });
-    },
-    submitRegisterAsset: (txJson) => post("/assets", { tx: txJson }),
-    async registerAsset(args) {
-      assertOperatorMode(operatorMode, "registerAsset");
-      const envelope = await this.buildRegisterAsset(args);
-      await this.submitRegisterAsset(envelope.txJson);
-      return envelope;
-    },
-    async buildRegisterAccount({
-      walletAddress = "",
-      identityInput = null,
-      accountCommitment = null,
-      walletProofBase64 = "",
-      enrollmentToken = "",
-      enrollmentProofBase64 = ""
-    }) {
-      const resolvedWalletAddress =
-        walletAddress ||
-        (typeof identityInput === "string" ? identityInput.trim() : "");
-      const commitment =
-        accountCommitment ??
-        (await identityResolver.createCommitment(
-          identityInput ?? resolvedWalletAddress,
-          {
-            namespace: "account"
-          }
-        ));
-      const resolvedWalletProofBase64 =
-        walletProofBase64 ||
-        (resolvedWalletAddress
-          ? await createWalletProofBase64({
-              accountCommitment: commitment,
-              walletAddress: resolvedWalletAddress,
-            })
-          : "");
-      if (!resolvedWalletProofBase64) {
-        throw new Error(
-          "walletProofBase64 is required for account registration."
-        );
-      }
-      return {
-        ...(await buildEnvelope(5, {
-          account_commitment: commitment,
-          wallet_proof: resolvedWalletProofBase64,
-          enrollment_token: enrollmentToken,
-          enrollment_proof: enrollmentProofBase64
-        })),
-        accountCommitment: commitment
-      };
-    },
-    submitRegisterAccount: (txJson) => post("/accounts", { tx: txJson }),
-    async registerAccount(args) {
-      const envelope = await this.buildRegisterAccount(args);
-      await this.submitRegisterAccount(envelope.txJson);
-      return envelope;
-    },
-    async buildIssueWire({
-      assetId,
-      accountCommitment,
-      amount,
-      timestamp = nowUnix()
-    }) {
-      return buildEnvelope(2, {
-        asset_id: assetId,
-        account_commitment: accountCommitment,
-        amount: Number(amount),
-        timestamp
-      });
-    },
-    submitIssueWire: (txJson) => post("/mint", { tx: txJson }),
-    async issueWire(args) {
-      assertOperatorMode(operatorMode, "issueWire");
-      const envelope = await this.buildIssueWire(args);
-      await this.submitIssueWire(envelope.txJson);
-      return envelope;
-    },
+    // The paired wire ledger transactions are retired (the community chain refuses them):
+    // holdings are notes, written through createNotesClient (clients/notes).
+    getAsset: retiredLedger,
+    getSupply: retiredLedger,
+    getBalance: retiredLedger,
+    registerAsset: retiredLedger,
+    registerAccount: retiredLedger,
+    issueWire: retiredLedger,
+    wireSubmission: retiredLedger,
+    redeemWire: retiredLedger,
     async buildIssueIntent({
       amount,
       destinationNetwork,
@@ -398,60 +286,6 @@ export function createWireClient({
         payload: body,
         result
       };
-    },
-    async buildWire({
-      scopingId,
-      senderCommitment,
-      recipientCommitment,
-      amount,
-      timestamp = nowUnix()
-    }) {
-      const submissionNonce = randomHex(32);
-      const nullifier = await sha256hex(
-        `${senderCommitment}:${scopingId}:${submissionNonce}`
-      );
-      const submissionId = await sha256hex(submissionNonce);
-      return {
-        ...(await buildEnvelope(4, {
-          asset_id: scopingId,
-          sender_commitment: senderCommitment,
-          recipient_commitment: recipientCommitment,
-          amount: Number(amount),
-          nullifier,
-          submission_nonce: submissionNonce,
-          sender_proof: "AQ==",
-          timestamp
-        })),
-        submissionId,
-        submissionNonce,
-        nullifier
-      };
-    },
-    submitWire: (txJson) => post("/transfers", { tx: txJson }),
-    async wireSubmission(args) {
-      const envelope = await this.buildWire(args);
-      await this.submitWire(envelope.txJson);
-      return envelope;
-    },
-    async buildRedeemWire({
-      assetId,
-      accountCommitment,
-      amount,
-      timestamp = nowUnix()
-    }) {
-      return buildEnvelope(3, {
-        asset_id: assetId,
-        account_commitment: accountCommitment,
-        amount: Number(amount),
-        timestamp
-      });
-    },
-    submitRedeemWire: (txJson) => post("/burn", { tx: txJson }),
-    async redeemWire(args) {
-      assertOperatorMode(operatorMode, "redeemWire");
-      const envelope = await this.buildRedeemWire(args);
-      await this.submitRedeemWire(envelope.txJson);
-      return envelope;
     },
     async buildRedeemIntent({
       amount,
