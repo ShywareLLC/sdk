@@ -44,6 +44,7 @@ import { enclavePost } from "./enrollment.js";
 import { membershipEngine, MAX_NOTE_AMOUNT } from "./membership.js";
 import { toHex, fromHex, toBase64, fromBase64, concat, sha256, sha256Hex } from "./encoding.js";
 import { createTwoListClient } from "./twoListClient.js";
+import { fetchKeyHalves } from "./splitKey.js";
 
 export { attestScope, enrollWithWallet } from "./enrollment.js";
 
@@ -104,13 +105,10 @@ export async function wireKeys(wireKeyHex) {
   };
 }
 
-const RA_SEAL = "shynotes-wire-ra-seal-v1\0";
-const raAad = (tenant, person) => encoder.encode(`shynotes-wire-ra-half-v1\0${tenant}\0${person}`);
-
 /**
  * The person's wire keys for a tenant, from the two halves.
  * enclave(path, body) -> Response: this app's way to the enclave (its OHTTP
- * client; /notes/wire is served only over Oblivious HTTP). proof: the
+ * client; the enclave serves /split-key only over Oblivious HTTP). proof: the
  * tenant's identity source for "<tenant>/notes/wire" ({id_token} on sign-in
  * tenants, a Didit device proof MAC'd for that scope on Didit tenants).
  * raHalf(ticket) -> {kem_ct, iv, ct}: posts the enclave's ticket to the
@@ -119,23 +117,8 @@ const raAad = (tenant, person) => encoder.encode(`shynotes-wire-ra-half-v1\0${te
  */
 export async function fetchWireKey({ enclave, raHalf, ledger, tenant, proof = {} }) {
   receiveScope(tenant);
-  const ml = await mlKem768();
-  const once = ml.keygen(webCrypto().getRandomValues(new Uint8Array(64)));
-  const kemPub = toHex(once.publicKey);
-  const r = await enclave("/notes/wire", { ...proof, ledger, tenant, kem_pub: kemPub });
-  const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(body.error || "the enclave refused the wire key"), { status: r.status, code: body.code });
-  const { half, ticket } = body;
-  if (!HEX32.test(half || "") || ticket?.tenant !== tenant || ticket.kem_pub !== kemPub || !HEX32.test(ticket.person || "")) throw new Error("unexpected wire key response");
-  const sealed = await raHalf(ticket);
-  const ct = fromBase64(sealed?.kem_ct || ""), iv = fromBase64(sealed?.iv || ""), box = fromBase64(sealed?.ct || "");
-  if (ct.length !== KEM_CIPHERTEXT_BYTES || iv.length !== 12 || box.length !== 48) throw new Error("unexpected RA response");
-  const ss = ml.decapsulate(ct, once.secretKey);
-  const key = await webCrypto().subtle.importKey("raw", await sha256(concat(encoder.encode(RA_SEAL), ss)), "AES-GCM", false, ["decrypt"]);
-  let raw;
-  try { raw = new Uint8Array(await webCrypto().subtle.decrypt({ name: "AES-GCM", iv, additionalData: raAad(tenant, ticket.person) }, key, box)); }
-  catch { throw new Error("the RA's half didn't open: not sealed to this device"); }
-  return wireKeys(await wireKeyFromHalves(half, toHex(raw)));
+  const { enclaveHalfHex, raHalfHex } = await fetchKeyHalves({ enclave, raHalf, ledger, tenant, scope: `${tenant}/notes/wire`, proof });
+  return wireKeys(await wireKeyFromHalves(enclaveHalfHex, raHalfHex));
 }
 
 /** A device's secret for the member registry (a credential; keep it with the device's sign-in). */

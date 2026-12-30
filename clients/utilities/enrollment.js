@@ -19,6 +19,7 @@
 // Every function takes the enclave's base URL; a voting manifest's
 // identity.attestation_service_base_url is one source of it.
 
+import { enclaveFetch } from "./enclaveTransport.js";
 import { toHex, fromHex } from "./encoding.js";
 const encoder = new TextEncoder();
 
@@ -36,11 +37,9 @@ export function hexToBase64(hex) {
   return btoa(s);
 }
 
-export async function enclavePost(gateBase, path, body, fetchImpl = globalThis.fetch) {
-  if (!gateBase) throw new Error("the enrollment authority's URL is not configured");
-  const res = await fetchImpl(`${gateBase.replace(/\/$/, "")}${path}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
+/** A JSON call to the enclave, sealed with Oblivious HTTP (enclaveTransport.js); throws its refusal. */
+export async function enclavePost(gateBase, path, body, fetchImpl = globalThis.fetch, configs) {
+  const res = await enclaveFetch(gateBase, path, body, { configs, fetchImpl });
   const decoded = await res.json().catch(() => ({}));
   if (!res.ok) {
     const error = new Error(decoded.error ?? `Enclave HTTP ${res.status}`);
@@ -187,13 +186,13 @@ export async function entryOwner({ gateBase, ledger, scope, submissionId, submis
   return enclavePost(gateBase, "/entry/owner", body, fetchImpl);
 }
 
-export async function enrollWithAccount({ gateBase, ledger, scope, devicePubHex, idToken, grant, messageNonce, fetchImpl }) {
+export async function enrollWithAccount({ gateBase, ledger, scope, devicePubHex, idToken, grant, messageNonce, fetchImpl, configs }) {
   if (!KEY_HEX.test(devicePubHex || "")) throw new Error("devicePubHex must be a 1952-byte ML-DSA-65 key in hex");
   if (typeof idToken !== "string" || idToken.split(".").length !== 3) throw new Error("idToken must be the sign-in's ID token");
   // A chat scope (a conversation) enrolls one message: a fresh key and a fresh
   // 32-byte messageNonce per message, so the ledger can't link a member's messages.
   if (messageNonce !== undefined && !HEX32.test(messageNonce)) throw new Error("messageNonce must be 32 bytes of hex");
-  const body = await enclavePost(gateBase, "/enroll/oidc", { ledger, scope, device_pub_key: devicePubHex, id_token: idToken, ...(grant ? { grant } : {}), ...(messageNonce ? { message_nonce: messageNonce } : {}) }, fetchImpl);
+  const body = await enclavePost(gateBase, "/enroll/oidc", { ledger, scope, device_pub_key: devicePubHex, id_token: idToken, ...(grant ? { grant } : {}), ...(messageNonce ? { message_nonce: messageNonce } : {}) }, fetchImpl, configs);
   if (!HEX32.test(body.identity_hash || "") || typeof body.idv_attestation_sig !== "string") throw new Error("unexpected enrollment response");
   return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig, ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}) };
 }

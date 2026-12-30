@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.85",
+  "version": "0.13.86",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -156,6 +156,8 @@
     "./clients/mail": "./clients/utilities/mailClient.js",
     "./clients/passkeyKeys": "./clients/utilities/passkeyKeys.js",
     "./clients/ohttp": "./clients/utilities/ohttp.js",
+    "./clients/enclaveTransport": "./clients/utilities/enclaveTransport.js",
+    "./clients/splitKey": "./clients/utilities/splitKey.js",
     "./clients/sealedFetch": "./clients/utilities/sealedFetch.js",
     "./clients/tenantBallot": "./clients/utilities/tenantBallot.js",
     "./clients/ballotRules": "./clients/utilities/ballotRules.js",

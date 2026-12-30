@@ -7,9 +7,12 @@
 // takes the account's entry over through the shared recovery (the RA names it
 // by id only, the enclave approves from the ID token, the RA co-signs), keeping
 // the commitment it names, and then opens the vault with that key. Every save
-// seals the vault on the server and replaces the entry with the new
-// commitment. The ledger sees a commitment, never the vault, the account or
-// the key's owner.
+// seals the vault here, under the store's default sealer: a key split between
+// the enclave and the server's RA (splitKey.js, scope
+// "<tenant>/store/<bucket>/seal"), fetched after sign-in and kept in memory, so
+// neither the enclave nor the RA alone can read a vault. The server keeps the
+// ciphertext; the entry names its commitment. The ledger sees a commitment,
+// never the vault, the account or the key's owner.
 //
 //   const vault = createSealedVault({ tenant, bucket, domain, idToken })
 //   await vault.load()   -> the vault object, or null (nothing saved yet)
@@ -19,15 +22,34 @@
 import { buildEnvelope, createDeviceKey, createTwoListClient, recoverAndReplace } from "./twoListClient.js";
 import { enrollWithAccount } from "./enrollment.js";
 import { canonical } from "./ballotRules.js";
-import { sha256 } from "./encoding.js";
-import { toBase64 } from "./encoding.js";
+import { sha256, sha256Hex, toBase64, fromBase64, fromHex, concat } from "./encoding.js";
+import { enclaveFetch } from "./enclaveTransport.js";
+import { fetchKeyHalves, keyFromHalves, storeSealScope, STORE_SEAL_LABEL } from "./splitKey.js";
 
 const encoder = new TextEncoder();
 const now = () => Math.floor(Date.now() / 1000);
 
-/** core/SDK sealedVault messages (adapters/server/sealedVault.cjs). */
-export const sealMessage = (domain, tenant, bucket, timestamp, vault, replaces) =>
-  sha256(`${domain}-vault-seal-v1\0${tenant}\0${bucket}\0${timestamp}\0${replaces || ""}\0${canonical(vault)}`);
+/** core/SDK sealedVault messages (adapters/server/sealedVault.cjs): a seal signs the sealed vault's commitment. */
+export const sealMessage = (domain, tenant, bucket, timestamp, commitment, replaces) =>
+  sha256(`${domain}-vault-seal-v2\0${tenant}\0${bucket}\0${timestamp}\0${replaces || ""}\0${commitment}`);
+/** The commitment an entry names: sha256 of the sealed text (base64). */
+export const commitmentOfSealed = (sealed) => sha256Hex(new TextEncoder().encode(sealed));
+
+/** AES-256-GCM under the split seal key: base64(iv(12) || ciphertext || tag(16)), bound to the vault's scope. */
+export async function sealVault(keyHex, scope, vault) {
+  const key = await crypto.subtle.importKey("raw", fromHex(keyHex), "AES-GCM", false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: encoder.encode(`vault:${scope}`) }, key, encoder.encode(canonical(vault))));
+  return toBase64(concat(iv, ct));
+}
+export async function openVault(keyHex, scope, sealed) {
+  const b = fromBase64(sealed);
+  const key = await crypto.subtle.importKey("raw", fromHex(keyHex), "AES-GCM", false, ["decrypt"]);
+  let plain;
+  try { plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b.subarray(0, 12), additionalData: encoder.encode(`vault:${scope}`) }, key, b.subarray(12)); }
+  catch { throw Object.assign(new Error("This vault was not sealed under this account's key"), { code: "not_openable" }); }
+  return JSON.parse(new TextDecoder().decode(plain));
+}
 export const keyMessage = (domain, op, tenant, bucket, timestamp) => `${domain}-vault-${op}-v1:${tenant}:${bucket}:${timestamp}`;
 
 /**
@@ -39,18 +61,20 @@ export const keyMessage = (domain, op, tenant, bucket, timestamp) => `${domain}-
  * @param {string} [o.items]                     route noun (default "vault")
  * @param {string} [o.base]                      the server's API root (default "/api")
  * @param {string} [o.gateBase]                  the enclave
+ * @param {string[]} [o.ohttpConfigs]           the enclave's pinned key configurations (default: the shared enclave's)
  * @param {string} [o.ledger]                    default "community"
  * @param {Function} [o.fetchImpl]
  * @param {number} [o.publishTries]              polls for the gate's release (1.5 s apart)
  */
 export function createSealedVault({ tenant, bucket, domain, idToken, items = "vault", base = "/api", gateBase = "https://attest.thumbprint.us:8443",
-  ledger = "community", fetchImpl = globalThis.fetch, publishTries = 20, waitMs = 1500 } = {}) {
+  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, publishTries = 20, waitMs = 1500 } = {}) {
   if (!tenant || !bucket || !domain || typeof idToken !== "function") throw new Error("createSealedVault: tenant, bucket, domain and idToken are required");
   const scope = { tenant, core: "store", scopingId: bucket };
   const scopeStr = `${tenant}/store/${bucket}`;
   const root = base.replace(/\/$/, "");
   const client = createTwoListClient({ base: `${root}/ledger`, fetchImpl });
-  let device = null, enrolling = null, owns = false;
+  let device = null, enrolling = null, owns = false, sealKey = null;
+  const sealScope = storeSealScope(tenant, bucket);
 
   async function call(path, body) {
     const res = await fetchImpl(`${root}/${items}/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -69,11 +93,27 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
     if (device) return device;
     return (enrolling ||= (async () => {
       const { keypair, devicePubHex } = await createDeviceKey();
-      const enrollment = await enrollWithAccount({ gateBase, ledger, scope: scopeStr, devicePubHex, idToken: await token(), fetchImpl });
+      const enrollment = await enrollWithAccount({ gateBase, ledger, scope: scopeStr, devicePubHex, idToken: await token(), fetchImpl, configs: ohttpConfigs });
       device = { keypair, devicePubHex, enrollment };
       return device;
     })().finally(() => { enrolling = null; }));
   }
+
+  /** The account's seal key from the enclave's half and the RA's (in memory until forget()). */
+  async function keyOf() {
+    if (sealKey) return sealKey;
+    const halves = await fetchKeyHalves({ ledger, tenant, scope: sealScope, proof: { id_token: await token() },
+      enclave: (path, body) => enclaveFetch(gateBase, path, body, { configs: ohttpConfigs, fetchImpl }),
+      raHalf: async (ticket) => {
+        const res = await fetchImpl(`${root}/ledger/wire-half`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket }) });
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status, code: out.code });
+        return out;
+      } });
+    sealKey = await keyFromHalves(STORE_SEAL_LABEL, halves.enclaveHalfHex, halves.raHalfHex);
+    return sealKey;
+  }
+  const opened = async (out) => (out.sealed ? openVault(await keyOf(), scopeStr, out.sealed) : null);
 
   const signed = async (op) => {
     const d = await enrolled();
@@ -143,11 +183,11 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
     async load() {
       const commitment = await takeOver();
       if (!commitment) return null;
-      return (await call("open", await signed("open"))).vault;
+      return opened(await call("open", await signed("open")));
     },
     /** The vault this page's key owns now, without taking anything over (null: this key holds no entry). */
     async peek() {
-      try { return (await call("open", await signed("open"))).vault; }
+      try { return await opened(await call("open", await signed("open"))); }
       catch (e) { if (e.code === "no_entry") return null; throw e; }
     },
     /** Seals and saves the vault (the newest of overlapping saves wins). */
@@ -155,9 +195,10 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
       return serialize(async () => {
         const d = await enrolled();
         const previous = owns ? payloadOf(await client.ownEntry({ scope, devicePubHex: d.devicePubHex }))?.content_commitment : await takeOver();
+        const sealed = await sealVault(await keyOf(), scopeStr, vault);
         const timestamp = now();
-        const sig = await d.keypair.sign(await sealMessage(domain, tenant, bucket, timestamp, vault, previous || undefined));
-        const { content_commitment } = await call("seal", { vault, device_pub_key: d.devicePubHex, identity_hash: d.enrollment.identity_hash,
+        const sig = await d.keypair.sign(await sealMessage(domain, tenant, bucket, timestamp, await commitmentOfSealed(sealed), previous || undefined));
+        const { content_commitment } = await call("seal", { sealed, device_pub_key: d.devicePubHex, identity_hash: d.enrollment.identity_hash,
           idv_attestation_sig: d.enrollment.idv_attestation_sig, timestamp, signature: toBase64(sig), ...(previous ? { replaces: previous } : {}) });
         const own = await client.ownEntry({ scope, devicePubHex: d.devicePubHex });
         const { envelope, submissionId } = await buildEnvelope({ op: own ? "replace" : "submit", scope, keypair: d.keypair, devicePubHex: d.devicePubHex,
@@ -186,6 +227,6 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
       });
     },
     /** Forgets this page's key (sign-out). */
-    forget() { device = null; owns = false; },
+    forget() { device = null; owns = false; sealKey = null; },
   };
 }
