@@ -145,6 +145,11 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
       if (!commitment) return null;
       return (await call("open", await signed("open"))).vault;
     },
+    /** The vault this page's key owns now, without taking anything over (null: this key holds no entry). */
+    async peek() {
+      try { return (await call("open", await signed("open"))).vault; }
+      catch (e) { if (e.code === "no_entry") return null; throw e; }
+    },
     /** Seals and saves the vault (the newest of overlapping saves wins). */
     save(vault) {
       return serialize(async () => {
