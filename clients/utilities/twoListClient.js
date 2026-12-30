@@ -249,8 +249,10 @@ export async function recoverAndReplace({ client, gateBase, ledger, scope, devic
   const sig = await keypair.sign(encoder.encode(recoveryTargetMessage(scopeStr, enrollment.identity_hash, timestamp)));
   const target = await client.recoveryTarget({ scoping_id: scope.scopingId, identity_hash: enrollment.identity_hash, device_pub_key: devicePubHex,
     idv_attestation_sig: enrollment.idv_attestation_sig, timestamp, device_sig: toBase64(sig) });
+  // payload may be a function of the entry being taken over (its id): e.g. keep the commitment it names.
+  const body = typeof payload === "function" ? await payload(target.old_submission_id) : payload;
   // The approval binds this exact write (nonce, payload), so build first, then authorize it.
-  const { envelope, submissionId: id } = await buildEnvelope({ op, scope, keypair, devicePubHex, enrollment, beacon: await client.beacon(), payload, oldSubmissionId: target.old_submission_id });
+  const { envelope, submissionId: id } = await buildEnvelope({ op, scope, keypair, devicePubHex, enrollment, beacon: await client.beacon(), payload: body, oldSubmissionId: target.old_submission_id });
   const proof = idToken ? { id_token: idToken } : await deviceProof({ device, devicePubHex, scope: scopeStr });
   const approval = await enclavePost(gateBase, "/recovery/tenant/authorize", { ledger, scope: scopeStr, op, voter_pub_key: devicePubHex, data: envelope.data, ...proof }, fetchImpl);
   const { reconciliation_signature, chain_reconciliation_signature } = await client.cosignRecovery(approval);

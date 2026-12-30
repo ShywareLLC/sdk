@@ -21,3 +21,10 @@ export const revealMessage = (ballotId, pollId, choices, saltHex) => "reveal:" +
 export const sealedCommitment = (pollId, choices, saltHex) => sha256Hex("shyvoting-sealed-v1\0" + pollId + "\0" + encodeChoices(choices) + "\0" + saltHex);
 /** The owner hash on a ballot (core VoteRecord.VoterPubKeyHash): finds a device's own ballot in a poll's records. */
 export const ballotOwnerHash = (voterPubHex, pollId) => sha256Hex(`partition-migration-auth:${voterPubHex}:${pollId}`);
+
+/** core ballotrules canonical JSON (adapters/server/ballotRules.cjs canonical): sorted keys, no spaces. */
+export function canonical(value) {
+  if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
+  if (value && typeof value === "object") return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
+  return JSON.stringify(value);
+}
