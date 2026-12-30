@@ -18,6 +18,15 @@
 //   await vault.load()   -> the vault object, or null (nothing saved yet)
 //   await vault.save(v)  -> {content_commitment, submissionId}
 //   await vault.erase()  -> drops the vault and withdraws the entry
+//
+// The recipient class (recipient: true; the server mounts o.recipient): each
+// save is sealed to the recipient's public key from the ledger's key
+// directory (GET recipient), with a copy under the account's split key so it
+// can re-read what it sent, and a reply key the account re-derives from the
+// same split key, so the recipient can answer it:
+//   await vault.save({text, ...})  -> the account's entry (the recipient opens it)
+//   await vault.replies()          -> the recipient's answers, opened here
+// The recipient's side is createVaultRecipient below: publish(), inbox(), reply().
 
 import { buildEnvelope, createDeviceKey, createTwoListClient, recoverAndReplace } from "./twoListClient.js";
 import { enrollWithAccount } from "./enrollment.js";
@@ -25,6 +34,8 @@ import { canonical } from "./ballotRules.js";
 import { sha256, sha256Hex, toBase64, fromBase64, fromHex, concat } from "./encoding.js";
 import { enclaveFetch } from "./enclaveTransport.js";
 import { fetchKeyHalves, keyFromHalves, storeSealScope, STORE_SEAL_LABEL } from "./splitKey.js";
+import { mailKeysFromSeed, openMail, sealMail } from "./mailClient.js";
+import { keyFromSeed } from "./mldsa.js";
 
 const encoder = new TextEncoder();
 const now = () => Math.floor(Date.now() / 1000);
@@ -52,6 +63,36 @@ export async function openVault(keyHex, scope, sealed) {
 }
 export const keyMessage = (domain, op, tenant, bucket, timestamp) => `${domain}-vault-${op}-v1:${tenant}:${bucket}:${timestamp}`;
 
+export const RECIPIENT_CONTRACT = "shystore-recipient-v1";
+export const REPLY_CONTRACT = "shystore-reply-v1";
+const sha512 = async (label, keyHex) => new Uint8Array(await crypto.subtle.digest("SHA-512", concat(encoder.encode(label), fromHex(keyHex))));
+const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+
+/** The account's reply key, from its split seal key: {kemSeedHex, kemPubHex, tag, decapsulate}. tag = sha256(public key). */
+export async function replyKeys(sealKeyHex) {
+  const keys = await mailKeysFromSeed(hex(await sha512("shyware-store-reply-kem-v1\0", sealKeyHex)));
+  return { ...keys, tag: await sha256Hex(fromHex(keys.kemPubHex)) };
+}
+/** A recipient's keys, from its own split seal key: {kemPubHex, ownerPubHex, mailboxId, decapsulate, owner}. */
+export async function recipientKeys(sealKeyHex) {
+  const kem = await mailKeysFromSeed(hex(await sha512("shyware-store-recipient-kem-v1\0", sealKeyHex)));
+  const ownerSeedHex = hex((await sha512("shyware-store-recipient-owner-v1\0", sealKeyHex)).subarray(0, 32));
+  const owner = await keyFromSeed(fromHex(ownerSeedHex));
+  return { ...kem, owner, ownerPubHex: owner.publicKeyHex, mailboxId: "m-" + (await sha256Hex(fromHex(kem.kemPubHex))).slice(0, 32) };
+}
+/** The scope a reply under `tag` is sealed to. */
+export const replyScope = (vaultScope, tag) => `${vaultScope}/reply/${tag}`;
+const pack = (o) => toBase64(encoder.encode(JSON.stringify(o)));
+const unpack = (b64, v) => {
+  try { const o = JSON.parse(new TextDecoder().decode(fromBase64(b64))); return o?.v === v ? o : null; } catch { return null; }
+};
+/** A recipient-class entry: sealed to the recipient's key, a copy under the account's own, and its reply key. */
+export async function sealForRecipient(sealKeyHex, recipientKemPubHex, scope, entry) {
+  const reply = await replyKeys(sealKeyHex);
+  const message = { ...entry, text: String(entry?.text ?? ""), reply_kem_pub: reply.kemPubHex };
+  return pack({ v: RECIPIENT_CONTRACT, to: await sealMail(recipientKemPubHex, scope, message), self: await sealVault(sealKeyHex, scope, entry) });
+}
+
 /**
  * @param {object} o
  * @param {string} o.tenant
@@ -67,7 +108,7 @@ export const keyMessage = (domain, op, tenant, bucket, timestamp) => `${domain}-
  * @param {number} [o.publishTries]              polls for the gate's release (1.5 s apart)
  */
 export function createSealedVault({ tenant, bucket, domain, idToken, items = "vault", base = "/api", gateBase = "https://attest.thumbprint.us:8443",
-  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, publishTries = 20, waitMs = 1500 } = {}) {
+  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, publishTries = 20, waitMs = 1500, recipient = false } = {}) {
   if (!tenant || !bucket || !domain || typeof idToken !== "function") throw new Error("createSealedVault: tenant, bucket, domain and idToken are required");
   const scope = { tenant, core: "store", scopingId: bucket };
   const scopeStr = `${tenant}/store/${bucket}`;
@@ -101,19 +142,22 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
 
   /** The account's seal key from the enclave's half and the RA's (in memory until forget()). */
   async function keyOf() {
-    if (sealKey) return sealKey;
-    const halves = await fetchKeyHalves({ ledger, tenant, scope: sealScope, proof: { id_token: await token() },
-      enclave: (path, body) => enclaveFetch(gateBase, path, body, { configs: ohttpConfigs, fetchImpl }),
-      raHalf: async (ticket) => {
-        const res = await fetchImpl(`${root}/ledger/wire-half`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket }) });
-        const out = await res.json().catch(() => ({}));
-        if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status, code: out.code });
-        return out;
-      } });
-    sealKey = await keyFromHalves(STORE_SEAL_LABEL, halves.enclaveHalfHex, halves.raHalfHex);
-    return sealKey;
+    return (sealKey ||= await accountSealKey({ ledger, tenant, sealScope, idToken: token, gateBase, ohttpConfigs, root, fetchImpl }));
   }
-  const opened = async (out) => (out.sealed ? openVault(await keyOf(), scopeStr, out.sealed) : null);
+  const opened = async (out) => {
+    if (!out.sealed) return null;
+    if (!recipient) return openVault(await keyOf(), scopeStr, out.sealed);
+    const packed = unpack(out.sealed, RECIPIENT_CONTRACT);
+    if (!packed) throw Object.assign(new Error("This entry was not sealed for the recipient"), { code: "not_openable" });
+    return openVault(await keyOf(), scopeStr, packed.self);
+  };
+  async function sealed(vault) {
+    if (!recipient) return sealVault(await keyOf(), scopeStr, vault);
+    const res = await fetchImpl(`${root}/${items}/recipient`);
+    const to = await res.json().catch(() => ({}));
+    if (!res.ok || !to.kem_pub) throw Object.assign(new Error(to.error || "The recipient has no key yet"), { status: res.status, code: to.code || "no_recipient" });
+    return sealForRecipient(await keyOf(), to.kem_pub, scopeStr, vault);
+  }
 
   const signed = async (op) => {
     const d = await enrolled();
@@ -195,10 +239,10 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
       return serialize(async () => {
         const d = await enrolled();
         const previous = owns ? payloadOf(await client.ownEntry({ scope, devicePubHex: d.devicePubHex }))?.content_commitment : await takeOver();
-        const sealed = await sealVault(await keyOf(), scopeStr, vault);
+        const blob = await sealed(vault);
         const timestamp = now();
-        const sig = await d.keypair.sign(await sealMessage(domain, tenant, bucket, timestamp, await commitmentOfSealed(sealed), previous || undefined));
-        const { content_commitment } = await call("seal", { sealed, device_pub_key: d.devicePubHex, identity_hash: d.enrollment.identity_hash,
+        const sig = await d.keypair.sign(await sealMessage(domain, tenant, bucket, timestamp, await commitmentOfSealed(blob), previous || undefined));
+        const { content_commitment } = await call("seal", { sealed: blob, device_pub_key: d.devicePubHex, identity_hash: d.enrollment.identity_hash,
           idv_attestation_sig: d.enrollment.idv_attestation_sig, timestamp, signature: toBase64(sig), ...(previous ? { replaces: previous } : {}) });
         const own = await client.ownEntry({ scope, devicePubHex: d.devicePubHex });
         const { envelope, submissionId } = await buildEnvelope({ op: own ? "replace" : "submit", scope, keypair: d.keypair, devicePubHex: d.devicePubHex,
@@ -214,7 +258,8 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
       return serialize(async () => {
         if (!(await takeOver()) && !owns) return { erased: false };
         const d = await enrolled();
-        await call("erase", await signed("erase"));
+        const tag = recipient ? (await replyKeys(await keyOf())).tag : null;
+        await call("erase", { ...(await signed(tag ? `erase:${tag}` : "erase")), ...(tag ? { tag } : {}) });
         const own = await client.ownEntry({ scope, devicePubHex: d.devicePubHex });
         if (own) {
           const { envelope } = await buildEnvelope({ op: "withdraw", scope, keypair: d.keypair, devicePubHex: d.devicePubHex,
@@ -226,7 +271,115 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
         return { erased: true };
       });
     },
+    /** The recipient's answers to this account (recipient class), opened here: [{id, text, at}]. */
+    async replies() {
+      if (!recipient) throw new Error("replies are for the recipient class");
+      const keys = await replyKeys(await keyOf());
+      const res = await fetchImpl(`${root}/${items}/replies/${keys.tag}`);
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status, code: out.code });
+      const opened = [];
+      for (const r of out.replies || []) {
+        const p = unpack(r.sealed, REPLY_CONTRACT);
+        const m = p && (await openMail(keys, replyScope(scopeStr, keys.tag), p.to));
+        if (m) opened.push({ id: r.id, text: m.text, at: m.at || r.at });
+      }
+      return opened;
+    },
     /** Forgets this page's key (sign-out). */
     forget() { device = null; owns = false; sealKey = null; },
+  };
+}
+
+/** An account's split seal key for a bucket (enclave half + RA half, after sign-in). */
+async function accountSealKey({ ledger, tenant, sealScope, idToken, gateBase, ohttpConfigs, root, fetchImpl }) {
+  const halves = await fetchKeyHalves({ ledger, tenant, scope: sealScope, proof: { id_token: await idToken() },
+    enclave: (path, body) => enclaveFetch(gateBase, path, body, { configs: ohttpConfigs, fetchImpl }),
+    raHalf: async (ticket) => {
+      const res = await fetchImpl(`${root}/ledger/wire-half`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket }) });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status, code: out.code });
+      return out;
+    } });
+  return keyFromHalves(STORE_SEAL_LABEL, halves.enclaveHalfHex, halves.raHalfHex);
+}
+
+/**
+ * The recipient's side of a recipient-class store (Informant's desk): its keys
+ * come from its own account's split seal key, so it keeps nothing either.
+ *   const desk = createVaultRecipient({ tenant, bucket, idToken })
+ *   await desk.publish()          -> its directory entry (keys on the ledger)
+ *   await desk.inbox()            -> [{content_commitment, entry, tag, replies}] opened here
+ *   await desk.reply(tag, text)   -> an answer sealed to that account's reply key
+ * Same options as createSealedVault; getHeaders defaults to the ID token as a bearer.
+ */
+export function createVaultRecipient({ tenant, bucket, idToken, items = "vault", base = "/api", gateBase = "https://attest.thumbprint.us:8443",
+  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, getHeaders } = {}) {
+  if (!tenant || !bucket || typeof idToken !== "function") throw new Error("createVaultRecipient: tenant, bucket and idToken are required");
+  const root = base.replace(/\/$/, "");
+  const scopeStr = `${tenant}/store/${bucket}`;
+  const sealScope = storeSealScope(tenant, bucket);
+  const token = async () => {
+    const t = await idToken();
+    if (!t) throw Object.assign(new Error("Sign in first."), { code: "signed_out" });
+    return t;
+  };
+  const headers = async () => ({ "Content-Type": "application/json", ...(getHeaders ? await getHeaders() : { Authorization: `Bearer ${await token()}` }) });
+  let keys = null;
+  const keysOf = async () => (keys ||= await recipientKeys(await accountSealKey({ ledger, tenant, sealScope, idToken: token, gateBase, ohttpConfigs, root, fetchImpl })));
+  async function call(method, path, body) {
+    const res = await fetchImpl(`${root}/${items}/${path}`, { method, headers: await headers(), ...(body ? { body: JSON.stringify(body) } : {}) });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status, code: out.code });
+    return out;
+  }
+  async function repliesFor(tag) {
+    const k = await keysOf();
+    const out = await call("GET", `replies/${tag}`);
+    const list = [];
+    for (const r of out.replies || []) {
+      const p = unpack(r.sealed, REPLY_CONTRACT);
+      const m = p && (await openMail(k, replyScope(scopeStr, tag), p.desk));
+      if (m) list.push({ id: r.id, text: m.text, at: m.at || r.at });
+    }
+    return list;
+  }
+  return {
+    scope: scopeStr,
+    /** Publishes this account's keys as the recipient (idempotent: the same keys every time). */
+    async publish() {
+      const k = await keysOf();
+      return call("POST", "recipient", { mailbox_id: k.mailboxId, kem_pub: k.kemPubHex, owner_pub: k.ownerPubHex });
+    },
+    /** Whether the published key is this account's. */
+    async published() {
+      const k = await keysOf();
+      try { return (await call("GET", "recipient")).kem_pub === k.kemPubHex; } catch (e) { if (e.code === "no_recipient") return false; throw e; }
+    },
+    /** Every live entry, opened here; entries not sealed to this key are left out. */
+    async inbox() {
+      const k = await keysOf();
+      const out = await call("POST", "inbox", {});
+      const list = [];
+      for (const e of out.entries || []) {
+        const p = unpack(e.sealed, RECIPIENT_CONTRACT);
+        const m = p && (await openMail(k, scopeStr, p.to));
+        if (!m || !/^[0-9a-f]{2368}$/.test(m.reply_kem_pub || "")) continue;
+        const { reply_kem_pub, ...entry } = m;
+        const tag = await sha256Hex(fromHex(reply_kem_pub));
+        list.push({ content_commitment: e.content_commitment, entry, tag, reply_kem_pub, replies: await repliesFor(tag) });
+      }
+      return list;
+    },
+    /** Answers an entry: sealed to its reply key, with a copy this recipient can re-read. */
+    async reply(item, text) {
+      const k = await keysOf();
+      const msg = { text: String(text || ""), at: new Date().toISOString() };
+      if (!msg.text.trim()) throw new Error("Write an answer first.");
+      const scope = replyScope(scopeStr, item.tag);
+      const sealed = pack({ v: REPLY_CONTRACT, to: await sealMail(item.reply_kem_pub, scope, msg), desk: await sealMail(k.kemPubHex, scope, msg) });
+      return call("POST", "reply", { tag: item.tag, sealed });
+    },
+    forget() { keys = null; },
   };
 }
