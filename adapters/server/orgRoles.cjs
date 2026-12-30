@@ -45,6 +45,7 @@ const PRESETS = Object.freeze({
       set_role: ["author", "admin"],
       remove: ["author", "admin"],
       view_members: ["author", "admin", "member"],
+      list: ["author", "admin"],
     }),
   }),
   // Revenue-based financing (vau-money, shycontracts-v1). A grant carries the
@@ -63,6 +64,26 @@ const PRESETS = Object.freeze({
       set_role: ["author", "admin"],
       remove: ["author", "admin"],
       view_members: ["author", "admin", "lender", "borrower", "remittance_approver"],
+      list: ["author", "admin"],
+    }),
+  }),
+  // A report desk (informant-stream, shystore-v1): staff open the org's inbox
+  // and answer. Reporters are never members; they reach the org by its public
+  // listing or link, so nothing here names who reported.
+  desk: Object.freeze({
+    contract: "shystore-v1",
+    roles: [...BASE_ROLES, "desk"],
+    weighted: false,
+    grant: ["role"],
+    actions: Object.freeze({
+      open_inbox: ["author", "admin", "desk"],
+      reply: ["author", "admin", "desk"],
+      manage_desk_key: ["author", "admin"],
+      invite: ["author", "admin"],
+      set_role: ["author", "admin"],
+      remove: ["author", "admin"],
+      view_members: ["author", "admin", "desk"],
+      list: ["author", "admin"],
     }),
   }),
 });
@@ -71,6 +92,7 @@ const ORG_ID = /^[a-z0-9]{8,32}$/;
 const UID = /^[\w:@.|-]{1,128}$/;
 const MAX_WEIGHT = 1_000_000;
 const INVITE_TTL_S = 7 * 24 * 3600;
+const MAX_DESCRIPTION = 280;
 
 class OrgError extends Error {
   constructor(status, message, code) {
@@ -101,7 +123,7 @@ function createOrgRoles({ db, tenant, presets = PRESETS, defaultPreset, table = 
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("createOrgRoles: tenant is required");
   if (!/^[a-z_]{1,32}$/.test(table)) throw new Error("createOrgRoles: invalid table prefix");
   const fallback = defaultPreset || Object.keys(presets)[0];
-  const T = { orgs: `${table}s`, members: `${table}_members`, invites: `${table}_invites` };
+  const T = { orgs: `${table}s`, members: `${table}_members`, invites: `${table}_invites`, listings: `${table}_listings` };
 
   let ready;
   const ensure = () => (ready ||= (async () => {
@@ -116,6 +138,10 @@ function createOrgRoles({ db, tenant, presets = PRESETS, defaultPreset, table = 
       tenant TEXT NOT NULL, token_hash TEXT NOT NULL, org_id TEXT NOT NULL, role TEXT NOT NULL,
       weight INT8 NOT NULL DEFAULT 1, created_by TEXT NOT NULL, expires_at INT8 NOT NULL,
       used_by TEXT, PRIMARY KEY (tenant, token_hash))`);
+    // Public face of an org, in its own table so older org tables need no change.
+    await db.query(`CREATE TABLE IF NOT EXISTS ${T.listings} (
+      tenant TEXT NOT NULL, org_id TEXT NOT NULL, listed INT8 NOT NULL DEFAULT 0,
+      description TEXT NOT NULL DEFAULT '', updated_at INT8 NOT NULL, PRIMARY KEY (tenant, org_id))`);
   })().catch((e) => { ready = undefined; throw e; }));
 
   const presetOf = (name) => presets[name] || refuse(500, `unknown contract preset ${name}`, "unknown_preset");
@@ -168,11 +194,54 @@ function createOrgRoles({ db, tenant, presets = PRESETS, defaultPreset, table = 
     if (actor.role !== "author" && (target.role === "admin" || newRole === "admin")) refuse(403, "Only the author can make or change admins", "author_only");
   }
 
+  async function listingOf(orgId) {
+    const { rows } = await db.query(`SELECT listed, description FROM ${T.listings} WHERE tenant = $1 AND org_id = $2`, [tenant, orgId]);
+    return { listed: Number(rows[0]?.listed || 0) === 1, description: rows[0]?.description || "" };
+  }
+  async function writeListing(orgId, { listed, description } = {}) {
+    const cur = await listingOf(orgId);
+    const next = { listed: listed === undefined ? cur.listed : listed === true,
+      description: description === undefined ? cur.description : cleanName(description, MAX_DESCRIPTION) };
+    await db.query(`INSERT INTO ${T.listings} (tenant, org_id, listed, description, updated_at) VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT (tenant, org_id) DO UPDATE SET listed = excluded.listed, description = excluded.description, updated_at = excluded.updated_at`,
+      [tenant, orgId, next.listed ? 1 : 0, next.description, now()]);
+    return next;
+  }
+
   return {
     tenant,
     presets,
 
-    async createOrg(uid, { name, preset = fallback, displayName } = {}) {
+    /**
+     * The public directory: listed orgs only, by name, with no member or
+     * count of any kind. No sign-in needed.
+     */
+    async directory({ q = "", limit = 50, preset } = {}) {
+      await ensure();
+      const n = Math.min(Math.max(Number(limit) || 50, 1), 200);
+      const like = `%${cleanName(q, 80).toLowerCase().replace(/[\\%_]/g, "")}%`;
+      const { rows } = await db.query(
+        `SELECT o.org_id, o.name, o.preset, l.description FROM ${T.orgs} o JOIN ${T.listings} l ON l.tenant = o.tenant AND l.org_id = o.org_id
+         WHERE o.tenant = $1 AND l.listed = 1 AND LOWER(o.name) LIKE $2 ${preset ? "AND o.preset = $4" : ""} ORDER BY LOWER(o.name) LIMIT $3`,
+        preset ? [tenant, like, n, preset] : [tenant, like, n]);
+      return rows.map((r) => ({ org_id: r.org_id, name: r.name, preset: r.preset, description: r.description }));
+    },
+
+    /** An org's public face by its id (a report or join link), listed or not. */
+    async publicOrg(orgId) {
+      const o = await org(orgId);
+      const l = await listingOf(orgId);
+      return { org_id: o.org_id, name: o.name, preset: o.preset, description: l.description, listed: l.listed };
+    },
+
+    /** Author or admin: list or unlist the org, and set its public description. */
+    async setListing(uid, orgId, { listed, description } = {}) {
+      await authorize(uid, orgId, "list");
+      if (listed !== undefined && typeof listed !== "boolean") refuse(400, "listed is true or false", "invalid_listed");
+      return { org_id: orgId, ...(await writeListing(orgId, { listed, description })) };
+    },
+
+    async createOrg(uid, { name, preset = fallback, displayName, listed, description } = {}) {
       if (!UID.test(uid || "")) refuse(401, "Sign in first", "unauthenticated");
       presetOf(preset);
       const n = cleanName(name);
@@ -182,7 +251,8 @@ function createOrgRoles({ db, tenant, presets = PRESETS, defaultPreset, table = 
       const at = now();
       await db.query(`INSERT INTO ${T.orgs} (tenant, org_id, name, preset, created_at) VALUES ($1, $2, $3, $4, $5)`, [tenant, orgId, n, preset, at]);
       await db.query(`INSERT INTO ${T.members} (tenant, org_id, uid, role, weight, display_name, joined_at) VALUES ($1, $2, $3, 'author', 1, $4, $5)`, [tenant, orgId, uid, cleanName(displayName, 60), at]);
-      return { org_id: orgId, name: n, preset, role: "author", weight: 1 };
+      const listing = await writeListing(orgId, { listed, description });
+      return { org_id: orgId, name: n, preset, role: "author", weight: 1, ...listing };
     },
 
     /** The orgs this uid belongs to, with their role and weight. */
@@ -207,7 +277,8 @@ function createOrgRoles({ db, tenant, presets = PRESETS, defaultPreset, table = 
         members = rows.map((r) => ({ member_id: memberRef(tenant, orgId, r.uid), role: r.role, weight: Number(r.weight), display_name: r.display_name, joined_at: Number(r.joined_at), you: r.uid === uid }));
       }
       const can = Object.fromEntries(Object.entries(preset.actions).map(([a, roles]) => [a, roles.includes(m.role)]));
-      return { org_id: o.org_id, name: o.name, preset: o.preset, weighted: preset.weighted, roles: preset.roles.filter((r) => r !== "author"),
+      const listing = await listingOf(orgId);
+      return { org_id: o.org_id, name: o.name, preset: o.preset, weighted: preset.weighted, ...listing, roles: preset.roles.filter((r) => r !== "author"),
         you: { member_id: memberRef(tenant, orgId, uid), role: m.role, weight: m.weight }, can, members };
     },
 
@@ -311,6 +382,9 @@ function createOrgRoles({ db, tenant, presets = PRESETS, defaultPreset, table = 
  * Mounts the org routes on the consumer's Express app. uidOf(req) returns the
  * signed-in uid (after the consumer's own auth middleware), or null.
  *
+ *   GET    <prefix>/directory?q=&preset=     public: listed orgs (no sign-in)
+ *   GET    <prefix>/public/:orgId            public: one org's name and description (no sign-in)
+ *   PATCH  <prefix>/:orgId                   {listed?, description?} (author/admin)
  *   GET    <prefix>                          your orgs
  *   POST   <prefix>                          {name, preset?, display_name?}
  *   GET    <prefix>/:orgId                   org, your role, members (if visible), can{}
@@ -335,11 +409,16 @@ function mountOrgRoutes(app, { orgs, uidOf, prefix = "/api/orgs", middleware = [
     }
   };
   const b = (req) => req.body || {};
+  // Public routes first and without the consumer's auth middleware.
+  app.get(`${prefix}/directory`, handle((req) => orgs.directory({ q: req.query?.q, limit: req.query?.limit, preset: req.query?.preset })));
+  app.get(`${prefix}/public/:orgId`, handle((req) => orgs.publicOrg(req.params.orgId)));
   app.get(prefix, ...middleware, handle((_req, uid) => orgs.listOrgs(uid)));
-  app.post(prefix, ...middleware, handle((req, uid) => orgs.createOrg(uid, { name: b(req).name, preset: b(req).preset, displayName: b(req).display_name })));
+  app.post(prefix, ...middleware, handle((req, uid) => orgs.createOrg(uid, { name: b(req).name, preset: b(req).preset, displayName: b(req).display_name,
+    listed: b(req).listed === true, description: b(req).description })));
   app.get(`${prefix}/invites/:token`, ...middleware, handle((req) => orgs.peekInvite(req.params.token)));
   app.post(`${prefix}/invites/:token/accept`, ...middleware, handle((req, uid) => orgs.acceptInvite(uid, req.params.token, { displayName: b(req).display_name })));
   app.get(`${prefix}/:orgId`, ...middleware, handle((req, uid) => orgs.getOrg(uid, req.params.orgId)));
+  app.patch(`${prefix}/:orgId`, ...middleware, handle((req, uid) => orgs.setListing(uid, req.params.orgId, { listed: b(req).listed, description: b(req).description })));
   app.post(`${prefix}/:orgId/invites`, ...middleware, handle((req, uid) => orgs.createInvite(uid, req.params.orgId, { role: b(req).role, weight: b(req).weight })));
   app.patch(`${prefix}/:orgId/members/:memberId`, ...middleware, handle(async (req, uid) => {
     const out = { member_id: req.params.memberId };

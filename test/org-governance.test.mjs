@@ -53,6 +53,35 @@ test("orgs: author, invites with role and weight, admin limits, always an author
   await assert.rejects(orgs.getOrg("carol", o.org_id), /aren't a member/);
 });
 
+test("directory: listed orgs only, public face without members; desk preset", async () => {
+  const orgs = createOrgRoles({ db: sqlite(), tenant: "informant-stream", defaultPreset: "desk" });
+  const a = await orgs.createOrg("ann", { name: "Harbor Hospital", listed: true, description: "Patient safety desk" });
+  const b = await orgs.createOrg("ben", { name: "Hidden Works" });
+  assert.equal(a.listed, true);
+  assert.equal(b.listed, false);
+  assert.deepEqual(await orgs.directory(), [{ org_id: a.org_id, name: "Harbor Hospital", preset: "desk", description: "Patient safety desk" }]);
+  assert.equal((await orgs.directory({ q: "harb" })).length, 1);
+  assert.equal((await orgs.directory({ q: "zzz" })).length, 0);
+  assert.equal((await orgs.directory({ q: "%" })).length, 1, "LIKE wildcards in a query are dropped");
+  assert.deepEqual(await orgs.publicOrg(b.org_id), { org_id: b.org_id, name: "Hidden Works", preset: "desk", description: "", listed: false });
+  const inv = await orgs.createInvite("ann", a.org_id, { role: "desk" });
+  await orgs.acceptInvite("dee", inv.token);
+  const dee = await orgs.getOrg("dee", a.org_id);
+  assert.equal(dee.can.open_inbox, true);
+  assert.equal(dee.can.list, false);
+  assert.equal(dee.can.manage_desk_key, false);
+  await assert.rejects(orgs.setListing("dee", a.org_id, { listed: false }), /role can't list/);
+  await assert.rejects(orgs.setListing("ann", a.org_id, { listed: "yes" }), /true or false/);
+  const off = await orgs.setListing("ann", a.org_id, { listed: false });
+  assert.equal(off.listed, false);
+  assert.equal(off.description, "Patient safety desk", "an omitted description is kept");
+  assert.deepEqual(await orgs.directory(), []);
+  await assert.rejects(orgs.publicOrg("nope"), /No such organization/);
+  const bigglom = createOrgRoles({ db: sqlite(), tenant: "bigglom" });
+  const g = await bigglom.createOrg("gus", { name: "Glom Co-op" });
+  assert.equal((await bigglom.getOrg("gus", g.org_id)).can.list, true);
+});
+
 test("rbf preset: lender votes, roles only, no weights", async () => {
   const orgs = createOrgRoles({ db: sqlite(), tenant: "vau-money", defaultPreset: "rbf" });
   const o = await orgs.createOrg("ann", { name: "Fund 1" });
