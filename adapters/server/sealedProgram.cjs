@@ -32,6 +32,13 @@
 //               from a safe country; only a live ballot's terms are read.
 //   pause       pause/resume the item's poll (no timers).
 // The config adds its own acts (Vau: activation, remittances; Yard: award).
+//
+// sealed: false (a public program, Book's order book): the item is an open
+// poll, so each ballot's choice is in the clear on the chain, and the terms
+// behind it are public too (GET /api/<items>/:id/commitments), checked against
+// the ballot's on-chain choice instead of a commitment. The ballot key's
+// signature is kept with them but never published (nor the key: only its hash
+// is on the chain).
 
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
@@ -81,6 +88,8 @@ const mineMessage = (domain, tenant, pollId, timestamp) => `${domain}-mine-v1:${
  * @param {function[]} o.operator         middleware for the operator's acts
  * @param {object} [o.didit]              {apiKey, workflowId, callbackUrl} -> POST /api/identity/didit-session
  * @param {string} [o.apiBase]            the ledger API (default http://127.0.0.1:8095)
+ * @param {boolean} [o.sealed]           default true; false = a public program (see above)
+ * @param {function} [o.publicTerms]     public program: the part of the terms the book shows (default all)
  */
 function mountSealedProgram(app, o) {
   const { db, shyconfig, domain, items, table, idColumn, termsTable } = o;
@@ -90,6 +99,7 @@ function mountSealedProgram(app, o) {
   const apiBase = o.apiBase || process.env.SHYWARE_LEDGER_API || "http://127.0.0.1:8095";
   const ENCLAVE_KEY = shyconfig.identity.issuer_pubkey_hex;
   const ID = idColumn;
+  const SEALED = o.sealed !== false;
 
   const authorityKey = o.authoritySeed ? mldsa.privateKey(o.authoritySeed, `${domain}.authority.seed`) : null;
   const sealer = o.authoritySeed ? createSealer({ seed: o.authoritySeed, salt: TENANT, info: o.sealInfo || `${domain}-operator-seal-v1` }) : null;
@@ -164,14 +174,17 @@ function mountSealedProgram(app, o) {
     const c = await itemRow(req.params.id);
     if (c.status !== "open") refuse(409, `this ${items.replace(/s$/, "")} is not taking commitments`, "not_open");
     const b = req.body || {};
-    if (!mldsa.PUB_HEX.test(b.voter_pub_key || "") || !HEX32.test(b.ballot_id || "") || !HEX32.test(b.salt || "")) refuse(400, "voter_pub_key, ballot_id and salt are required", "invalid_terms");
+    if (!mldsa.PUB_HEX.test(b.voter_pub_key || "") || !HEX32.test(b.ballot_id || "") || (SEALED && !HEX32.test(b.salt || ""))) refuse(400, SEALED ? "voter_pub_key, ballot_id and salt are required" : "voter_pub_key and ballot_id are required", "invalid_terms");
     const terms = o.termsFrom(b, c.parameters);
     if (!mldsa.verify(b.voter_pub_key, termsMessage(domain, TENANT, c[ID], b.ballot_id, terms), b.signature)) refuse(403, "the terms are not signed by the ballot's key", "bad_signature");
     const owner = rules.ballotOwnerHash(b.voter_pub_key, c[ID]);
     const ballot = (await liveBallots(c[ID])).find((v) => v.ballot_id === b.ballot_id);
     if (!ballot) refuse(409, "the ballot is not on the ledger yet; try again shortly", "not_published");
     if (ballot.voter_pub_key_hash !== owner) refuse(403, "that ballot is not this key's", "not_owner");
-    if (ballot.commitment !== rules.sealedCommitment(c[ID], [o.choiceOf(terms)], b.salt)) refuse(422, "the terms do not open the ballot's commitment", "commitment_mismatch");
+    if (SEALED ? ballot.commitment !== rules.sealedCommitment(c[ID], [o.choiceOf(terms)], b.salt)
+      : !(Array.isArray(ballot.choices) && ballot.choices.length === 1 && ballot.choices[0] === o.choiceOf(terms))) {
+      refuse(422, SEALED ? "the terms do not open the ballot's commitment" : "the terms do not match the ballot's choice", "commitment_mismatch");
+    }
     await db.query(`UPSERT INTO ${termsTable} (${ID}, owner_hash, ballot_id, terms_ct, updated_at) VALUES ($1,$2,$3,$4, now())`,
       [c[ID], owner, b.ballot_id, seal({ ...terms, _proof: { voter_pub_key: b.voter_pub_key, signature: b.signature } }, termsAad(c[ID], owner))]);
     return { ok: true, [ID]: c[ID], ballot_id: b.ballot_id, choice: o.choiceOf(terms), ...(o.termsReply ? o.termsReply(terms) : {}) };
@@ -221,7 +234,16 @@ function mountSealedProgram(app, o) {
     const c = await itemRow(req.params.id);
     return { ...o.publicView(c), parameters: c.parameters, options: o.optionsOf(c.parameters) };
   }));
-  app.get(`${base}/:id/commitments`, (_req, res) => res.status(403).json({ error: "Commitments are sealed; only their count is public" }));
+  if (SEALED) {
+    app.get(`${base}/:id/commitments`, (_req, res) => res.status(403).json({ error: "Commitments are sealed; only their count is public" }));
+  } else {
+    // A public program's book: every live ballot's choice (the chain's) and its terms, without the key or its signature.
+    app.get(`${base}/:id/commitments`, reply(async (req) => {
+      const c = await itemRow(req.params.id);
+      const pub = o.publicTerms || ((t) => t);
+      return { [ID]: c[ID], commitments: (await liveTerms(c)).map(({ ballot_id, ...terms }) => ({ ballot_id, choice: o.choiceOf(terms), terms: pub(terms) })) };
+    }));
+  }
 
   // Operator: open, pause, resume.
   app.post(base, ...o.operator, reply(async (req) => {
@@ -229,7 +251,7 @@ function mountSealedProgram(app, o) {
     const item = o.itemFrom(req.body);
     const id = crypto.randomUUID();
     const parametersHash = o.parametersHash(item.parameters);
-    const opened = await polls.open({ pollId: id, sealed: true, options: o.optionsOf(item.parameters), delaySeconds: 0,
+    const opened = await polls.open({ pollId: id, sealed: SEALED, options: o.optionsOf(item.parameters), delaySeconds: 0,
       question: item.question ? item.question(parametersHash) : `${item.title} — ${domain} ${items.replace(/s$/, "")} ${parametersHash}`, displayName: item.title });
     await db.query(`INSERT INTO ${table} (${ID}, title, parameters, parameters_hash, state_ct) VALUES ($1,$2,$3,$4,$5)`,
       [id, item.title, JSON.stringify(item.parameters), parametersHash, seal(item.initialState || {}, `state:${id}`)]);
@@ -264,7 +286,7 @@ function mountSealedProgram(app, o) {
     if (!rows[0]) refuse(409, `the ${items.replace(/s$/, "")} changed; try again`, "conflict");
   }
 
-  return { tenant: TENANT, polls, ra, served, init, need, itemRow, liveBallots, liveTerms, allTerms, signedTerms, seal, unseal, signHex, state, setState,
+  return { tenant: TENANT, sealed: SEALED, polls, ra, served, init, need, itemRow, liveBallots, liveTerms, allTerms, signedTerms, seal, unseal, signHex, state, setState,
     enabled: Boolean(polls), raOn: Boolean(o.raSeed) };
 }
 
