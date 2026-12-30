@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.84",
+  "version": "0.13.85",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",
@@ -41,10 +41,6 @@
     "./adapters/ledger/cockroachStore": {
       "require": "./adapters/ledger/cockroachStore.cjs",
       "default": "./adapters/ledger/cockroachStore.cjs"
-    },
-    "./adapters/ledger/scytaleCheckpoint": {
-      "require": "./adapters/ledger/scytaleCheckpoint.cjs",
-      "default": "./adapters/ledger/scytaleCheckpoint.cjs"
     },
     "./adapters/server/diditSession": {
       "require": "./adapters/server/diditSession.cjs",
