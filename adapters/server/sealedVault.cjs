@@ -97,7 +97,7 @@ function mountSealedVault(app, o) {
 
   /** The bucket's live entry this key owns (List 1's owner_hash), or null. */
   async function liveEntryOf(devicePubHex) {
-    const res = await fetchImpl(`${apiBase}/v1/${TENANT}/store/records/${encodeURIComponent(bucket)}`);
+    const res = await fetchImpl(`${apiBase}/v1/${TENANT}/store/query/records/${encodeURIComponent(bucket)}`);
     if (res.status === 404) return null;
     if (!res.ok) refuse(502, "the ledger is not answering", "ledger_unavailable");
     const out = await res.json();

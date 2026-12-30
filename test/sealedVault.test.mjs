@@ -21,7 +21,7 @@ function harness() {
   } };
   let entries = [];
   const fetchImpl = async (url) => {
-    if (String(url).includes(`/v1/${TENANT}/store/records/${BUCKET}`)) return new Response(JSON.stringify({ records: JSON.stringify({ submissions: entries }) }), { status: 200 });
+    if (String(url).includes(`/v1/${TENANT}/store/query/records/${BUCKET}`)) return new Response(JSON.stringify({ records: JSON.stringify({ submissions: entries }) }), { status: 200 });
     return new Response('{}', { status: 404 });
   };
   const routes = {};
