@@ -57,23 +57,9 @@ const { createReconcilingAuthority, mountRecoveryRoutes, mountWireHalfRoute } = 
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const MAX_REPLIES = 200;
-const GRANT_CONTRACT = "shyware-grant-v1";
-const ITEM_CONTRACT = "shystore-item-v1";
 const HEX16 = /^[0-9a-f]{32}$/;
-/** The bytes a grant's signature covers (clients/utilities/grants.js grantMessage). */
-const grantMessage = (g) => crypto.createHash("sha256").update([GRANT_CONTRACT, g.grant_id, g.scope, g.item_id, g.grantee, g.purpose, String(g.issued_at),
-  crypto.createHash("sha256").update(g.wrap).digest("hex")].join("\0")).digest();
-const revokeMessage = (scope, grantId, ts) => crypto.createHash("sha256").update(`shyware-grant-revoke-v1\0${scope}\0${grantId}\0${ts}`).digest();
-const accessMessage = (scope, address, ts) => crypto.createHash("sha256").update(`shyware-grant-access-v1\0${scope}\0${address}\0${ts}`).digest();
-const answerMessage = (scope, itemId, sealed, ts) => crypto.createHash("sha256").update(
-  `shyware-grant-answer-v1\0${scope}\0${itemId}\0${crypto.createHash("sha256").update(sealed).digest("hex")}\0${ts}`).digest();
-/** A sealed item's outer fields, or null. */
-function itemOf(sealed) {
-  try {
-    const o = JSON.parse(Buffer.from(sealed, "base64").toString("utf8"));
-    return o?.v === ITEM_CONTRACT && HEX32.test(o.item_id || "") && mldsa.PUB_HEX.test(o.signer || "") ? o : null;
-  } catch { return null; }
-}
+// The grant checks are shared with every grant-keeping server (grants.cjs).
+const { grantMessage, revokeMessage, accessMessage, answerMessage, itemOf, checkGrant } = require("./grants.cjs");
 const FRESH_S = 300;
 const IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
 const sha256 = (v) => crypto.createHash("sha256").update(v).digest("hex");
@@ -288,12 +274,9 @@ function mountSealedVault(app, o) {
     // The owner grants its item to the recipient: signed by the item's own signer key.
     app.post(`${base}/grants`, reply(async (req) => {
       need();
-      const { grant: g, content_commitment: cc } = req.body || {};
-      if (!g || g.v !== GRANT_CONTRACT || !HEX16.test(g.grant_id || "") || g.scope !== SCOPE || !HEX32.test(g.item_id || "") || !HEX32.test(g.grantee || "")
-        || typeof g.purpose !== "string" || g.purpose.length > 80 || !Number.isSafeInteger(g.issued_at) || typeof g.wrap !== "string" || g.wrap.length > 8192
-        || !mldsa.PUB_HEX.test(g.signer || "") || typeof g.sig !== "string" || !HEX32.test(cc || "")) refuse(400, "a grant is required", "invalid_grant");
-      if (!fresh(g.issued_at)) refuse(400, "issued_at must be within 5 minutes", "stale");
-      if (!mldsa.verify(g.signer, grantMessage(g), g.sig)) refuse(403, "the grant is not signed by its signer", "bad_signature");
+      const { grant, content_commitment: cc } = req.body || {};
+      if (!HEX32.test(cc || "")) refuse(400, "a grant is required", "invalid_grant");
+      const g = checkGrant(grant, SCOPE);
       if ((await recipientAddress()).address !== g.grantee) refuse(403, "this store grants only to its recipient", "grantee_refused");
       if (!(await liveCommitments()).includes(cc)) refuse(404, "no live entry names that item", "no_entry");
       const { rows } = await db.query(`SELECT sealed FROM ${table} WHERE commitment = $1`, [cc]);

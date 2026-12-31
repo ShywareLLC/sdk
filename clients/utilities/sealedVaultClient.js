@@ -32,8 +32,7 @@ import { buildEnvelope, createDeviceKey, createTwoListClient, recoverAndReplace 
 import { enrollWithAccount } from "./enrollment.js";
 import { canonical } from "./ballotRules.js";
 import { sha256, sha256Hex, toBase64, fromBase64, fromHex, concat } from "./encoding.js";
-import { enclaveFetch } from "./enclaveTransport.js";
-import { fetchKeyHalves, keyFromHalves, storeSealScope, STORE_SEAL_LABEL } from "./splitKey.js";
+import { splitKeyFor, storeSealScope } from "./splitKey.js";
 import { mailKeysFromSeed } from "./mailClient.js";
 import { keyFromSeed } from "./mldsa.js";
 import { accessMessage, addressOf, answerMessage, itemOf, makeGrant, newItem, openAnswer, openGrant, openItem, openOwnItem, sealAnswer, sealItem } from "./grants.js";
@@ -303,15 +302,7 @@ async function answersOf({ fetchImpl, root, items, scope, itemId, itemKeyHex }) 
 
 /** An account's split seal key for a bucket (enclave half + RA half, after sign-in). */
 async function accountSealKey({ ledger, tenant, sealScope, idToken, gateBase, ohttpConfigs, root, fetchImpl }) {
-  const halves = await fetchKeyHalves({ ledger, tenant, scope: sealScope, proof: { id_token: await idToken() },
-    enclave: (path, body) => enclaveFetch(gateBase, path, body, { configs: ohttpConfigs, fetchImpl }),
-    raHalf: async (ticket) => {
-      const res = await fetchImpl(`${root}/ledger/wire-half`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket }) });
-      const out = await res.json().catch(() => ({}));
-      if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status, code: out.code });
-      return out;
-    } });
-  return keyFromHalves(STORE_SEAL_LABEL, halves.enclaveHalfHex, halves.raHalfHex);
+  return splitKeyFor({ gateBase, ohttpConfigs, raHalfUrl: `${root}/ledger/wire-half`, ledger, tenant, scope: sealScope, proof: { id_token: await idToken() }, fetchImpl });
 }
 
 /**

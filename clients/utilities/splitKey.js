@@ -16,6 +16,7 @@
 // (a person's wire key, notesClient) and "<tenant>/store/<bucket>/seal" (a
 // store's default sealer, sealedVaultClient).
 import { toHex, fromHex, fromBase64, concat, sha256, sha256Hex } from "./encoding.js";
+import { enclaveFetch } from "./enclaveTransport.js";
 
 const encoder = new TextEncoder();
 const HEX32 = /^[0-9a-f]{64}$/;
@@ -73,3 +74,22 @@ export async function fetchKeyHalves({ enclave, raHalf, ledger, tenant, scope, p
 
 /** The store sealer's label: the vault key is sha256(this || enclave half || RA half). */
 export const STORE_SEAL_LABEL = "shyware-store-seal-key-v1\0";
+
+/**
+ * A person's split key for a scope, end to end: the enclave's half over
+ * Oblivious HTTP, the RA's half from raHalfUrl (the consumer server's
+ * <...>/wire-half), combined under label. proof: {id_token} on sign-in
+ * tenants, a Didit device proof MAC'd for the scope (enrollment.deviceProof)
+ * on Didit ones. Nothing is stored.
+ */
+export async function splitKeyFor({ gateBase, ohttpConfigs, raHalfUrl, ledger, tenant, scope, proof, label = STORE_SEAL_LABEL, fetchImpl = globalThis.fetch }) {
+  const halves = await fetchKeyHalves({ ledger, tenant, scope, proof,
+    enclave: (path, body) => enclaveFetch(gateBase, path, body, { configs: ohttpConfigs, fetchImpl }),
+    raHalf: async (ticket) => {
+      const res = await fetchImpl(raHalfUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket }) });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status, code: out.code });
+      return out;
+    } });
+  return keyFromHalves(label, halves.enclaveHalfHex, halves.raHalfHex);
+}

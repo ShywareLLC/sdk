@@ -111,3 +111,89 @@ export const answerMessage = async (scope, itemId, sealed, timestamp) =>
 /** An answer to an item, sealed under the item's key (readable by the owner and every live grantee). */
 export const sealAnswer = (itemKeyHex, scope, itemId, message) => sealVault(itemKeyHex, answerScope(scope, itemId), message);
 export const openAnswer = (itemKeyHex, scope, itemId, sealed) => openVault(itemKeyHex, answerScope(scope, itemId), sealed);
+
+/** What a directory key's owner key signs to publish it in a grant store (adapters/server/grants.cjs). */
+export const directoryMessage = (scope, kemPubHex, ownerPubHex, timestamp) => sha256(`shyware-grant-directory-v1\0${scope}\0${kemPubHex}\0${ownerPubHex}\0${timestamp}`);
+
+/**
+ * A grant store's client (adapters/server/grants.cjs mountGrantStore), for an
+ * item that isn't a ledger entry: one item per account, granted to addresses
+ * in the store's key directory.
+ *   const store = createGrantStore({ base: "/api/solicitations", scope, headers })
+ *   owner:   await store.publish(ownerKeyHex, entry)          -> seals (or re-seals) the item, same item id
+ *            await store.grantTo(ownerKeyHex, grantee, purpose) -> grantee from store.grantees()
+ *            await store.grantAll(ownerKeyHex, purpose)       -> every listed grantee without a live grant
+ *            await store.revoke(ownerKeyHex, grantId) / store.erase()
+ *   grantee: await store.register(keys)                       -> keys = recipientKeys(K) (its own split key)
+ *            await store.access(keys)                         -> [{grant, entry}] opened here, plus held
+ * ownerKeyHex and K come from the account's split key: nothing is stored.
+ */
+export function createGrantStore({ base, scope, headers = async () => ({}), fetchImpl = globalThis.fetch } = {}) {
+  if (typeof base !== "string" || !scope) throw new Error("createGrantStore: base and scope are required");
+  const call = async (method, path, body) => {
+    const res = await fetchImpl(`${base}${path}`, { method, headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(await headers()) },
+      ...(body ? { body: JSON.stringify(body) } : {}) });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status, code: out.code });
+    return out;
+  };
+  const now = () => Math.floor(Date.now() / 1000);
+  let mine = null;
+  async function ownItem(ownerKeyHex) {
+    const { item } = await call("GET", "/item");
+    if (!item?.sealed) return null;
+    try { return await openOwnItem(ownerKeyHex, scope, item.sealed); } catch { return null; }
+  }
+  const api = {
+    scope,
+    /** The account's own item, opened: {itemId, itemKeyHex, entry} or null. */
+    async item(ownerKeyHex) { return (mine = await ownItem(ownerKeyHex)); },
+    /** Seals entry as the account's item, keeping the item (and so its grants) when it opens. */
+    async publish(ownerKeyHex, entry) {
+      const was = mine || (await ownItem(ownerKeyHex));
+      const it = was ? { itemId: was.itemId, itemKeyHex: was.itemKeyHex } : newItem();
+      await call("PUT", "/item", { sealed: await sealItem(ownerKeyHex, scope, it, entry) });
+      mine = { ...it, entry };
+      return mine;
+    },
+    /** The addresses this account may grant to: [{address, kem_pub, label}]. */
+    async grantees() { return (await call("GET", "/keys")).grantees || []; },
+    async grantTo(ownerKeyHex, grantee, purpose) {
+      const it = mine || (await ownItem(ownerKeyHex));
+      if (!it) throw Object.assign(new Error("Publish the item first"), { code: "no_item" });
+      return call("POST", "/grants", { grant: await makeGrant(ownerKeyHex, scope, it, grantee.kem_pub, purpose) });
+    },
+    /** Grants the item to every listed grantee (the server answers `already` for a live one). */
+    async grantAll(ownerKeyHex, purpose) {
+      const out = [];
+      for (const g of await api.grantees()) out.push({ address: g.address, label: g.label, ...(await api.grantTo(ownerKeyHex, g, purpose)) });
+      return out;
+    },
+    async grants() { return (await call("GET", "/grants")).grants || []; },
+    async revoke(ownerKeyHex, grantId) {
+      const ts = now();
+      const signer = await grantSigner(ownerKeyHex);
+      return call("POST", "/grants/revoke", { grant_id: grantId, timestamp: ts, signature: toBase64(await signer.sign(await revokeMessage(scope, grantId, ts))) });
+    },
+    /** Revokes every live grant, then drops the item. */
+    async erase() { mine = null; return call("DELETE", "/item"); },
+    /** Publishes the grantee's directory key here (signed by its directory owner key). */
+    async register(keys) {
+      const ts = now();
+      return call("POST", "/keys", { kem_pub: keys.kemPubHex, owner_pub: keys.ownerPubHex, timestamp: ts,
+        signature: toBase64(await keys.owner.sign(await directoryMessage(scope, keys.kemPubHex, keys.ownerPubHex, ts))) });
+    },
+    /** What was granted to this account and released, opened here: {items: [{grant, entry}], held}. */
+    async access(keys) {
+      const ts = now();
+      const out = await call("POST", "/access", { address: keys.address, timestamp: ts, signature: toBase64(await keys.owner.sign(await accessMessage(scope, keys.address, ts))) });
+      const items = [];
+      for (const { grant, sealed } of out.items || []) {
+        if (itemOf(sealed)?.item_id !== grant.item_id) continue;
+        try { items.push({ grant, entry: await openItem(await openGrant(keys, grant), scope, sealed) }); } catch { /* not openable with these keys */ }
+      }
+      return { items, held: out.held || 0 };
+    },
+  };
+  return api;
+}
