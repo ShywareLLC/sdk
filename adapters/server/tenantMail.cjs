@@ -43,7 +43,7 @@
 // mail as received. It holds no private key and cannot open sealed mail.
 
 const crypto = require("node:crypto");
-const { createReconcilingAuthority } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountLinkageRoutes } = require("./reconcilingAuthority.cjs");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
@@ -173,6 +173,7 @@ function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, qu
   return {
     tenant,
     domain,
+    linkage: reconciler,
     isMailboxId: (id) => MAILBOX.test(id || ""),
     isLocal,
     outboundEnabled: Boolean(relay),
@@ -374,6 +375,7 @@ function mountMailRoutes(app, { mail, uidOf, emailOf = null, middleware = [], au
   // The ledger tier's routes carry no sign-in: an envelope proves itself by its enrollment.
   if (mail.premium) mountTwoListRoutes(app, { tenant: mail.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
     scopes: (id) => mail.isMailboxId(id), onQueued: (q) => mail.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
+  if (mail.premium && mail.linkage) mountLinkageRoutes(app, { ra: mail.linkage, prefix: `${prefix}/ledger` });
 }
 
 module.exports = { createTenantMail, mountMailRoutes, TenantMailError, addressHash, rekeyMessage };

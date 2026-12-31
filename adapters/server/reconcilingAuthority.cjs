@@ -39,7 +39,7 @@
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantAuthority } = require("./tenantAuthority.cjs");
-const { createLinkageJournal, auditCheckpoint, archiveKeyFromSeed, restore } = require("./linkageJournal.cjs");
+const { createLinkageJournal, auditCheckpoint, archiveKeyFromSeed, restore, s3Archive } = require("./linkageJournal.cjs");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const TABLE = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -103,6 +103,12 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
       tenant TEXT NOT NULL, core TEXT NOT NULL, scoping_id TEXT NOT NULL, identity_hash TEXT NOT NULL, submission_id TEXT NOT NULL,
       queued_at INT8 NOT NULL, PRIMARY KEY (tenant, core, scoping_id, identity_hash, submission_id))`).then(adopt).catch((e) => { ready = undefined; throw e; }));
   const seedHex = archiveSeedHex ?? (typeof reconcileKey === "string" && /^[0-9a-f]{64}$/i.test(reconcileKey.trim()) ? reconcileKey.trim() : null);
+  // The deployment's archive, when the host names one (RA_LINKAGE_ARCHIVE_BUCKET):
+  // every RA with a seed on that host archives to it and starts the uploader.
+  // An RA without a seed (linkage only) can't seal rows, so it keeps its journal
+  // and checkpoint but has no archive.
+  const envBucket = archive === undefined && seedHex && ra ? process.env.RA_LINKAGE_ARCHIVE_BUCKET : undefined;
+  if (envBucket) archive = s3Archive({ bucket: envBucket, region: process.env.RA_LINKAGE_ARCHIVE_REGION || "us-east-1" });
   if (archive && (!seedHex || !ra)) throw new Error("createReconcilingAuthority: an archive needs the RA's seed (reconcileKey as seed hex, or archiveSeedHex) and enclavePubKeyHex");
   const archiveKey = archive ? archiveKeyFromSeed(seedHex) : undefined;
   archiveKey?.catch(() => {});
@@ -174,7 +180,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
       catch (e) { console.error(`reconciling authority archive: ${e.message}`); }
       if (!stopped) timer = setTimeout(tick, interval).unref?.() ?? timer;
     };
-    let timer = setTimeout(tick, 0);
+    let timer = setTimeout(tick, 0); timer.unref?.();
     return () => { stopped = true; clearTimeout(timer); };
   }
 
@@ -297,7 +303,9 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     return { kem_ct: Buffer.from(cipherText).toString("base64"), iv: iv.toString("base64"), ct: ct.toString("base64") };
   }
 
-  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
+  if (envBucket) startArchive();
+
+  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, archived: !!archive, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
 }
 
 /**

@@ -24,7 +24,7 @@
 // The ledger holds sealed payloads and one unlinkable identity hash each.
 
 const crypto = require("node:crypto");
-const { createReconcilingAuthority } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountLinkageRoutes } = require("./reconcilingAuthority.cjs");
 const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
 
@@ -79,6 +79,7 @@ function createTenantChat({ tenant, chainId, authorityKey, sealerSecret, query, 
 
   return {
     tenant,
+    linkage: reconciler,
     isConversationId: (id) => CONVERSATION.test(id || ""),
     /** The conversation's 32-byte AES-256-GCM key (base64), for members only (see keyForMember). */
     keyFor(id) {
@@ -175,6 +176,7 @@ function mountMessengerRoutes(app, { chat, uidOf, middleware = [], authorityPubK
   // The ledger routes carry no sign-in: see the header.
   mountTwoListRoutes(app, { tenant: chat.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
     scopes: (id) => chat.isConversationId(id), onQueued: (q) => chat.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
+  if (chat.linkage) mountLinkageRoutes(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
 }
 
 module.exports = { createTenantChat, mountMessengerRoutes, TenantChatError };

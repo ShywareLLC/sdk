@@ -123,3 +123,16 @@ test("locked archive drill: the operator wipes the RA's tables; the archive rebu
   assert.throws(() => other.open("keybox/store", "vault", ids("a"), sealedEvent.sealed));
   if (process.env.RA_ARCHIVE_DUMP) require("node:fs").writeFileSync(process.env.RA_ARCHIVE_DUMP, JSON.stringify({ seed, objs: Object.fromEntries([...archive.objs].map(([k, v]) => [k, String(v)])) }));
 });
+
+test("a host's archive bucket reaches only an RA that has a seed to seal with", () => {
+  const prev = process.env.RA_LINKAGE_ARCHIVE_BUCKET;
+  process.env.RA_LINKAGE_ARCHIVE_BUCKET = "never-contacted";
+  try {
+    const keyless = createReconcilingAuthority({ db: sqlite(), tenant: "scytale", core: "chat" });
+    assert.equal(keyless.archived, false);
+    const given = createReconcilingAuthority({ db: sqlite(), tenant: "scytale", core: "chat", archive: null });
+    assert.equal(given.archived, false, "an explicit archive option wins over the host's bucket");
+  } finally {
+    if (prev === undefined) delete process.env.RA_LINKAGE_ARCHIVE_BUCKET; else process.env.RA_LINKAGE_ARCHIVE_BUCKET = prev;
+  }
+});

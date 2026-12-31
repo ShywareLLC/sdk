@@ -29,7 +29,7 @@ const { enrollmentDigest } = require("./twoListRoutes.cjs");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantPolls, openScopeMessage, TenantPollError } = require("./tenantPolls.cjs");
 const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
-const { createReconcilingAuthority, recoveryTargetMessage } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountLinkageRoutes, recoveryTargetMessage } = require("./reconcilingAuthority.cjs");
 
 const GRANT_CONTRACT = "shyware-grant-v1";
 const GRANT_TTL_S = 10 * 60;
@@ -214,13 +214,14 @@ function createTenantGovernance({ db, tenant, chainId, orgs, authorityKey, recon
 
   // The RA's linkage, target and co-sign: the shared reconciling authority
   // (reconcilingAuthority.cjs), core "voting", for this tenant's proposals.
-  const reconciler = createReconcilingAuthority({ db, tenant, core: "voting", reconcileKey: ra, enclavePubKeyHex, apiBase, fetchImpl, now,
+  const seedHex = typeof reconcileKey === "string" && /^[0-9a-f]{64}$/i.test(reconcileKey.trim()) ? reconcileKey.trim() : undefined;
+  const reconciler = createReconcilingAuthority({ db, tenant, core: "voting", reconcileKey: ra, archiveSeedHex: seedHex, enclavePubKeyHex, apiBase, fetchImpl, now,
     scopeOk: async (pollId) => !!(await proposalOrg(pollId)) });
   const onQueued = (q) => reconciler.onQueued(q);
   const recoveryTarget = (body) => reconciler.recoveryTarget(body);
   const cosign = (body) => reconciler.cosign(body);
 
-  return { openProposal, closeProposal, reopenProposal, deleteProposal, listProposals, records, grant, onQueued, recoveryTarget, cosign, isProposal: async (id) => !!(await proposalOrg(id)),
+  return { openProposal, closeProposal, reopenProposal, deleteProposal, listProposals, records, grant, onQueued, recoveryTarget, cosign, linkage: reconciler, isProposal: async (id) => !!(await proposalOrg(id)),
     authorityPubKeyHex: pubHex(authority), reconcilePubKeyHex: ra ? pubHex(ra) : null };
 }
 
@@ -258,6 +259,7 @@ function mountGovernanceRoutes(app, { gov, uidOf, prefix = "/api/orgs", ledgerPr
   app.post(`${prefix}/:orgId/proposals/:pollId/grant`, ...middleware, handle((req, uid) => gov.grant(uid, req.params.orgId, req.params.pollId, { holderRef: b(req).holder_ref })));
   app.post(`${ledgerPrefix}/recovery/target`, ...middleware, handle((req) => gov.recoveryTarget(b(req))));
   app.post(`${ledgerPrefix}/recovery/cosign`, ...middleware, handle((req) => gov.cosign(b(req))));
+  if (gov.linkage) mountLinkageRoutes(app, { ra: gov.linkage, prefix: ledgerPrefix });
 }
 
 module.exports = { GRANT_CONTRACT, canonical, grantDigest, openScopeMessage, recoveryTargetMessage, ballotOwnerHash, tallyOf, GovernanceError, createTenantGovernance, mountGovernanceRoutes };

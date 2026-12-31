@@ -53,7 +53,7 @@
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
-const { createReconcilingAuthority, mountRecoveryRoutes, mountWireHalfRoute } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountRecoveryRoutes, mountLinkageRoutes, mountWireHalfRoute } = require("./reconcilingAuthority.cjs");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const MAX_REPLIES = 200;
@@ -128,6 +128,7 @@ function mountSealedVault(app, o) {
     reconcileKey: o.raSeed || undefined, scopeOk: (id) => id === bucket });
   mountTwoListRoutes(app, { tenant: TENANT, core: "store", scopes: [bucket], authorityPubKeyHex: ENCLAVE_KEY, apiBase, onQueued: ra.onQueued, fetchImpl });
   if (ra.reconcilePubKeyHex) mountRecoveryRoutes(app, { ra, prefix: "/api/ledger", tenant: TENANT, apiBase });
+  else mountLinkageRoutes(app, { ra, prefix: "/api/ledger" });
   // The RA's half of each account's seal key (scope "<tenant>/store/<bucket>/seal").
   mountWireHalfRoute(app, { ra, prefix: "/api/ledger" });
 
