@@ -200,3 +200,74 @@ test('a config names one grantee (?for=), vouches for the item signer, and gates
   await alice.revoke(owner, g.grant_id);
   assert.equal(await store.liveGrant('alice', 'bob'), null);
 });
+
+// A store with one item per kind (Keybox's health records: one per FHIR resource type).
+function kindsDb() {
+  const keys = new Map(), items = new Map(), grantRows = new Map(), reads = [];
+  const t = () => new Date().toISOString();
+  const byItem = (id) => [...items.values()].find((i) => i.item_id === id);
+  const q = async (sql, a = []) => {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    let m;
+    if ((m = s.match(/^SELECT uid, address, kem_pub, owner_pub FROM \w+_keys WHERE (\w+) = \$1/))) return { rows: [...keys.values()].filter((k) => k[m[1]] === a[0]) };
+    if (/^INSERT INTO \w+_keys/.test(s)) { keys.set(a[0], { uid: a[0], address: a[1], kem_pub: a[2], owner_pub: a[3] }); return { rows: [] }; }
+    if (/^SELECT owner_uid, kind, item_id, signer, sealed, vouch, updated_at FROM \w+_items WHERE owner_uid = \$1 AND kind = \$2/.test(s)) return { rows: [items.get(`${a[0]}\0${a[1]}`)].filter(Boolean) };
+    if (/^SELECT owner_uid, kind, item_id, signer, sealed, vouch, updated_at FROM \w+_items WHERE item_id = \$1 AND owner_uid = \$2/.test(s)) return { rows: [byItem(a[0])].filter((i) => i && i.owner_uid === a[1]) };
+    if (/^SELECT kind, item_id, updated_at FROM \w+_items WHERE owner_uid = \$1/.test(s)) return { rows: [...items.values()].filter((i) => i.owner_uid === a[0]) };
+    if (/^SELECT owner_uid FROM \w+_items WHERE item_id = \$1/.test(s)) return { rows: [byItem(a[0])].filter(Boolean) };
+    if (/^INSERT INTO \w+_items \(owner_uid, kind/.test(s)) { items.set(`${a[0]}\0${a[1]}`, { owner_uid: a[0], kind: a[1], item_id: a[2], signer: a[3], sealed: a[4], vouch: a[5], updated_at: t() }); return { rows: [] }; }
+    if (/^DELETE FROM \w+_reads WHERE grant_id IN/.test(s)) return { rows: [] };
+    if (/^DELETE FROM \w+_grants WHERE item_id = \$1/.test(s)) { for (const [k, g] of grantRows) if (g.item_id === a[0]) grantRows.delete(k); return { rows: [] }; }
+    if (/^DELETE FROM \w+_items WHERE owner_uid = \$1 AND kind = \$2/.test(s)) { items.delete(`${a[0]}\0${a[1]}`); return { rows: [] }; }
+    if (/^SELECT grant_id FROM \w+_grants WHERE item_id = \$1 AND grantee = \$2/.test(s)) return { rows: [...grantRows.values()].filter((g) => g.item_id === a[0] && g.grantee === a[1] && !g.revoked_at) };
+    if (/^INSERT INTO \w+_grants/.test(s)) { grantRows.set(a[0], { grant_id: a[0], item_id: a[1], owner_uid: a[2], grantee: a[3], grantee_uid: a[4], purpose: a[5], grant_json: a[6], created_at: t() }); return { rows: [] }; }
+    if (/^SELECT g.grant_id, g.grantee, g.grantee_uid, g.purpose, g.created_at, .* AS kind/.test(s)) {
+      return { rows: [...grantRows.values()].filter((g) => g.owner_uid === a[0] && !g.revoked_at).map((g) => ({ ...g, reads: 0, kind: byItem(g.item_id)?.kind })) };
+    }
+    if (/^SELECT g.grant_id, g.owner_uid, g.grant_json, i.sealed, i.item_id, i.kind/.test(s)) {
+      return { rows: [...grantRows.values()].filter((g) => g.grantee === a[0] && !g.revoked_at).map((g) => { const i = byItem(g.item_id); return i ? { ...g, sealed: i.sealed, kind: i.kind } : null; }).filter(Boolean) };
+    }
+    if (/^INSERT INTO \w+_reads/.test(s)) { reads.push(a[1]); return { rows: [] }; }
+    throw new Error('unexpected query: ' + s.slice(0, 120));
+  };
+  return { query: q, items, reads };
+}
+
+test('a store with kinds: one sealed item per kind, granted per kind, opened with its kind', async () => {
+  const routes = new Map();
+  const app = {};
+  for (const m of ['get', 'post', 'put', 'delete']) app[m] = (path, h) => routes.set(`${m.toUpperCase()} ${path}`, h);
+  const db = kindsDb();
+  assert.throws(() => mountGrantStore(app, { db, table: 'phi', scope: 'keybox/phi', base: '/api/phi', uidOf: async (r) => r.uid, kinds: ['bad kind!'] }));
+  mountGrantStore(app, { db, table: 'phi', scope: 'keybox/phi', base: '/api/phi', uidOf: async (r) => r.uid, kinds: ['Observation', 'Condition'],
+    granteesFor: async () => [{ uid: 'clinic', label: 'Clinic' }] });
+  const fetchAs = (uid) => async (url, init = {}) => {
+    const [path, qs = ''] = url.split('?');
+    const h = routes.get(`${init.method || 'GET'} ${path}`);
+    let status = 200, body;
+    await h({ uid, query: Object.fromEntries(new URLSearchParams(qs)), body: init.body ? JSON.parse(init.body) : {} }, { set() {}, status(c) { status = c; return this; }, json(v) { body = v; } });
+    return { ok: status < 400, status, json: async () => body };
+  };
+  const as = (uid) => grants.createGrantStore({ base: '/api/phi', scope: 'keybox/phi', fetchImpl: fetchAs(uid), kinds: true });
+  const clinicKeys = await recipientKeys('0c'.repeat(32));
+  await as('clinic').register(clinicKeys);
+  const owner = '05'.repeat(32);
+  const pat = as('patient');
+  await assert.rejects(pat.publish(owner, { x: 1 }, { kind: 'Procedure' }), { code: 'invalid_kind' });
+  await pat.publish(owner, { resourceType: 'Bundle', of: 'Observation', n: 1 }, { kind: 'Observation' });
+  await pat.publish(owner, { resourceType: 'Bundle', of: 'Condition', n: 2 }, { kind: 'Condition' });
+  assert.deepEqual((await pat.items()).map((i) => i.kind).sort(), ['Condition', 'Observation']);
+  assert.equal((await as('patient').item(owner, { kind: 'Condition' })).entry.n, 2);
+  const [clinic] = await pat.grantees();
+  // Granting one kind shares only that kind.
+  await pat.grantTo(owner, clinic, 'care', { kind: 'Observation' });
+  assert.deepEqual((await pat.grants()).map((g) => g.kind), ['Observation']);
+  const got = await as('clinic').access(clinicKeys);
+  assert.deepEqual(got.items.map((i) => [i.kind, i.entry.of]), [['Observation', 'Observation']]);
+  // Re-sealing a kind keeps its grant; erasing it ends the grant and leaves the other kind.
+  await pat.publish(owner, { resourceType: 'Bundle', of: 'Observation', n: 3 }, { kind: 'Observation' });
+  assert.equal((await as('clinic').access(clinicKeys)).items[0].entry.n, 3);
+  await pat.erase({ kind: 'Observation' });
+  assert.equal((await as('clinic').access(clinicKeys)).items.length, 0);
+  assert.deepEqual((await pat.items()).map((i) => i.kind), ['Condition']);
+});

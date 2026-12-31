@@ -72,13 +72,20 @@ function checkGrant(g, scope, now) {
     wrap: g.wrap, signer: g.signer, sig: g.sig };
 }
 
-/** The store's tables (idempotent statements). */
-function grantStoreSchema(table) {
+/**
+ * The store's tables (idempotent statements). kinds: a store whose accounts hold one item per
+ * kind (Keybox's health records, one per FHIR resource type) keys items by (owner, kind).
+ */
+function grantStoreSchema(table, { kinds = false } = {}) {
   if (!IDENT.test(table || "")) throw new Error("grantStoreSchema: invalid table");
   return [
     `CREATE TABLE IF NOT EXISTS ${table}_keys (
       uid TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE, kem_pub TEXT NOT NULL, owner_pub TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
-    `CREATE TABLE IF NOT EXISTS ${table}_items (
+    kinds
+      ? `CREATE TABLE IF NOT EXISTS ${table}_items (
+      owner_uid TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL UNIQUE, signer TEXT NOT NULL, sealed TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (owner_uid, kind))`
+      : `CREATE TABLE IF NOT EXISTS ${table}_items (
       owner_uid TEXT PRIMARY KEY, item_id TEXT NOT NULL UNIQUE, signer TEXT NOT NULL, sealed TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
     `CREATE TABLE IF NOT EXISTS ${table}_grants (
       grant_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, owner_uid TEXT NOT NULL, grantee TEXT NOT NULL, grantee_uid TEXT NOT NULL, purpose TEXT NOT NULL,
@@ -128,11 +135,12 @@ const parse = (v) => (typeof v === "string" ? JSON.parse(v) : v);
  *                                  signer is the account's (e.g. the IDV enclave's statement); required on
  *                                  PUT <base>/item {sealed, vouch} and re-checked by liveGrant
  * @param {(o: {grant, ownerUid, granteeUid}) => Promise<boolean>} [o.released] whether a live grant is readable now (default yes)
+ * @param {string[]} [o.kinds]     one item per account per kind (?kind= / body.kind on the item routes); default one item
  * @param {number} [o.maxSealed]     an item's size cap (default 64 KiB)
  * @param {() => number} [o.now]     seconds
  */
 function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = async () => true, granteesFor = async () => [],
-  mayGrantTo = null, vouchSigner = null, released = async () => true, maxSealed = 65536, now = () => Math.floor(Date.now() / 1000) } = {}) {
+  mayGrantTo = null, vouchSigner = null, released = async () => true, kinds = null, maxSealed = 65536, now = () => Math.floor(Date.now() / 1000) } = {}) {
   if (typeof db?.query !== "function" || !IDENT.test(table || "") || typeof scope !== "string" || !scope || typeof base !== "string" || typeof uidOf !== "function") {
     throw new Error("mountGrantStore: db, table, scope, base and uidOf are required");
   }
@@ -142,7 +150,18 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
     return String(uid);
   };
   const keyRow = async (where, v) => (await db.query(`SELECT uid, address, kem_pub, owner_pub FROM ${table}_keys WHERE ${where} = $1`, [v])).rows[0] || null;
-  const itemRow = async (uid) => (await db.query(`SELECT owner_uid, item_id, signer, sealed, vouch, updated_at FROM ${table}_items WHERE owner_uid = $1`, [uid])).rows[0] || null;
+  if (kinds !== null && (!Array.isArray(kinds) || !kinds.length || kinds.some((k) => !/^[A-Za-z0-9_.-]{1,64}$/.test(k)))) throw new Error("mountGrantStore: kinds must be names");
+  // The item a request is about: the account's only one, or (kinds) the one of ?kind= / body.kind.
+  const kindOf = (req) => {
+    if (!kinds) return null;
+    const k = String(req.query?.kind ?? req.body?.kind ?? "");
+    if (!kinds.includes(k)) refuse(400, `kind is one of ${kinds.join(", ")}`, "invalid_kind");
+    return k;
+  };
+  const ITEM_COLS = `owner_uid, ${kinds ? "kind, " : ""}item_id, signer, sealed, vouch, updated_at`;
+  const itemRow = async (uid, kind = null) => (await db.query(`SELECT ${ITEM_COLS} FROM ${table}_items WHERE owner_uid = $1${kinds ? " AND kind = $2" : ""}`,
+    kinds ? [uid, kind] : [uid])).rows[0] || null;
+  const itemById = async (uid, itemId) => (await db.query(`SELECT ${ITEM_COLS} FROM ${table}_items WHERE item_id = $1 AND owner_uid = $2`, [itemId, uid])).rows[0] || null;
   const allowed = async (ownerUid, granteeUid) => (mayGrantTo ? Boolean(await mayGrantTo(ownerUid, granteeUid))
     : (await granteesFor(ownerUid)).some((x) => String(x?.uid) === granteeUid));
   const vouched = async (uid, signer, vouch) => !vouchSigner || (typeof vouch === "string" && vouch.length <= 16384 && Boolean(await vouchSigner({ uid, signer, vouch })));
@@ -178,8 +197,16 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
   }));
 
   app.get(`${base}/item`, reply(async (req) => {
-    const r = await itemRow(await caller(req));
-    return { item: r ? { item_id: r.item_id, sealed: r.sealed, updated_at: r.updated_at } : null };
+    const uid = await caller(req);
+    const r = await itemRow(uid, kindOf(req));
+    return { item: r ? { item_id: r.item_id, ...(kinds ? { kind: r.kind } : {}), sealed: r.sealed, updated_at: r.updated_at } : null };
+  }));
+
+  /** kinds: which kinds the caller holds an item of (no content). */
+  if (kinds) app.get(`${base}/items`, reply(async (req) => {
+    const uid = await caller(req);
+    const { rows } = await db.query(`SELECT kind, item_id, updated_at FROM ${table}_items WHERE owner_uid = $1 ORDER BY kind`, [uid]);
+    return { items: rows.map((r) => ({ kind: r.kind, item_id: r.item_id, updated_at: r.updated_at })) };
   }));
 
   app.put(`${base}/item`, reply(async (req) => {
@@ -188,31 +215,39 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
     if (typeof sealed !== "string" || sealed.length > maxSealed) refuse(400, `a sealed item up to ${maxSealed} bytes is required`, "invalid_item");
     const it = itemOf(sealed);
     if (!it) refuse(400, "not a sealed item", "invalid_item");
-    const was = await itemRow(uid);
+    const kind = kindOf(req);
+    const was = await itemRow(uid, kind);
     if (was && was.item_id === it.item_id && was.signer !== it.signer) refuse(403, "only the item's signer replaces it", "not_owner");
     const taken = (await db.query(`SELECT owner_uid FROM ${table}_items WHERE item_id = $1`, [it.item_id])).rows[0];
     if (taken && taken.owner_uid !== uid) refuse(409, "that item id is taken", "item_taken");
     const vouch = vouchSigner ? req.body?.vouch : null;
     if (!(await vouched(uid, it.signer, vouch))) refuse(403, "the item's signer isn't vouched for this account", "vouch_required");
     if (was && was.item_id !== it.item_id) await dropGrants(was.item_id);
-    await db.query(`INSERT INTO ${table}_items (owner_uid, item_id, signer, sealed, vouch, updated_at) VALUES ($1, $2, $3, $4, $5, now())
-      ON CONFLICT (owner_uid) DO UPDATE SET item_id = excluded.item_id, signer = excluded.signer, sealed = excluded.sealed, vouch = excluded.vouch, updated_at = now()`,
-      [uid, it.item_id, it.signer, sealed, vouch]);
-    return { ok: true, item_id: it.item_id, grants_ended: Boolean(was && was.item_id !== it.item_id) };
+    if (kinds) {
+      await db.query(`INSERT INTO ${table}_items (owner_uid, kind, item_id, signer, sealed, vouch, updated_at) VALUES ($1, $2, $3, $4, $5, $6, now())
+        ON CONFLICT (owner_uid, kind) DO UPDATE SET item_id = excluded.item_id, signer = excluded.signer, sealed = excluded.sealed, vouch = excluded.vouch, updated_at = now()`,
+        [uid, kind, it.item_id, it.signer, sealed, vouch]);
+    } else {
+      await db.query(`INSERT INTO ${table}_items (owner_uid, item_id, signer, sealed, vouch, updated_at) VALUES ($1, $2, $3, $4, $5, now())
+        ON CONFLICT (owner_uid) DO UPDATE SET item_id = excluded.item_id, signer = excluded.signer, sealed = excluded.sealed, vouch = excluded.vouch, updated_at = now()`,
+        [uid, it.item_id, it.signer, sealed, vouch]);
+    }
+    return { ok: true, item_id: it.item_id, ...(kinds ? { kind } : {}), grants_ended: Boolean(was && was.item_id !== it.item_id) };
   }));
 
   app.delete(`${base}/item`, reply(async (req) => {
     const uid = await caller(req);
-    const was = await itemRow(uid);
+    const kind = kindOf(req);
+    const was = await itemRow(uid, kind);
     if (was) await dropGrants(was.item_id);
-    await db.query(`DELETE FROM ${table}_items WHERE owner_uid = $1`, [uid]);
+    await db.query(`DELETE FROM ${table}_items WHERE owner_uid = $1${kinds ? " AND kind = $2" : ""}`, kinds ? [uid, kind] : [uid]);
     return { ok: true, erased: Boolean(was) };
   }));
 
   app.post(`${base}/grants`, reply(async (req) => {
     const uid = await caller(req);
     const g = checkGrant(req.body?.grant, scope, now());
-    const it = await itemRow(uid);
+    const it = kinds ? await itemById(uid, g.item_id) : await itemRow(uid);
     if (!it || it.item_id !== g.item_id || it.signer !== g.signer) refuse(403, "only the item's owner grants it", "not_owner");
     const grantee = await keyRow("address", g.grantee);
     if (!grantee) refuse(404, "no key here has that address", "no_grantee");
@@ -226,11 +261,12 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
 
   app.get(`${base}/grants`, reply(async (req) => {
     const uid = await caller(req);
-    const { rows } = await db.query(`SELECT g.grant_id, g.grantee, g.grantee_uid, g.purpose, g.created_at, (SELECT count(*) FROM ${table}_reads r WHERE r.grant_id = g.grant_id) AS reads
+    const { rows } = await db.query(`SELECT g.grant_id, g.grantee, g.grantee_uid, g.purpose, g.created_at, (SELECT count(*) FROM ${table}_reads r WHERE r.grant_id = g.grant_id) AS reads${
+      kinds ? `, (SELECT i.kind FROM ${table}_items i WHERE i.item_id = g.item_id) AS kind` : ""}
       FROM ${table}_grants g WHERE g.owner_uid = $1 AND g.revoked_at IS NULL ORDER BY g.created_at`, [uid]);
     const labels = new Map((await granteesFor(uid)).map((x) => [String(x?.uid), String(x?.label || "")]));
     return { grants: rows.map((r) => ({ grant_id: r.grant_id, grantee: r.grantee, label: labels.get(r.grantee_uid) || "", purpose: r.purpose,
-      created_at: r.created_at, reads: Number(r.reads) || 0 })) };
+      ...(kinds ? { kind: r.kind } : {}), created_at: r.created_at, reads: Number(r.reads) || 0 })) };
   }));
 
   app.post(`${base}/grants/revoke`, reply(async (req) => {
@@ -252,7 +288,7 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
     const mine = await keyRow("uid", uid);
     if (!mine || mine.address !== b.address) refuse(403, "that is not this account's address", "not_yours");
     if (!mldsa.verify(mine.owner_pub, accessMessage(scope, b.address, b.timestamp), b.signature)) refuse(403, "not signed by this address's key", "bad_signature");
-    const { rows } = await db.query(`SELECT g.grant_id, g.owner_uid, g.grant_json, i.sealed, i.item_id FROM ${table}_grants g JOIN ${table}_items i ON i.item_id = g.item_id
+    const { rows } = await db.query(`SELECT g.grant_id, g.owner_uid, g.grant_json, i.sealed, i.item_id${kinds ? ", i.kind" : ""} FROM ${table}_grants g JOIN ${table}_items i ON i.item_id = g.item_id
       WHERE g.grantee = $1 AND g.revoked_at IS NULL ORDER BY g.created_at`, [b.address]);
     const items = [];
     let held = 0;
@@ -260,7 +296,7 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
       const grant = parse(r.grant_json);
       if (!(await released({ grant, ownerUid: r.owner_uid, granteeUid: uid }))) { held += 1; continue; }
       await db.query(`INSERT INTO ${table}_reads (id, grant_id, read_at) VALUES ($1, $2, now())`, [crypto.randomUUID(), r.grant_id]);
-      items.push({ grant, sealed: r.sealed });
+      items.push({ grant, sealed: r.sealed, ...(kinds ? { kind: r.kind } : {}) });
     }
     return { items, held };
   }));
@@ -285,7 +321,7 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
   }
 
   /** Creates the store's tables (idempotent). */
-  async function init() { for (const q of grantStoreSchema(table)) await db.query(q); }
+  async function init() { for (const q of grantStoreSchema(table, { kinds: Boolean(kinds) })) await db.query(q); }
 
   /** An account's erasure: its item (with grants and reads), grants made to it, and its directory key. */
   async function forget(uid) { for (const [q, args] of forgetQueries(table, uid)) await db.query(q, args); }
