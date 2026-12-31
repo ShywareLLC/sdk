@@ -284,14 +284,8 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   const ensureWire = () => (wireReady ||= db.query(`CREATE TABLE IF NOT EXISTS ${table}_wire (
       tenant TEXT NOT NULL, person TEXT NOT NULL, half TEXT NOT NULL, created_at INT8 NOT NULL, PRIMARY KEY (tenant, person))`).catch((e) => { wireReady = undefined; throw e; }));
 
-  /**
-   * {ticket} -> {kem_ct, iv, ct}: this RA's half of the ticket's person's wire
-   * key, sealed to the ticket's one-time key (AES-256-GCM under
-   * sha256("shynotes-wire-ra-seal-v1\0" || ML-KEM-768 shared secret), aad
-   * "shynotes-wire-ra-half-v1\0<tenant>\0<person>"). Only the device that
-   * asked the enclave can open it. Needs the enclave key, not the RA's key.
-   */
-  async function wireHalf({ ticket } = {}) {
+  /** The enclave's signed wire ticket, checked: who it names, for how long, for which one-time key. */
+  function checkTicket(ticket) {
     if (!enclaveKey) refuse(409, "This tenant has no wire keys", "no_wire_keys");
     const t = ticket || {};
     if (t.contract !== WIRE_TICKET || t.tenant !== tenant || !HEX32.test(t.person || "") || typeof t.kem_pub !== "string" || !/^[0-9a-f]{2368}$/.test(t.kem_pub)
@@ -300,6 +294,41 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     let ok = false;
     try { ok = mldsa.verify(enclaveKey, wireTicketMessage(t), Buffer.from(String(t.sig || ""), "base64")); } catch { ok = false; }
     if (!ok) refuse(403, "The wire ticket isn't the enclave's", "invalid_ticket");
+    return t;
+  }
+
+  // The person's owner factor (clients/utilities/ownerFactor.js), kept only as wraps: each one seals the
+  // factor under one of the person's passkeys (its PRF output), so no operator component can open one.
+  let factorReady;
+  const ensureFactor = () => (factorReady ||= db.query(`CREATE TABLE IF NOT EXISTS ${table}_factor (
+      tenant TEXT NOT NULL, person TEXT NOT NULL, cred TEXT NOT NULL, wrap TEXT NOT NULL, created_at INT8 NOT NULL, PRIMARY KEY (tenant, person, cred))`).catch((e) => { factorReady = undefined; throw e; }));
+  async function factorWraps(person) {
+    await ensureFactor();
+    const { rows } = await db.query(`SELECT cred, wrap FROM ${table}_factor WHERE tenant = $1 AND person = $2 ORDER BY created_at`, [tenant, person]);
+    return rows.map((r) => ({ cred: r.cred, wrap: r.wrap }));
+  }
+  /**
+   * {ticket, cred, wrap} -> {ok, factor_wraps}: keeps one more wrap of the ticket's person's owner factor.
+   * A wrap is added, never replaced: a device trusts only a wrap its own passkey opens, so a wrap someone
+   * else adds opens nothing for the person.
+   */
+  async function addFactorWrap({ ticket, cred, wrap } = {}) {
+    const t = checkTicket(ticket);
+    if (!/^[A-Za-z0-9_-]{16,1366}$/.test(cred || "") || !/^[A-Za-z0-9+/]{40,200}={0,2}$/.test(wrap || "")) refuse(400, "cred (base64url) and wrap (base64) are required", "invalid_request");
+    await ensureFactor();
+    await db.query(`INSERT INTO ${table}_factor (tenant, person, cred, wrap, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`, [tenant, t.person, cred, wrap, now()]);
+    return { ok: true, factor_wraps: await factorWraps(t.person) };
+  }
+
+  /**
+   * {ticket} -> {kem_ct, iv, ct, factor_wraps}: this RA's half of the ticket's person's wire
+   * key, sealed to the ticket's one-time key (AES-256-GCM under
+   * sha256("shynotes-wire-ra-seal-v1\0" || ML-KEM-768 shared secret), aad
+   * "shynotes-wire-ra-half-v1\0<tenant>\0<person>"). Only the device that
+   * asked the enclave can open it. Needs the enclave key, not the RA's key.
+   */
+  async function wireHalf({ ticket } = {}) {
+    const t = checkTicket(ticket);
     await ensureWire();
     await db.query(`INSERT INTO ${table}_wire (tenant, person, half, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
       [tenant, t.person, crypto.randomBytes(32).toString("hex"), now()]);
@@ -312,12 +341,12 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     const c = crypto.createCipheriv("aes-256-gcm", key, iv);
     c.setAAD(Buffer.from(`shynotes-wire-ra-half-v1\0${tenant}\0${t.person}`));
     const ct = Buffer.concat([c.update(Buffer.from(rows[0].half, "hex")), c.final(), c.getAuthTag()]);
-    return { kem_ct: Buffer.from(cipherText).toString("base64"), iv: iv.toString("base64"), ct: ct.toString("base64") };
+    return { kem_ct: Buffer.from(cipherText).toString("base64"), iv: iv.toString("base64"), ct: ct.toString("base64"), factor_wraps: await factorWraps(t.person) };
   }
 
   if (envBucket) startArchive();
 
-  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, archived: !!archive, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null, journalPubKeyHex: journalKey ? mldsa.rawPublicHex(journalKey) : null };
+  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, archived: !!archive, recoveryTarget, cosign, wireHalf, addFactorWrap, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null, journalPubKeyHex: journalKey ? mldsa.rawPublicHex(journalKey) : null };
 }
 
 /**
@@ -333,6 +362,15 @@ function mountWireHalfRoute(app, { ra, prefix } = {}) {
       if (e instanceof ReconcileError) return res.status(e.status).json({ error: e.message, code: e.code });
       console.error(`reconciling authority: ${e.message}`);
       res.status(503).json({ error: "Wire keys are unavailable" });
+    }
+  });
+  // A passkey's wrap of the person's owner factor, under the same ticket (no sign-in, for the same reason).
+  app.post(`${prefix}/wire-half/factor`, async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try { res.json(await ra.addFactorWrap(req.body || {})); } catch (e) {
+      if (e instanceof ReconcileError) return res.status(e.status).json({ error: e.message, code: e.code });
+      console.error(`reconciling authority: ${e.message}`);
+      res.status(503).json({ error: "Owner factors are unavailable" });
     }
   });
 }

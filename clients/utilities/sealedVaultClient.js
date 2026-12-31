@@ -14,6 +14,12 @@
 // ciphertext; the entry names its commitment. The ledger sees a commitment,
 // never the vault, the account or the key's owner.
 //
+// The owner factor (ownerFactor.js) is on by default in a browser: the seal key
+// is the split key plus a part only the account's passkeys open, so an enclave
+// and an RA together still can't read a vault. factor: null turns it off (a
+// config that declares sealer.owner_factor "none"); a vault sealed before the
+// factor opens with the split key once and is re-sealed with the factor.
+//
 //   const vault = createSealedVault({ tenant, bucket, domain, idToken })
 //   await vault.load()   -> the vault object, or null (nothing saved yet)
 //   await vault.save(v)  -> {content_commitment, submissionId}
@@ -32,7 +38,8 @@ import { buildEnvelope, createDeviceKey, createTwoListClient, recoverAndReplace 
 import { enrollWithAccount } from "./enrollment.js";
 import { canonical } from "./ballotRules.js";
 import { sha256, sha256Hex, toBase64, fromBase64, fromHex, concat } from "./encoding.js";
-import { splitKeyFor, storeSealScope } from "./splitKey.js";
+import { ownerKeysFor, storeSealScope } from "./splitKey.js";
+import { passkeyFactor } from "./ownerFactor.js";
 import { mailKeysFromSeed } from "./mailClient.js";
 import { keyFromSeed } from "./mldsa.js";
 import { accessMessage, addressOf, answerMessage, itemOf, makeGrant, newItem, openAnswer, openGrant, openItem, openOwnItem, sealAnswer, sealItem } from "./grants.js";
@@ -91,13 +98,13 @@ const GRANT_PURPOSE = "recipient";
  * @param {number} [o.publishTries]              polls for the gate's release (1.5 s apart)
  */
 export function createSealedVault({ tenant, bucket, domain, idToken, items = "vault", base = "/api", gateBase = "https://attest.thumbprint.us:8443",
-  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, publishTries = 20, waitMs = 1500, recipient = false } = {}) {
+  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, publishTries = 20, waitMs = 1500, recipient = false, factor = defaultFactor() } = {}) {
   if (!tenant || !bucket || !domain || typeof idToken !== "function") throw new Error("createSealedVault: tenant, bucket, domain and idToken are required");
   const scope = { tenant, core: "store", scopingId: bucket };
   const scopeStr = `${tenant}/store/${bucket}`;
   const root = base.replace(/\/$/, "");
   const client = createTwoListClient({ base: `${root}/ledger`, fetchImpl });
-  let device = null, enrolling = null, owns = false, sealKey = null, item = null;
+  let device = null, enrolling = null, owns = false, sealKey = null, splitOnly = null, item = null, resealed = false;
   const sealScope = storeSealScope(tenant, bucket);
 
   async function call(path, body) {
@@ -125,14 +132,26 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
 
   /** The account's seal key from the enclave's half and the RA's (in memory until forget()). */
   async function keyOf() {
-    return (sealKey ||= await accountSealKey({ ledger, tenant, sealScope, idToken: token, gateBase, ohttpConfigs, root, fetchImpl }));
+    if (sealKey) return sealKey;
+    const k = await accountSealKey({ ledger, tenant, sealScope, idToken: token, gateBase, ohttpConfigs, root, fetchImpl, factor });
+    splitOnly = k.key === k.splitKey ? null : k.splitKey;
+    return (sealKey = k.key);
   }
-  const opened = async (out) => {
-    if (!out.sealed) return null;
-    if (!recipient) return openVault(await keyOf(), scopeStr, out.sealed);
-    const own = await openOwnItem(await keyOf(), scopeStr, out.sealed);
+  const openWith = async (keyHex, sealed) => {
+    if (!recipient) return openVault(keyHex, scopeStr, sealed);
+    const own = await openOwnItem(keyHex, scopeStr, sealed);
     item = { itemId: own.itemId, itemKeyHex: own.itemKeyHex };
     return own.entry;
+  };
+  const opened = async (out) => {
+    if (!out.sealed) return null;
+    try { return await openWith(await keyOf(), out.sealed); } catch (e) {
+      // Sealed before the owner factor: opens with the split key alone, and the next save re-seals it.
+      if (!splitOnly) throw e;
+      const v = await openWith(splitOnly, out.sealed);
+      resealed = true;
+      return v;
+    }
   };
   async function recipientEntry() {
     const res = await fetchImpl(`${root}/${items}/recipient`);
@@ -220,13 +239,22 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
     return inFlight;
   }
 
-  return {
+  const api = {
     scope: scopeStr,
     /** The account's vault, or null when it has saved nothing yet. */
     async load() {
       const commitment = await takeOver();
       if (!commitment) return null;
-      return opened(await call("open", await signed("open")));
+      const v = await opened(await call("open", await signed("open")));
+      if (resealed && v) { resealed = false; await api.save(v); } // now under the owner factor
+      return v;
+    },
+    /** Adds another passkey (another ecosystem's) for this account's owner factor. */
+    async addPasskey() {
+      if (!factor) throw new Error("This vault has no owner factor");
+      sealKey = null;
+      await keyOf(); // a fresh ticket for the new wrap
+      return factor.addPasskey();
     },
     /** The vault this page's key owns now, without taking anything over (null: this key holds no entry). */
     async peek() {
@@ -281,8 +309,9 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
       return answersOf({ fetchImpl, root, items, scope: scopeStr, itemId: item.itemId, itemKeyHex: item.itemKeyHex });
     },
     /** Forgets this page's key (sign-out). */
-    forget() { device = null; owns = false; sealKey = null; item = null; },
+    forget() { device = null; owns = false; sealKey = null; splitOnly = null; item = null; factor?.forget?.(); },
   };
+  return api;
 }
 
 /** An item's answers, opened with its key: [{id, text, at}]. */
@@ -300,9 +329,15 @@ async function answersOf({ fetchImpl, root, items, scope, itemId, itemKeyHex }) 
   return list;
 }
 
-/** An account's split seal key for a bucket (enclave half + RA half, after sign-in). */
-async function accountSealKey({ ledger, tenant, sealScope, idToken, gateBase, ohttpConfigs, root, fetchImpl }) {
-  return splitKeyFor({ gateBase, ohttpConfigs, raHalfUrl: `${root}/ledger/wire-half`, ledger, tenant, scope: sealScope, proof: { id_token: await idToken() }, fetchImpl });
+/** The browser's passkeys as the owner factor (rpId: this site), or null where there are none (servers, tests). */
+function defaultFactor() {
+  const host = globalThis.location?.hostname;
+  return globalThis.navigator?.credentials?.get && host ? passkeyFactor({ rpId: host }) : null;
+}
+
+/** An account's seal keys for a bucket: {key, splitKey} (enclave half + RA half after sign-in, plus the owner factor). */
+async function accountSealKey({ ledger, tenant, sealScope, idToken, gateBase, ohttpConfigs, root, fetchImpl, factor }) {
+  return ownerKeysFor({ gateBase, ohttpConfigs, raHalfUrl: `${root}/ledger/wire-half`, ledger, tenant, scope: sealScope, proof: { id_token: await idToken() }, fetchImpl, factor });
 }
 
 /**
@@ -317,7 +352,7 @@ async function accountSealKey({ ledger, tenant, sealScope, idToken, gateBase, oh
  * Same options as createSealedVault; getHeaders defaults to the ID token as a bearer.
  */
 export function createVaultRecipient({ tenant, bucket, idToken, items = "vault", base = "/api", gateBase = "https://attest.thumbprint.us:8443",
-  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, getHeaders } = {}) {
+  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, getHeaders, factor = defaultFactor() } = {}) {
   if (!tenant || !bucket || typeof idToken !== "function") throw new Error("createVaultRecipient: tenant, bucket and idToken are required");
   const root = base.replace(/\/$/, "");
   const scopeStr = `${tenant}/store/${bucket}`;
@@ -330,7 +365,7 @@ export function createVaultRecipient({ tenant, bucket, idToken, items = "vault",
   const headers = async () => ({ "Content-Type": "application/json", ...(getHeaders ? await getHeaders() : { Authorization: `Bearer ${await token()}` }) });
   let keys = null;
   const itemKeys = new Map();
-  const keysOf = async () => (keys ||= await recipientKeys(await accountSealKey({ ledger, tenant, sealScope, idToken: token, gateBase, ohttpConfigs, root, fetchImpl })));
+  const keysOf = async () => (keys ||= await recipientKeys((await accountSealKey({ ledger, tenant, sealScope, idToken: token, gateBase, ohttpConfigs, root, fetchImpl, factor })).key));
   async function call(method, path, body) {
     const res = await fetchImpl(`${root}/${items}/${path}`, { method, headers: await headers(), ...(body ? { body: JSON.stringify(body) } : {}) });
     const out = await res.json().catch(() => ({}));
