@@ -28,7 +28,7 @@ function memoryDb() {
     if (/DELETE FROM shychat_members/.test(sql)) { t.members = t.members.filter((m) => !(m.conversation_id === p[1] && m.member_ref === p[2])); return { rows: [] }; }
     if (/INSERT INTO shyware_ra_linkage_journal/.test(sql)) { t.journal.push({ seq: p[2], kind: p[3], scope: p[4], submission_id: p[5], reason: p[6], at: p[7], head: p[8] }); return { rows: [] }; }
     if (/FROM shyware_ra_linkage_journal/.test(sql)) return { rows: t.journal.filter((e) => e.seq > p[2]) };
-    if (/SELECT scoping_id, submission_id FROM shyware_ra_linkage/.test(sql)) return { rows: [] };
+    if (/SELECT scoping_id, submission_id(, identity_hash)? FROM shyware_ra_linkage/.test(sql)) return { rows: [] };
     if (/INSERT INTO shyware_ra_linkage/.test(sql)) { t.linkage.push({ core: p[1], submission_id: p[4], identity_hash: p[3], conversation_id: p[2] }); return { rows: [{ submission_id: p[4] }] }; }
     throw new Error("unexpected SQL " + sql);
   };
