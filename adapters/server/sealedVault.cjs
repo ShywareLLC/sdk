@@ -30,18 +30,22 @@
 //
 // The recipient class (o.recipient): a config whose entries are for someone
 // else (Informant's desk) declares a recipient: an address in its key
-// directory on the ledger (tenantMail, shyware tier). The device then seals
-// each entry to that recipient's public key, plus a copy under its own split
-// key so the account can re-read what it sent; only the recipient opens the
-// entry, and the RA (linkage and a key half) reads nothing. The recipient
-// answers sealed to a reply key the account re-derives from its split key,
-// filed here under a tag (sha256 of that public key) and nothing else.
-//   GET  /api/<items>/recipient          the recipient's directory entry (ledger)
-//   POST /api/<items>/recipient          the recipient publishes its keys (recipient only)
-//   POST /api/<items>/inbox              every live entry's sealed text (recipient only)
-//   POST /api/<items>/reply {tag, sealed} a sealed answer (recipient only)
-//   GET  /api/<items>/replies/:tag       the sealed answers under a tag
-//   An erase that names its tag drops those answers too.
+// directory on the ledger (tenantMail, shyware tier). Each entry is one sealed
+// item (clients/utilities/grants.js) under its own item key: the account
+// reaches the key through a wrap under its split key, the recipient through a
+// grant the account's device signs, carrying the item key sealed to the
+// recipient's public key. One copy, delegated access: the RA (linkage and a
+// key half) holds no item key, and serves a grant only while it is live.
+//   GET  /api/<items>/recipient           the recipient's directory entry (ledger)
+//   POST /api/<items>/recipient           the recipient publishes its keys (recipient only)
+//   POST /api/<items>/grants {grant, content_commitment}   the owner grants its item
+//   POST /api/<items>/grants/revoke {grant_id, timestamp, signature}  by the grant's signer
+//   POST /api/<items>/inbox {address, timestamp, signature}  live grants to that address
+//        with their items, signed by the address's directory owner key; each read logged
+//   POST /api/<items>/reply {item_id, address, sealed, timestamp, signature}  an answer
+//        under the item's key, by a live grantee
+//   GET  /api/<items>/answers/:item_id    an item's sealed answers
+//   An erase drops the item's grants and answers with it.
 //
 // A config declares only what is its own: domain (message prefix), items
 // (route noun), the bucket, its table, a size cap, and its recipient if any.
@@ -53,6 +57,23 @@ const { createReconcilingAuthority, mountRecoveryRoutes, mountWireHalfRoute } = 
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const MAX_REPLIES = 200;
+const GRANT_CONTRACT = "shyware-grant-v1";
+const ITEM_CONTRACT = "shystore-item-v1";
+const HEX16 = /^[0-9a-f]{32}$/;
+/** The bytes a grant's signature covers (clients/utilities/grants.js grantMessage). */
+const grantMessage = (g) => crypto.createHash("sha256").update([GRANT_CONTRACT, g.grant_id, g.scope, g.item_id, g.grantee, g.purpose, String(g.issued_at),
+  crypto.createHash("sha256").update(g.wrap).digest("hex")].join("\0")).digest();
+const revokeMessage = (scope, grantId, ts) => crypto.createHash("sha256").update(`shyware-grant-revoke-v1\0${scope}\0${grantId}\0${ts}`).digest();
+const accessMessage = (scope, address, ts) => crypto.createHash("sha256").update(`shyware-grant-access-v1\0${scope}\0${address}\0${ts}`).digest();
+const answerMessage = (scope, itemId, sealed, ts) => crypto.createHash("sha256").update(
+  `shyware-grant-answer-v1\0${scope}\0${itemId}\0${crypto.createHash("sha256").update(sealed).digest("hex")}\0${ts}`).digest();
+/** A sealed item's outer fields, or null. */
+function itemOf(sealed) {
+  try {
+    const o = JSON.parse(Buffer.from(sealed, "base64").toString("utf8"));
+    return o?.v === ITEM_CONTRACT && HEX32.test(o.item_id || "") && mldsa.PUB_HEX.test(o.signer || "") ? o : null;
+  } catch { return null; }
+}
 const FRESH_S = 300;
 const IDENT = /^[a-z_][a-z0-9_]{0,62}$/;
 const sha256 = (v) => crypto.createHash("sha256").update(v).digest("hex");
@@ -111,8 +132,8 @@ function mountSealedVault(app, o) {
   if (recipient && (!recipient.mail?.premium || !/^[a-z0-9](?:[a-z0-9._-]{0,30}[a-z0-9])?@/.test(recipient.address || "") || typeof recipient.uidOf !== "function")) {
     throw new Error("sealedVault: recipient needs {mail (ledger tier), address, uidOf}");
   }
-  // A recipient-class entry carries two sealed copies (the recipient's and the account's own).
-  const maxSealed = recipient ? 2 * Math.ceil((maxBytes + 4096) * 4 / 3) + 512 : maxBytes + 28;
+  // A recipient-class entry is one item: the sealed entry plus its wrapped key and signer (base64 JSON).
+  const maxSealed = recipient ? Math.ceil((maxBytes + 8192) * 4 / 3) + 1024 : maxBytes + 28;
 
   const need = () => { if (!o.raSeed) refuse(503, "the vault is not configured", "not_configured"); };
 
@@ -165,6 +186,7 @@ function mountSealedVault(app, o) {
       || Buffer.from(b.sealed, "base64").length < 28) refuse(400, "sealed must be the device-sealed vault (base64)", "invalid_vault");
     if (b.replaces !== undefined && !HEX32.test(b.replaces)) refuse(400, "replaces must be a commitment", "invalid_request");
     if (Buffer.from(b.sealed, "base64").length > maxSealed) refuse(413, `a vault is at most ${maxBytes} bytes`, "too_large");
+    if (recipient && !itemOf(b.sealed)) refuse(400, "a recipient-class entry is a sealed item", "invalid_vault");
     const enrolled = mldsa.verify(ENCLAVE_KEY, crypto.createHash("sha256").update(b.device_pub_key + SCOPE + b.identity_hash).digest(), b.idv_attestation_sig);
     if (!enrolled) refuse(403, "the key is not enrolled for this vault", "not_enrolled");
     const sealed = b.sealed;
@@ -191,10 +213,18 @@ function mountSealedVault(app, o) {
   app.post(`${base}/erase`, reply(async (req) => {
     need();
     const b = req.body || {};
-    if (b.tag !== undefined && (!recipient || !HEX32.test(b.tag))) refuse(400, "tag must be a reply tag", "invalid_request");
-    const { commitment } = await owned(b, b.tag ? `erase:${b.tag}` : "erase");
+    const { commitment } = await owned(b, "erase");
+    if (commitment && recipient) {
+      // The item goes with its grants, their read log and its answers.
+      const { rows } = await db.query(`SELECT sealed FROM ${table} WHERE commitment = $1`, [commitment]);
+      const it = rows[0] && itemOf(rows[0].sealed);
+      if (it) {
+        await db.query(`DELETE FROM ${table}_grant_reads WHERE grant_id IN (SELECT grant_id FROM ${table}_grants WHERE item_id = $1)`, [it.item_id]);
+        await db.query(`DELETE FROM ${table}_grants WHERE item_id = $1`, [it.item_id]);
+        await db.query(`DELETE FROM ${table}_answers WHERE item_id = $1`, [it.item_id]);
+      }
+    }
     if (commitment) await db.query(`DELETE FROM ${table} WHERE commitment = $1`, [commitment]);
-    if (b.tag) await db.query(`DELETE FROM ${table}_replies WHERE tag = $1`, [b.tag]);
     return { ok: true, erased: Boolean(commitment) };
   }));
 
@@ -229,36 +259,102 @@ function mountSealedVault(app, o) {
       return (await directory()) || refuse(502, "the ledger has not published the key yet", "ledger_unavailable");
     }, 201));
 
-    // Every live entry's sealed text, for the recipient to open on its device.
-    app.post(`${base}/inbox`, reply(async (req) => {
-      await recipientUid(req);
+    /** The commitments every live entry names. */
+    async function liveCommitments() {
       const res = await fetchImpl(`${apiBase}/v1/${TENANT}/store/query/records/${encodeURIComponent(bucket)}`);
-      if (res.status === 404) return { entries: [] };
+      if (res.status === 404) return [];
       if (!res.ok) refuse(502, "the ledger is not answering", "ledger_unavailable");
       const out = await res.json();
       const records = typeof out.records === "string" ? JSON.parse(out.records) : out.records;
-      const commitments = [...new Set((records?.submissions || []).filter((s) => !s.superseded).map(commitmentOf).filter(Boolean))];
-      if (!commitments.length) return { entries: [] };
-      const { rows } = await db.query(`SELECT commitment, sealed, created_at FROM ${table} WHERE commitment = ANY($1)`, [commitments]);
-      return { entries: rows.map((r) => ({ content_commitment: r.commitment, sealed: r.sealed, kept_at: r.created_at })) };
+      return [...new Set((records?.submissions || []).filter((s) => !s.superseded).map(commitmentOf).filter(Boolean))];
+    }
+    /** The recipient's address (sha256 of its directory KEM key) and its directory owner key. */
+    async function recipientAddress() {
+      const e = await directory();
+      if (!e) refuse(404, "the recipient has not published a key yet", "no_recipient");
+      return { address: sha256(Buffer.from(e.kem_pub, "hex")), ownerPub: e.owner_pub };
+    }
+    /** A request signed by the recipient's directory owner key, for its own address. */
+    async function asRecipient(req, b, message) {
+      await recipientUid(req);
+      if (!fresh(b.timestamp)) refuse(400, "timestamp must be within 5 minutes", "stale");
+      const r = await recipientAddress();
+      if (b.address !== r.address) refuse(403, "that is not the recipient's address", "not_recipient");
+      if (!mldsa.verify(r.ownerPub, message, b.signature)) refuse(403, "not signed by the recipient's key", "bad_signature");
+      return r;
+    }
+
+    // The owner grants its item to the recipient: signed by the item's own signer key.
+    app.post(`${base}/grants`, reply(async (req) => {
+      need();
+      const { grant: g, content_commitment: cc } = req.body || {};
+      if (!g || g.v !== GRANT_CONTRACT || !HEX16.test(g.grant_id || "") || g.scope !== SCOPE || !HEX32.test(g.item_id || "") || !HEX32.test(g.grantee || "")
+        || typeof g.purpose !== "string" || g.purpose.length > 80 || !Number.isSafeInteger(g.issued_at) || typeof g.wrap !== "string" || g.wrap.length > 8192
+        || !mldsa.PUB_HEX.test(g.signer || "") || typeof g.sig !== "string" || !HEX32.test(cc || "")) refuse(400, "a grant is required", "invalid_grant");
+      if (!fresh(g.issued_at)) refuse(400, "issued_at must be within 5 minutes", "stale");
+      if (!mldsa.verify(g.signer, grantMessage(g), g.sig)) refuse(403, "the grant is not signed by its signer", "bad_signature");
+      if ((await recipientAddress()).address !== g.grantee) refuse(403, "this store grants only to its recipient", "grantee_refused");
+      if (!(await liveCommitments()).includes(cc)) refuse(404, "no live entry names that item", "no_entry");
+      const { rows } = await db.query(`SELECT sealed FROM ${table} WHERE commitment = $1`, [cc]);
+      const it = rows[0] && itemOf(rows[0].sealed);
+      if (!it || it.item_id !== g.item_id || it.signer !== g.signer) refuse(403, "only the item's owner grants it", "not_owner");
+      const have = await db.query(`SELECT grant_id FROM ${table}_grants WHERE item_id = $1 AND grantee = $2 AND revoked_at IS NULL`, [g.item_id, g.grantee]);
+      if (have.rows[0]) return { ok: true, grant_id: have.rows[0].grant_id, already: true };
+      await db.query(`INSERT INTO ${table}_grants (grant_id, item_id, grantee, grant_json, created_at) VALUES ($1, $2, $3, $4, now())`,
+        [g.grant_id, g.item_id, g.grantee, JSON.stringify(g)]);
+      return { ok: true, grant_id: g.grant_id };
+    }, 201));
+
+    app.post(`${base}/grants/revoke`, reply(async (req) => {
+      need();
+      const b = req.body || {};
+      if (!HEX16.test(b.grant_id || "") || !fresh(b.timestamp)) refuse(400, "grant_id and a fresh timestamp are required", "invalid_request");
+      const { rows } = await db.query(`SELECT grant_json FROM ${table}_grants WHERE grant_id = $1 AND revoked_at IS NULL`, [b.grant_id]);
+      if (!rows[0]) refuse(404, "no live grant by that id", "no_grant");
+      const g = typeof rows[0].grant_json === "string" ? JSON.parse(rows[0].grant_json) : rows[0].grant_json;
+      if (!mldsa.verify(g.signer, revokeMessage(SCOPE, b.grant_id, b.timestamp), b.signature)) refuse(403, "only the grant's signer revokes it", "bad_signature");
+      await db.query(`UPDATE ${table}_grants SET revoked_at = now() WHERE grant_id = $1`, [b.grant_id]);
+      return { ok: true, revoked: b.grant_id };
+    }));
+
+    // Live grants to the recipient with the items they open; every grant served is a logged read.
+    app.post(`${base}/inbox`, reply(async (req) => {
+      const b = req.body || {};
+      const { address } = await asRecipient(req, b, accessMessage(SCOPE, b.address, b.timestamp));
+      const live = await liveCommitments();
+      if (!live.length) return { entries: [] };
+      const { rows: items } = await db.query(`SELECT commitment, sealed, created_at FROM ${table} WHERE commitment = ANY($1)`, [live]);
+      const byItem = new Map(items.map((r) => [itemOf(r.sealed)?.item_id, r]).filter(([k]) => k));
+      const { rows: grants } = await db.query(`SELECT grant_id, item_id, grant_json FROM ${table}_grants WHERE grantee = $1 AND revoked_at IS NULL`, [address]);
+      const entries = [];
+      for (const g of grants) {
+        const it = byItem.get(g.item_id);
+        if (!it) continue;
+        const grant = typeof g.grant_json === "string" ? JSON.parse(g.grant_json) : g.grant_json;
+        await db.query(`INSERT INTO ${table}_grant_reads (id, grant_id, read_at) VALUES ($1, $2, now())`, [crypto.randomUUID(), g.grant_id]);
+        entries.push({ content_commitment: it.commitment, sealed: it.sealed, kept_at: it.created_at, grant });
+      }
+      return { entries };
     }));
 
     app.post(`${base}/reply`, reply(async (req) => {
-      await recipientUid(req);
       const b = req.body || {};
-      if (!HEX32.test(b.tag || "")) refuse(400, "tag is required", "invalid_request");
-      if (typeof b.sealed !== "string" || b.sealed.length < 16 || b.sealed.length > Math.ceil((64 * 1024) * 4 / 3) * 2 + 512) refuse(400, "sealed is the sealed answer", "invalid_reply");
-      const { rows } = await db.query(`SELECT count(*) AS n FROM ${table}_replies WHERE tag = $1`, [b.tag]);
-      if (Number(rows[0]?.n || 0) >= MAX_REPLIES) refuse(409, `at most ${MAX_REPLIES} answers per report`, "too_many");
+      if (!HEX32.test(b.item_id || "")) refuse(400, "item_id is required", "invalid_request");
+      if (typeof b.sealed !== "string" || !B64.test(b.sealed) || b.sealed.length < 16 || b.sealed.length > Math.ceil((64 * 1024) * 4 / 3) + 512) refuse(400, "sealed is the sealed answer", "invalid_reply");
+      const { address } = await asRecipient(req, b, answerMessage(SCOPE, b.item_id, b.sealed, b.timestamp));
+      const g = await db.query(`SELECT grant_id FROM ${table}_grants WHERE item_id = $1 AND grantee = $2 AND revoked_at IS NULL`, [b.item_id, address]);
+      if (!g.rows[0]) refuse(403, "this item is not granted to the recipient", "not_granted");
+      const { rows } = await db.query(`SELECT count(*) AS n FROM ${table}_answers WHERE item_id = $1`, [b.item_id]);
+      if (Number(rows[0]?.n || 0) >= MAX_REPLIES) refuse(409, `at most ${MAX_REPLIES} answers per item`, "too_many");
       const id = crypto.randomUUID();
-      await db.query(`INSERT INTO ${table}_replies (id, tag, sealed, created_at) VALUES ($1, $2, $3, now())`, [id, b.tag, b.sealed]);
+      await db.query(`INSERT INTO ${table}_answers (id, item_id, sealed, created_at) VALUES ($1, $2, $3, now())`, [id, b.item_id, b.sealed]);
       return { ok: true, id };
     }, 201));
 
-    app.get(`${base}/replies/:tag`, reply(async (req) => {
-      if (!HEX32.test(req.params.tag || "")) refuse(400, "tag is required", "invalid_request");
-      const { rows } = await db.query(`SELECT id, sealed, created_at FROM ${table}_replies WHERE tag = $1 ORDER BY created_at`, [req.params.tag]);
-      return { replies: rows.map((r) => ({ id: r.id, sealed: r.sealed, at: r.created_at })) };
+    app.get(`${base}/answers/:itemId`, reply(async (req) => {
+      if (!HEX32.test(req.params.itemId || "")) refuse(400, "item_id is required", "invalid_request");
+      const { rows } = await db.query(`SELECT id, sealed, created_at FROM ${table}_answers WHERE item_id = $1 ORDER BY created_at`, [req.params.itemId]);
+      return { answers: rows.map((r) => ({ id: r.id, sealed: r.sealed, at: r.created_at })) };
     }));
   }
 
@@ -270,13 +366,28 @@ function mountSealedVault(app, o) {
       created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )`);
     if (recipient) {
-      await db.query(`CREATE TABLE IF NOT EXISTS ${table}_replies (
+      await db.query(`CREATE TABLE IF NOT EXISTS ${table}_grants (
+        grant_id   TEXT PRIMARY KEY,
+        item_id    TEXT NOT NULL,
+        grantee    TEXT NOT NULL,
+        grant_json TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        revoked_at TIMESTAMPTZ
+      )`);
+      await db.query(`CREATE INDEX IF NOT EXISTS ${table}_grants_item ON ${table}_grants (item_id)`);
+      await db.query(`CREATE INDEX IF NOT EXISTS ${table}_grants_grantee ON ${table}_grants (grantee)`);
+      await db.query(`CREATE TABLE IF NOT EXISTS ${table}_grant_reads (
+        id       TEXT PRIMARY KEY,
+        grant_id TEXT NOT NULL,
+        read_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+      )`);
+      await db.query(`CREATE TABLE IF NOT EXISTS ${table}_answers (
         id         TEXT PRIMARY KEY,
-        tag        TEXT NOT NULL,
+        item_id    TEXT NOT NULL,
         sealed     TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
       )`);
-      await db.query(`CREATE INDEX IF NOT EXISTS ${table}_replies_tag ON ${table}_replies (tag)`);
+      await db.query(`CREATE INDEX IF NOT EXISTS ${table}_answers_item ON ${table}_answers (item_id)`);
     }
   }
 
@@ -284,4 +395,4 @@ function mountSealedVault(app, o) {
     keyMessage: (op, ts) => keyMessage(domain, op, TENANT, bucket, ts) };
 }
 
-module.exports = { mountSealedVault, sealMessage, keyMessage, ownerHash, commitmentOfSealed };
+module.exports = { mountSealedVault, sealMessage, keyMessage, ownerHash, commitmentOfSealed, grantMessage, accessMessage, answerMessage, revokeMessage, itemOf };
