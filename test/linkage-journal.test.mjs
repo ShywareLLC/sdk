@@ -136,3 +136,33 @@ test("a host's archive bucket reaches only an RA that has a seed to seal with", 
     if (prev === undefined) delete process.env.RA_LINKAGE_ARCHIVE_BUCKET; else process.env.RA_LINKAGE_ARCHIVE_BUCKET = prev;
   }
 });
+
+test("rows adopted before the archive existed are sealed by the next snapshot and survive a wipe", async () => {
+  const seed = crypto.randomBytes(32).toString("hex");
+  const enclave = crypto.generateKeyPairSync("ml-dsa-65");
+  let t = 1800000000;
+  const base = { tenant: "keybox", core: "store", reconcileKey: seed, enclavePubKeyHex: mldsaKey.rawPublicHex(enclave.publicKey), now: () => ++t };
+  const db = sqlite();
+  await db.query(`CREATE TABLE shyware_ra_linkage (tenant TEXT NOT NULL, core TEXT NOT NULL, scoping_id TEXT NOT NULL, identity_hash TEXT NOT NULL, submission_id TEXT NOT NULL,
+      queued_at INT8 NOT NULL, PRIMARY KEY (tenant, core, scoping_id, identity_hash, submission_id))`);
+  db.raw.prepare("INSERT INTO shyware_ra_linkage VALUES ('keybox','store','vault',?,?,1)").run("1".repeat(64), ids("a"));
+  db.raw.prepare("INSERT INTO shyware_ra_linkage VALUES ('keybox','store','vault',?,?,1)").run("2".repeat(64), ids("b"));
+  // The journal adopts the rows while there is no archive: no sealed copies (0.13.94's state).
+  const before = createReconcilingAuthority({ db, ...base });
+  assert.equal((await before.checkpoint()).seq, 2);
+
+  const archive = memoryArchive();
+  const ra = createReconcilingAuthority({ db, ...base, archive });
+  const stop = ra.startArchive({ interval: 10 });
+  for (let i = 0; i < 100 && ![...archive.objs.keys()].some((k) => k.includes("/snapshot/")); i++) await new Promise((r) => setTimeout(r, 10));
+  stop();
+  await ra.journal.snapshot({ identityOf: async () => null });
+  const snaps = [...archive.objs.keys()].filter((k) => k.includes("/snapshot/"));
+  assert.equal(snaps.length, 2, "a second snapshot at the same seq is a new object");
+  assert.match(snaps[0], /\/snapshot\/0000000000000002\.r\d{16}\.json$/);
+
+  const ra2 = createReconcilingAuthority({ db: sqlite(), ...base, archive });
+  const out = await ra2.restoreFromArchive();
+  assert.equal(out.rows, 2);
+  assert.deepEqual([...(await ra2.linked("vault", "2".repeat(64)))], [ids("b")]);
+});

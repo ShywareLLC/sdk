@@ -119,8 +119,8 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   async function adopt() {
     const s = await journal.live();
     if (s.seq > 0) return;
-    const { rows } = await db.query(`SELECT scoping_id, submission_id FROM ${table} WHERE tenant = $1 AND core = $2 ORDER BY scoping_id, submission_id`, [tenant, core]);
-    for (const r of rows) await journal.add(r.scoping_id, r.submission_id, "adopted");
+    const { rows } = await db.query(`SELECT scoping_id, submission_id, identity_hash FROM ${table} WHERE tenant = $1 AND core = $2 ORDER BY scoping_id, submission_id`, [tenant, core]);
+    for (const r of rows) await journal.add(r.scoping_id, r.submission_id, "adopted", r.identity_hash);
   }
 
   /**
@@ -171,12 +171,16 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
 
   const journalSince = async (after, limit) => { await ensure(); return journal.since(after, limit); };
 
+  /** A row's identity hash from the table, for a snapshot to seal a row adopted without a copy. */
+  const identityOf = async (scope, id) => (await db.query(`SELECT identity_hash FROM ${table} WHERE tenant = $1 AND core = $2 AND scoping_id = $3 AND submission_id = $4 LIMIT 1`,
+    [tenant, core, scope, id])).rows[0]?.identity_hash;
+
   /** Uploads to the archive every interval and snapshots every snapshotEvery; returns stop(). */
   function startArchive({ interval = 5000, snapshotEvery = 86_400_000 } = {}) {
     if (!archive) throw new Error("startArchive: no archive");
     let last = 0, stopped = false;
     const tick = async () => {
-      try { await ensure(); await journal.catchUp(); if (Date.now() - last >= snapshotEvery) { await journal.snapshot(); last = Date.now(); } }
+      try { await ensure(); await journal.catchUp(); if (Date.now() - last >= snapshotEvery) { await journal.snapshot({ identityOf }); last = Date.now(); } }
       catch (e) { console.error(`reconciling authority archive: ${e.message}`); }
       if (!stopped) timer = setTimeout(tick, interval).unref?.() ?? timer;
     };

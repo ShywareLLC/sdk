@@ -53,7 +53,11 @@ const SEAL_DOMAIN = "shyware-ra-archive-seal-v1\0";
 const rowAAD = (label, scope, id) => Buffer.from(["shyware-ra-archive-row-v1", label, scope, id].join("\0"));
 const pad = (n) => String(n).padStart(16, "0");
 const eventName = (label, seq) => `${label}/journal/${pad(seq)}.json`;
-const snapshotName = (label, seq) => `${label}/snapshot/${pad(seq)}.json`;
+// A snapshot's name carries its time, so a later snapshot at the same seq (one
+// that seals rows adopted without a copy, or the next day's) is a new object
+// in a write-once bucket. ".r" sorts after the older "<seq>.json" names, and
+// the seq still sorts first: the last name is the latest snapshot.
+const snapshotName = (label, seq, at) => `${label}/snapshot/${pad(seq)}.r${pad(at)}.json`;
 const seqOf = (name) => Number(name.slice(name.lastIndexOf("/") + 1, -5));
 
 /** The archive key, from the RA's 32-byte ML-DSA-65 seed (hex): seal, open. */
@@ -226,8 +230,12 @@ function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_jo
     s.sealed = sealed;
     s.archived = state?.archived ?? 0;
     if (archive && !state) {
-      const names = await archive.list(`${label}/journal/`);
-      if (names.length) s.archived = Math.max(s.archived, seqOf(names[names.length - 1]));
+      // An archive outage mustn't take the journal or its checkpoint down: the
+      // checkpoint then shows archived_seq behind seq, which the witness flags.
+      try {
+        const names = await archive.list(`${label}/journal/`);
+        if (names.length) s.archived = Math.max(s.archived, seqOf(names[names.length - 1]));
+      } catch (e) { console.error(`linkage journal archive: ${e.message}`); }
     }
     return (state = s);
   }
@@ -264,15 +272,26 @@ function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_jo
     }
   });
 
-  /** A signed snapshot of the live linkage at the current seq. */
-  const snapshot = () => serial(async () => {
+  /**
+   * A signed snapshot of the live linkage at the current seq. identityOf(scope,
+   * id) gives a row's identity hash from the RA's own table, for rows whose
+   * event carries no sealed copy (adopted before 0.13.96): they are sealed here.
+   */
+  const snapshot = ({ identityOf } = {}) => serial(async () => {
     if (!archive || !sign) throw new Error("linkage journal: no archive or no RA key to sign with");
     const s = await load();
+    const ak = await archiveKey;
+    if (identityOf && ak) for (const [scope, ids] of s.live) for (const id of ids) {
+      const k = `${scope}\0${id}`;
+      if (s.sealed.get(k)) continue;
+      const ih = await identityOf(scope, id);
+      if (ih) s.sealed.set(k, ak.seal(label, scope, id, ih));
+    }
     const rows = [];
     for (const [scope, ids] of [...s.live].sort()) for (const id of [...ids].sort()) rows.push({ scope, submission_id: id, ...(s.sealed.get(`${scope}\0${id}`) ? { sealed: s.sealed.get(`${scope}\0${id}`) } : {}) });
     const snap = { v: "shyware-ra-snapshot-v1", tenant: label, seq: s.seq, head: s.head, at: now(), rows };
     snap.sig = Buffer.from(await sign(snapshotMessage(snap))).toString("hex");
-    try { await archive.put(snapshotName(label, s.seq), JSON.stringify(snap)); } catch (err) { if (err.code !== "exists") throw err; }
+    try { await archive.put(snapshotName(label, s.seq, snap.at), JSON.stringify(snap)); } catch (err) { if (err.code !== "exists") throw err; }
     return snap;
   });
 
