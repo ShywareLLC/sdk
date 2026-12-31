@@ -60,6 +60,12 @@ const PRESETS = Object.freeze({
       vote: ["lender"],
       approve_remittance: ["remittance_approver"],
       confirm_goal: ["lender"],
+      // Org recipients (orgKeys + sealedProgram recipient "org"): the lender opens its contracts,
+      // reads the sealed commitments made to it and acts on them; the platform reads none of it.
+      open_item: ["author", "admin", "lender"],
+      read_sealed: ["author", "admin", "lender", "remittance_approver"],
+      act: ["author", "admin", "lender", "remittance_approver"],
+      manage_org_key: ["author", "admin"],
       invite: ["author", "admin"],
       set_role: ["author", "admin"],
       remove: ["author", "admin"],
@@ -79,10 +85,31 @@ const PRESETS = Object.freeze({
       open_inbox: ["author", "admin", "desk"],
       reply: ["author", "admin", "desk"],
       manage_desk_key: ["author", "admin"],
+      read_sealed: ["author", "admin", "desk"],
+      manage_org_key: ["author", "admin"],
       invite: ["author", "admin"],
       set_role: ["author", "admin"],
       remove: ["author", "admin"],
       view_members: ["author", "admin", "desk"],
+      list: ["author", "admin"],
+    }),
+  }),
+  // A seller on a private lot market (shylots-yard, shylots-v1): the seller opens its lots,
+  // reads the sealed bids on them and awards by the lot's fixed rule. Bidders are never members.
+  lots: Object.freeze({
+    contract: "shylots-v1",
+    roles: [...BASE_ROLES, "seller"],
+    weighted: false,
+    grant: ["role"],
+    actions: Object.freeze({
+      open_item: ["author", "admin", "seller"],
+      read_sealed: ["author", "admin", "seller"],
+      act: ["author", "admin", "seller"],
+      manage_org_key: ["author", "admin"],
+      invite: ["author", "admin"],
+      set_role: ["author", "admin"],
+      remove: ["author", "admin"],
+      view_members: ["author", "admin", "seller"],
       list: ["author", "admin"],
     }),
   }),
@@ -375,6 +402,13 @@ function createOrgRoles({ db, tenant, presets = PRESETS, defaultPreset, table = 
     authorize,
     membership,
     org,
+    presetOf,
+    /** Every member's reference and role, for server-side modules (orgKeys); never served as is. */
+    async getOrgAsSystem(orgId) {
+      await org(orgId);
+      const { rows } = await db.query(`SELECT uid, role FROM ${T.members} WHERE tenant = $1 AND org_id = $2 ORDER BY joined_at`, [tenant, orgId]);
+      return { org_id: orgId, members: rows.map((r) => ({ member_id: memberRef(tenant, orgId, r.uid), role: r.role })) };
+    },
   };
 }
 
