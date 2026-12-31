@@ -104,7 +104,7 @@ const MAX_SEALED = 64 * 1024;
  *   refSecret:    32+ bytes (hex) only this server holds; owner refs are HMACs under it
  *   relay:        async ({from, to, subject, text}) => {id} sends internet mail (omit: outbound off)
  */
-function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, query, relay = null, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
+function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, query, relay = null, raSeed, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createTenantMail: tenant is required");
   const premium = Boolean(chainId || authorityKey);
   if (premium && !/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantMail: chainId (shyconfig app.chain_id) is required for the ledger tier");
@@ -116,7 +116,8 @@ function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, qu
   const secret = Buffer.from(refSecret, "hex");
   let ready;
   const migrate = () => (ready ||= (async () => { for (const sql of SCHEMA) await query(sql, []); })().catch((e) => { ready = null; throw e; }));
-  const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "mail", ledgerCore: "chat", apiBase, fetchImpl });
+  // raSeed (32-byte hex): signs the linkage checkpoints and archives the journal; no recovery.
+  const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "mail", ledgerCore: "chat", apiBase, fetchImpl, ...(raSeed ? { archiveSeedHex: raSeed } : {}) });
   const ownerRef = (uid) => crypto.createHmac("sha256", secret).update(`shymail-owner-v1\0${tenant}\0${uid}`).digest("hex");
   const isLocal = (address) => String(address).toLowerCase().endsWith("@" + domain);
 

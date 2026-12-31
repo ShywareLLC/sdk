@@ -97,6 +97,7 @@ test("locked archive drill: the operator wipes the RA's tables; the archive rebu
   const db = sqlite();
   const ra = createReconcilingAuthority({ db, ...opts });
   const q = (sid, ih, scope = "vault") => ra.onQueued({ op: "replace", scoping_id: scope, identity_hash: ih, submission_id: sid });
+  const q2 = (r, sid, ih, scope = "vault") => r.onQueued({ op: "replace", scoping_id: scope, identity_hash: ih, submission_id: sid });
   await q(ids("a"), "1".repeat(64));
   await q(ids("b"), "2".repeat(64));
   await ra.journal.snapshot();
@@ -116,10 +117,23 @@ test("locked archive drill: the operator wipes the RA's tables; the archive rebu
   assert.deepEqual([...(await ra2.linked("vault", "1".repeat(64)))], [ids("a")]);
   assert.deepEqual([...(await ra2.linked("vault-2", "3".repeat(64)))], [ids("c")]);
   assert.equal((await ra2.linked("vault", "2".repeat(64))).size, 0, "the erased row stays erased");
+  // The journal is re-based: it continues the archived head, no rollback, no unjournaled rows.
+  const after = await ra2.checkpoint();
+  assert.equal(after.seq, before.seq);
+  assert.equal(after.head, before.head);
+  assert.deepEqual(after.mismatches, []);
+  await q2(ra2, ids("d"), "4".repeat(64));
+  assert.equal((await ra2.checkpoint()).seq, before.seq + 1, "it journals on from the archived head");
+  await assert.rejects(ra2.restoreFromArchive(), /empty journal/, "a journal that has events is never overwritten");
+  // Public events are small and hold no sealed copy; sealed copies are over 1 KiB (the lifecycle expires those).
+  for (const [name, body] of archive.objs) {
+    if (name.includes("/events/")) assert.ok(body.length <= 1024 && !String(body).includes("sealed"), `${name} is public but holds a sealed copy`);
+    if (name.includes("/sealed/") || name.includes("/snapshot/")) assert.ok(body.length > 1024, `${name} would not expire`);
+  }
 
   // Another RA's seed can't open it.
   const other = await archiveKeyFromSeed(crypto.randomBytes(32).toString("hex"));
-  const sealedEvent = JSON.parse(String(archive.objs.get("keybox/store/journal/0000000000000001.json")));
+  const sealedEvent = JSON.parse(String(archive.objs.get("keybox/store/sealed/0000000000000001.json")));
   assert.throws(() => other.open("keybox/store", "vault", ids("a"), sealedEvent.sealed));
   if (process.env.RA_ARCHIVE_DUMP) require("node:fs").writeFileSync(process.env.RA_ARCHIVE_DUMP, JSON.stringify({ seed, objs: Object.fromEntries([...archive.objs].map(([k, v]) => [k, String(v)])) }));
 });
@@ -165,4 +179,18 @@ test("rows adopted before the archive existed are sealed by the next snapshot an
   const out = await ra2.restoreFromArchive();
   assert.equal(out.rows, 2);
   assert.deepEqual([...(await ra2.linked("vault", "2".repeat(64)))], [ids("b")]);
+});
+
+test("a linkage-only RA given a seed signs its checkpoints and archives, without recovery", async () => {
+  const seed = crypto.randomBytes(32).toString("hex");
+  const archive = memoryArchive();
+  const ra = createReconcilingAuthority({ db: sqlite(), tenant: "scytale", core: "chat", archiveSeedHex: seed, archive });
+  assert.equal(ra.reconcilePubKeyHex, null, "no recovery key");
+  await ra.onQueued({ op: "replace", scoping_id: "c-1", identity_hash: "5".repeat(64), submission_id: ids("e") });
+  const c = await ra.checkpoint();
+  assert.ok(c.sig && c.ra_pub_key === ra.journalPubKeyHex, "the checkpoint is signed by the journal key");
+  assert.equal(c.archived_seq, 1);
+  await assert.rejects(ra.recoveryTarget({}), /no reconciling authority/);
+  const ra2 = createReconcilingAuthority({ db: sqlite(), tenant: "scytale", core: "chat", archiveSeedHex: seed, archive });
+  assert.equal((await ra2.restoreFromArchive()).rows, 1);
 });

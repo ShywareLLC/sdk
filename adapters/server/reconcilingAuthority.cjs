@@ -107,13 +107,17 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   // every RA with a seed on that host archives to it and starts the uploader.
   // An RA without a seed (linkage only) can't seal rows, so it keeps its journal
   // and checkpoint but has no archive.
-  const envBucket = archive === undefined && seedHex && ra ? process.env.RA_LINKAGE_ARCHIVE_BUCKET : undefined;
+  // The journal key signs checkpoints and snapshots. It is the recovery key
+  // when there is one; a linkage-only RA (the messenger, mail) given a seed
+  // (archiveSeedHex) gets one without gaining recovery.
+  const journalKey = ra || (seedHex ? mldsa.privateKey(seedHex, "createReconcilingAuthority: archiveSeedHex") : null);
+  const envBucket = archive === undefined && journalKey ? process.env.RA_LINKAGE_ARCHIVE_BUCKET : undefined;
   if (envBucket) archive = s3Archive({ bucket: envBucket, region: process.env.RA_LINKAGE_ARCHIVE_REGION || "us-east-1" });
-  if (archive && (!seedHex || !ra)) throw new Error("createReconcilingAuthority: an archive needs the RA's seed (reconcileKey as seed hex, or archiveSeedHex) and enclavePubKeyHex");
+  if (archive && !seedHex) throw new Error("createReconcilingAuthority: an archive needs the RA's seed (reconcileKey as seed hex, or archiveSeedHex)");
   const archiveKey = archive ? archiveKeyFromSeed(seedHex) : undefined;
   archiveKey?.catch(() => {});
   const journal = createLinkageJournal({ db, tenant, core, table: `${table}_journal`, now, archive, archiveKey,
-    sign: ra ? (m) => crypto.sign(null, m, ra) : undefined });
+    sign: journalKey ? (m) => crypto.sign(null, m, journalKey) : undefined });
 
   /** A table that predates the journal is adopted once, when the journal is empty. */
   async function adopt() {
@@ -166,7 +170,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     const stored = {};
     for (const r of rows) (stored[r.scoping_id] ||= []).push(r.submission_id);
     return auditCheckpoint(journal, stored, { label: `${tenant}/${core}`, now,
-      ...(ra ? { sign: (m) => crypto.sign(null, m, ra), publicKeyHex: mldsa.rawPublicHex(ra) } : {}) });
+      ...(journalKey ? { sign: (m) => crypto.sign(null, m, journalKey), publicKeyHex: mldsa.rawPublicHex(journalKey) } : {}) });
   }
 
   const journalSince = async (after, limit) => { await ensure(); return journal.since(after, limit); };
@@ -189,13 +193,17 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   }
 
   /**
-   * After the linkage table is lost: rebuilds it from the archive (the signed
-   * snapshot, then every event after it; erased rows stay erased).
+   * After the linkage tables are lost: rebuilds the journal from the archive's
+   * public events (it continues the archived head, so the witness sees no
+   * rollback and the checkpoint no unjournaled rows), then the table from the
+   * sealed copies. The journal table must be empty. Erasures stay erased.
    */
   async function restoreFromArchive() {
     if (!archive) throw new Error("restoreFromArchive: no archive");
-    await ensure();
-    const out = await restore({ archive, label: `${tenant}/${core}`, key: await archiveKey, raPublicKey: crypto.createPublicKey(ra) });
+    const out = await restore({ archive, label: `${tenant}/${core}`, key: await archiveKey, raPublicKey: crypto.createPublicKey(journalKey), rebase: true });
+    await journal.rebase(out.events);
+    ready = undefined;
+    await ensure(); // the journal is no longer empty, so nothing is adopted
     for (const r of out.rows) await db.query(`INSERT INTO ${table} (tenant, core, scoping_id, identity_hash, submission_id, queued_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
       [tenant, core, r.scope, r.identity_hash, r.submission_id, now()]);
     return { head: out.head, seq: out.seq, rows: out.rows.length };
@@ -309,7 +317,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
 
   if (envBucket) startArchive();
 
-  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, archived: !!archive, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
+  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, archived: !!archive, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null, journalPubKeyHex: journalKey ? mldsa.rawPublicHex(journalKey) : null };
 }
 
 /**

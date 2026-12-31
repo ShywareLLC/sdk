@@ -52,7 +52,23 @@ const KEM_DOMAIN = "shyware-ra-archive-kem-v1\0";
 const SEAL_DOMAIN = "shyware-ra-archive-seal-v1\0";
 const rowAAD = (label, scope, id) => Buffer.from(["shyware-ra-archive-row-v1", label, scope, id].join("\0"));
 const pad = (n) => String(n).padStart(16, "0");
-const eventName = (label, seq) => `${label}/journal/${pad(seq)}.json`;
+// Archive layout (as core services/reconcile/archive.go). An event's public
+// part (no identity) is kept under events/; its sealed identity hash goes to
+// sealed/ and, like snapshots, expires after 31 days, so an erased row's
+// identity really goes while the journal's history stays restorable (the
+// bucket expires objects over 1 KiB only). journal/ is the layout before
+// 2026-12-31, with the sealed copy inline; restore reads it.
+const eventName = (label, seq) => `${label}/events/${pad(seq)}.json`;
+const sealedName = (label, seq) => `${label}/sealed/${pad(seq)}.json`;
+/** Puts an event: its sealed copy (if any) first, then the public part. */
+async function putEvent(archive, label, e) {
+  if (e.sealed) {
+    try { await archive.put(sealedName(label, e.seq), JSON.stringify({ seq: e.seq, scope: e.scope, submission_id: e.submission_id, sealed: e.sealed })); }
+    catch (err) { if (err.code !== "exists") throw err; }
+  }
+  const { sealed, ...pub } = e;
+  await archive.put(eventName(label, e.seq), JSON.stringify(pub));
+}
 // A snapshot's name carries its time, so a later snapshot at the same seq (one
 // that seals rows adopted without a copy, or the next day's) is a new object
 // in a write-once bucket. ".r" sorts after the older "<seq>.json" names, and
@@ -135,29 +151,49 @@ function s3Archive({ bucket, region = "us-east-1", client } = {}) {
  * replayed and checked. Returns {head, seq, rows:[{scope, submission_id,
  * identity_hash}]}; erased rows aren't in it.
  */
-async function restore({ archive, label, key, raPublicKey }) {
+async function restore({ archive, label, key, raPublicKey, rebase = false }) {
+  let snap = null;
   const snaps = await archive.list(`${label}/snapshot/`);
-  let head = GENESIS, seq = 0;
-  const live = new Map(), sealed = new Map();
   if (snaps.length) {
-    const s = JSON.parse(String(await archive.get(snaps[snaps.length - 1])));
-    if (s.tenant !== label || !crypto.verify(null, snapshotMessage(s), raPublicKey, Buffer.from(s.sig, "hex"))) throw new Error("restore: the snapshot isn't the RA's");
-    for (const r of s.rows) { (live.get(r.scope) || live.set(r.scope, new Set()).get(r.scope)).add(r.submission_id); sealed.set(`${r.scope}\0${r.submission_id}`, r.sealed); }
-    head = s.head; seq = s.seq;
+    snap = JSON.parse(String(await archive.get(snaps[snaps.length - 1])));
+    if (snap.tenant !== label || !crypto.verify(null, snapshotMessage(snap), raPublicKey, Buffer.from(snap.sig, "hex"))) throw new Error("restore: the snapshot isn't the RA's");
   }
-  for (const name of await archive.list(`${label}/journal/`)) {
-    if (seqOf(name) <= seq) continue;
-    const e = JSON.parse(String(await archive.get(name)));
+  // Public events (events/, then the older journal/ for a seq not there), sealed copies (sealed/, inline, snapshot).
+  const events = new Map(), sealedBySeq = new Map();
+  for (const prefix of ["events", "journal"]) for (const name of await archive.list(`${label}/${prefix}/`)) {
+    const n = seqOf(name);
+    if (events.has(n)) continue;
+    const { sealed, ...e } = JSON.parse(String(await archive.get(name)));
+    if (sealed) sealedBySeq.set(e.seq, sealed);
+    events.set(n, e);
+  }
+  for (const name of await archive.list(`${label}/sealed/`)) { const c = JSON.parse(String(await archive.get(name))); sealedBySeq.set(c.seq, c.sealed); }
+  const snapSealed = new Map((snap?.rows || []).map((r) => [`${r.scope}\0${r.submission_id}`, r.sealed || ""]));
+
+  let head = GENESIS, seq = 0;
+  const live = new Map(), sealed = new Map(), replayed = [];
+  if (!events.has(1) || !rebase) {
+    if (rebase) throw new Error("restore: the archive's public history doesn't start at seq 1, so the journal can't continue its head");
+    if (snap) {
+      for (const r of snap.rows) { (live.get(r.scope) || live.set(r.scope, new Set()).get(r.scope)).add(r.submission_id); sealed.set(`${r.scope}\0${r.submission_id}`, r.sealed || ""); }
+      head = snap.head; seq = snap.seq;
+    }
+  }
+  for (let e = events.get(seq + 1); e; e = events.get(seq + 1)) {
     ({ head, seq } = replay([e], head, seq, live));
-    if (e.kind === "add") sealed.set(`${e.scope}\0${e.submission_id}`, e.sealed); else sealed.delete(`${e.scope}\0${e.submission_id}`);
+    const k = `${e.scope}\0${e.submission_id}`;
+    if (e.kind === "add") sealed.set(k, sealedBySeq.get(e.seq) || ""); else sealed.delete(k);
+    if (rebase) replayed.push({ ...e, sealed: sealedBySeq.get(e.seq) || (e.kind === "add" ? snapSealed.get(k) : "") || "" });
+    if (snap && seq === snap.seq && head !== snap.head) throw new Error("restore: the events don't reach the signed snapshot's head");
   }
+  if (snap && seq < snap.seq) throw new Error(`restore: the archive's events end at ${seq}, before the snapshot at ${snap.seq}`);
   const rows = [];
   for (const [scope, ids] of [...live].sort()) for (const id of [...ids].sort()) {
-    const sl = sealed.get(`${scope}\0${id}`);
+    const sl = sealed.get(`${scope}\0${id}`) || snapSealed.get(`${scope}\0${id}`);
     if (!sl) throw new Error(`restore: ${scope}/${id} was adopted without a sealed copy`);
     rows.push({ scope, submission_id: id, identity_hash: key.open(label, scope, id, sl) });
   }
-  return { head, seq, rows };
+  return { head, seq, rows, ...(rebase ? { events: replayed } : {}) };
 }
 
 /**
@@ -233,7 +269,7 @@ function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_jo
       // An archive outage mustn't take the journal or its checkpoint down: the
       // checkpoint then shows archived_seq behind seq, which the witness flags.
       try {
-        const names = await archive.list(`${label}/journal/`);
+        const names = await archive.list(`${label}/events/`);
         if (names.length) s.archived = Math.max(s.archived, seqOf(names[names.length - 1]));
       } catch (e) { console.error(`linkage journal archive: ${e.message}`); }
     }
@@ -252,7 +288,7 @@ function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_jo
     s.head = e.head; s.seq = e.seq;
     if (kind === "add") s.sealed.set(`${scope}\0${id}`, e.sealed || ""); else s.sealed.delete(`${scope}\0${id}`);
     if (archive && s.archived === e.seq - 1) {
-      try { await Promise.race([archive.put(eventName(label, e.seq), JSON.stringify(e)), new Promise((_, r) => setTimeout(() => r(new Error("archive timeout")), 3000).unref?.())]); s.archived = e.seq; }
+      try { await Promise.race([putEvent(archive, label, e), new Promise((_, r) => setTimeout(() => r(new Error("archive timeout")), 3000).unref?.())]); s.archived = e.seq; }
       catch { /* catchUp() uploads it */ }
     }
     return e;
@@ -266,7 +302,7 @@ function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_jo
       const batch = await since(s.archived, 500, { withSealed: true });
       if (!batch.length) return s.archived;
       for (const e of batch) {
-        try { await archive.put(eventName(label, e.seq), JSON.stringify(e)); } catch (err) { if (err.code !== "exists") throw err; }
+        try { await putEvent(archive, label, e); } catch (err) { if (err.code !== "exists") throw err; }
         s.archived = e.seq;
       }
     }
@@ -306,7 +342,25 @@ function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_jo
   });
   const live = () => serial(async () => { const archived = state?.archived; state = undefined; const s = await load(); if (archived > s.archived) s.archived = archived; return s; });
 
-  return { since, add, erase, eraseScope, live, catchUp, snapshot, tenant, core, label };
+  /**
+   * After a restore: writes the archive's events into an empty journal table,
+   * checking each head, so the journal continues at the archived head.
+   */
+  const rebase = (events) => serial(async () => {
+    await ensure();
+    if ((await since(0, 1)).length) throw new Error("linkage journal: rebase needs an empty journal");
+    let head = GENESIS, seq = 0;
+    for (const e of events) {
+      if (e.seq !== seq + 1 || journalHead(head, e) !== e.head) throw new Error(`linkage journal: rebase event ${e.seq} doesn't chain`);
+      await db.query(`INSERT INTO ${table} (tenant, core, seq, kind, scope, submission_id, reason, at, head, sealed) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [tenant, core, e.seq, e.kind, e.scope, e.submission_id, e.reason || "", e.at, e.head, e.sealed || ""]);
+      head = e.head; seq = e.seq;
+    }
+    state = undefined;
+    return { head, seq };
+  });
+
+  return { since, add, erase, eraseScope, live, catchUp, snapshot, rebase, tenant, core, label };
 }
 
 /**

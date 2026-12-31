@@ -52,7 +52,7 @@ const SCHEMA = [
  *   sealerSecret: 32+ bytes (hex) only this server holds; every conversation key derives from it
  *   query: async (sql, params) => {rows} (CockroachDB / Postgres)
  */
-function createTenantChat({ tenant, chainId, authorityKey, sealerSecret, query, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
+function createTenantChat({ tenant, chainId, authorityKey, sealerSecret, query, raSeed, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createTenantChat: tenant is required");
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantChat: chainId (shyconfig app.chain_id) is required");
   if (!/^[0-9a-f]{64,}$/i.test(sealerSecret || "")) throw new Error("createTenantChat: sealerSecret (32+ bytes, hex) is required");
@@ -62,7 +62,9 @@ function createTenantChat({ tenant, chainId, authorityKey, sealerSecret, query, 
   const secret = Buffer.from(sealerSecret, "hex");
   let ready;
   const migrate = () => (ready ||= (async () => { for (const sql of SCHEMA) await query(sql, []); })().catch((e) => { ready = null; throw e; }));
-  const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "chat", apiBase, fetchImpl });
+  // raSeed (32-byte hex): the linkage RA signs its checkpoints and archives its
+  // journal with it. It gives no recovery: chat entries are per message.
+  const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "chat", apiBase, fetchImpl, ...(raSeed ? { archiveSeedHex: raSeed } : {}) });
 
   const memberRef = (uid) => crypto.createHmac("sha256", secret).update(`shychat-member-v1\0${tenant}\0${uid}`).digest("hex");
   const codeHash = (code) => crypto.createHash("sha256").update(`shychat-invite-v1\0${tenant}\0${code}`).digest("hex");
