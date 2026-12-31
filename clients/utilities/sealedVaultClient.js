@@ -177,6 +177,12 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
     return call("grants", { grant, content_commitment: contentCommitment });
   }
 
+  /** A grant to the recipient's current key (its key may have changed since the last save). */
+  async function regrant(contentCommitment) {
+    try { return (await grantRecipient(contentCommitment))?.already ? null : "reshared"; }
+    catch { return "save_again"; }
+  }
+
   const signed = async (op) => {
     const d = await enrolled();
     const timestamp = now();
@@ -243,12 +249,21 @@ export function createSealedVault({ tenant, bucket, domain, idToken, items = "va
     scope: scopeStr,
     /** The account's vault, or null when it has saved nothing yet. */
     async load() {
+      api.recipientNotice = null;
       const commitment = await takeOver();
       if (!commitment) return null;
       const v = await opened(await call("open", await signed("open")));
-      if (resealed && v) { resealed = false; await api.save(v); } // now under the owner factor
+      if (resealed && v) { resealed = false; await api.save(v); return v; } // now under the owner factor (and granted)
+      if (recipient && v && item) api.recipientNotice = await regrant(commitment);
       return v;
     },
+    /**
+     * Recipient class, after load(): null when the recipient's grant was already current;
+     * "reshared" when the recipient had changed its key since the last save and this load
+     * granted the entry to the new key (nothing for the account to do); "save_again" when that
+     * grant couldn't be made, so the recipient can't read the entry until the account saves it again.
+     */
+    recipientNotice: null,
     /** Adds another passkey (another ecosystem's) for this account's owner factor. */
     async addPasskey() {
       if (!factor) throw new Error("This vault has no owner factor");
@@ -392,6 +407,25 @@ export function createVaultRecipient({ tenant, bucket, idToken, items = "vault",
         const signature = toBase64(await old.owner.sign(await rekeyMessage(dataJSON)));
         return call("POST", "recipient/rekey", { data: JSON.parse(dataJSON), signature });
       }
+    },
+    /** This account's recipient keys, public parts only: {mailbox_id, kem_pub, owner_pub, address}. */
+    async publicKeys() {
+      const k = await keysOf();
+      return { mailbox_id: k.mailboxId, kem_pub: k.kemPubHex, owner_pub: k.ownerPubHex, address: k.address };
+    },
+    /**
+     * Replaces the published keys (which must be this one's) with next's: another recipient client for
+     * the same address under a different key (a new owner factor, an org's new desk key), signed by the
+     * published owner key. Accounts re-grant to the new key the next time they open their entry.
+     */
+    async rekeyTo(next) {
+      const k = await keysOf();
+      const have = await call("GET", "recipient");
+      if (have.kem_pub !== k.kemPubHex || have.owner_pub !== k.ownerPubHex) throw Object.assign(new Error("The published key is not this one's"), { code: "not_owner" });
+      const n = await next.publicKeys();
+      const dataJSON = JSON.stringify({ mailbox_id: have.mailbox_id, version: Number(have.version) + 1, kem_pub: n.kem_pub, owner_pub: n.owner_pub });
+      const signature = toBase64(await k.owner.sign(await rekeyMessage(dataJSON)));
+      return call("POST", "recipient/rekey", { data: JSON.parse(dataJSON), signature });
     },
     /** Whether the published key is this account's. */
     async published() {
