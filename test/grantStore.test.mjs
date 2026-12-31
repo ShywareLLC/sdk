@@ -20,9 +20,9 @@ function memoryDb() {
       return { rows: [...keys.values()].filter((k) => k[col] === a[0]) };
     }
     if (/^INSERT INTO \w+_keys/.test(s)) { keys.set(a[0], { uid: a[0], address: a[1], kem_pub: a[2], owner_pub: a[3] }); return { rows: [] }; }
-    if (/^SELECT owner_uid, item_id, signer, sealed, updated_at FROM \w+_items WHERE owner_uid = \$1/.test(s)) return { rows: items.has(a[0]) ? [items.get(a[0])] : [] };
+    if (/^SELECT owner_uid, item_id, signer, sealed, vouch, updated_at FROM \w+_items WHERE owner_uid = \$1/.test(s)) return { rows: items.has(a[0]) ? [items.get(a[0])] : [] };
     if (/^SELECT owner_uid FROM \w+_items WHERE item_id = \$1/.test(s)) return { rows: [...items.values()].filter((i) => i.item_id === a[0]) };
-    if (/^INSERT INTO \w+_items/.test(s)) { items.set(a[0], { owner_uid: a[0], item_id: a[1], signer: a[2], sealed: a[3], updated_at: t() }); return { rows: [] }; }
+    if (/^INSERT INTO \w+_items/.test(s)) { items.set(a[0], { owner_uid: a[0], item_id: a[1], signer: a[2], sealed: a[3], vouch: a[4], updated_at: t() }); return { rows: [] }; }
     if (/^DELETE FROM \w+_items WHERE owner_uid = \$1/.test(s)) { items.delete(a[0]); return { rows: [] }; }
     if (/^DELETE FROM \w+_reads WHERE grant_id IN/.test(s)) {
       const ids = new Set([...grantRows.values()].filter((g) => g.item_id === a[0]).map((g) => g.grant_id));
@@ -53,6 +53,12 @@ function memoryDb() {
         return i ? { ...g, sealed: i.sealed } : null;
       }).filter(Boolean) };
     }
+    if (/^SELECT g.grant_id, g.grant_json, i.signer, i.vouch FROM/.test(s)) {
+      return { rows: [...grantRows.values()].filter((g) => g.owner_uid === a[0] && g.grantee_uid === a[1] && !g.revoked_at).map((g) => {
+        const i = items.get(a[0]);
+        return i && i.item_id === g.item_id ? { ...g, signer: i.signer, vouch: i.vouch } : null;
+      }).filter(Boolean) };
+    }
     if (/^INSERT INTO \w+_reads/.test(s)) { reads.push({ id: a[0], grant_id: a[1] }); return { rows: [] }; }
     throw new Error('unexpected query: ' + s.slice(0, 120));
   };
@@ -60,19 +66,20 @@ function memoryDb() {
 }
 
 // A minimal app: routes keyed "METHOD path", called with {body, uid}.
-function harness({ released = async () => true } = {}) {
+function harness({ released = async () => true, extra = {} } = {}) {
   const routes = new Map();
   const app = {};
   for (const m of ['get', 'post', 'put', 'delete']) app[m] = (path, h) => routes.set(`${m.toUpperCase()} ${path}`, h);
   const db = memoryDb();
   const campaigns = [{ uid: 'campaign-a', label: 'Campaign A' }, { uid: 'campaign-b', label: 'Campaign B' }];
   const store = mountGrantStore(app, { db, table: 'sol', scope: SCOPE, base: '/api/sol', uidOf: async (req) => req.uid,
-    mayPublishKey: async (uid) => uid.startsWith('campaign-'), granteesFor: async () => campaigns, released });
+    mayPublishKey: async (uid) => uid.startsWith('campaign-'), granteesFor: async () => campaigns, released, ...extra });
   const fetchAs = (uid) => async (url, init = {}) => {
-    const h = routes.get(`${init.method || 'GET'} ${url}`);
+    const [path, qs = ''] = url.split('?');
+    const h = routes.get(`${init.method || 'GET'} ${path}`);
     if (!h) return { ok: false, status: 404, json: async () => ({ error: 'no route' }) };
     let status = 200, body;
-    await h({ uid, body: init.body ? JSON.parse(init.body) : {} }, { set() {}, status(c) { status = c; return this; }, json(v) { body = v; } });
+    await h({ uid, query: Object.fromEntries(new URLSearchParams(qs)), body: init.body ? JSON.parse(init.body) : {} }, { set() {}, status(c) { status = c; return this; }, json(v) { body = v; } });
     return { ok: status < 400, status, json: async () => body };
   };
   const client = (uid) => grants.createGrantStore({ base: '/api/sol', scope: SCOPE, fetchImpl: fetchAs(uid) });
@@ -153,3 +160,43 @@ async function postGrant(fetchAs, uid, grant) {
   const r = await fetchAs(uid)('/api/sol/grants', { method: 'POST', body: JSON.stringify({ grant }) });
   return r.json();
 }
+
+test('a config names one grantee (?for=), vouches for the item signer, and gates its own data with liveGrant', async () => {
+  // Thumbprint's vote shares: any other account may be named; the signer needs the config's vouch.
+  const vouches = new Map(); // uid -> signer the "enclave" vouched for
+  const { client, store, db } = harness({ extra: {
+    mayPublishKey: async () => true,
+    granteesFor: async (uid, req) => (req?.query?.for && req.query.for !== uid ? [{ uid: req.query.for, label: 'Named' }] : []),
+    mayGrantTo: async (owner, grantee) => grantee !== owner,
+    vouchSigner: async ({ uid, signer, vouch }) => vouch === `ok:${uid}` && vouches.get(uid) === signer,
+  } });
+  const bobKeys = await recipientKeys('0b'.repeat(32));
+  await client('bob').register(bobKeys);
+  const owner = '09'.repeat(32);
+  const alice = client('alice');
+  const signer = await alice.signerPubHex(owner);
+  // No vouch, or a vouch for another signer: refused.
+  await assert.rejects(alice.publish(owner, { purpose: 'vote_share' }), { code: 'vouch_required' });
+  vouches.set('alice', signer);
+  await alice.publish(owner, { purpose: 'vote_share' }, { vouch: 'ok:alice' });
+  assert.deepEqual(await alice.grantees(), []);
+  const [bob] = await alice.grantees({ for: 'bob' });
+  assert.equal(bob.address, bobKeys.address);
+  assert.equal(await store.liveGrant('alice', 'bob'), null);
+  const g = await alice.grantTo(owner, bob, 'vote_share');
+  assert.ok(g.grant_id);
+  // The gate: live, re-checked, logged.
+  assert.equal((await store.liveGrant('alice', 'bob')).grant_id, g.grant_id);
+  assert.equal(db.reads.length, 1);
+  assert.equal(await store.liveGrant('bob', 'alice'), null);
+  assert.equal(await store.liveGrant('alice', 'alice'), null);
+  assert.ok(await store.liveGrant('alice', 'bob', { log: false }));
+  assert.equal(db.reads.length, 1);
+  // A vouch that no longer holds (the enclave's statement changed) closes the gate.
+  vouches.set('alice', 'ff');
+  assert.equal(await store.liveGrant('alice', 'bob'), null);
+  vouches.set('alice', signer);
+  // Revoked: closed on the next look.
+  await alice.revoke(owner, g.grant_id);
+  assert.equal(await store.liveGrant('alice', 'bob'), null);
+});

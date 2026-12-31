@@ -87,6 +87,8 @@ function grantStoreSchema(table) {
     `CREATE INDEX IF NOT EXISTS ${table}_grants_grantee ON ${table}_grants (grantee)`,
     `CREATE INDEX IF NOT EXISTS ${table}_grants_owner ON ${table}_grants (owner_uid)`,
     `CREATE TABLE IF NOT EXISTS ${table}_reads (id TEXT PRIMARY KEY, grant_id TEXT NOT NULL, read_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+    // A config that vouches for item signers (vouchSigner) keeps the vouch beside the item, re-checked on every read.
+    `ALTER TABLE ${table}_items ADD COLUMN IF NOT EXISTS vouch TEXT`,
   ];
 }
 
@@ -118,13 +120,19 @@ const parse = (v) => (typeof v === "string" ? JSON.parse(v) : v);
  * @param {string} o.base            route prefix ("/api/solicitations")
  * @param {(req) => Promise<string>} o.uidOf   the signed-in account (throw or return null to refuse)
  * @param {(uid) => Promise<boolean>} [o.mayPublishKey]  who may hold a directory address (default anyone signed in)
- * @param {(uid) => Promise<Array<{uid, label}>>} [o.granteesFor] the accounts an owner may grant to (default none)
+ * @param {(uid, req) => Promise<Array<{uid, label}>>} [o.granteesFor] the accounts an owner may grant to (default none);
+ *                                  req is the GET <base>/keys request, so a config can name one account (?for=)
+ * @param {(ownerUid, granteeUid) => Promise<boolean>} [o.mayGrantTo] whether a grant to that account is allowed
+ *                                  (default: it is in granteesFor(ownerUid))
+ * @param {(o: {uid, signer, vouch}) => Promise<boolean>} [o.vouchSigner] a config's own proof that an item's
+ *                                  signer is the account's (e.g. the IDV enclave's statement); required on
+ *                                  PUT <base>/item {sealed, vouch} and re-checked by liveGrant
  * @param {(o: {grant, ownerUid, granteeUid}) => Promise<boolean>} [o.released] whether a live grant is readable now (default yes)
  * @param {number} [o.maxSealed]     an item's size cap (default 64 KiB)
  * @param {() => number} [o.now]     seconds
  */
 function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = async () => true, granteesFor = async () => [],
-  released = async () => true, maxSealed = 65536, now = () => Math.floor(Date.now() / 1000) } = {}) {
+  mayGrantTo = null, vouchSigner = null, released = async () => true, maxSealed = 65536, now = () => Math.floor(Date.now() / 1000) } = {}) {
   if (typeof db?.query !== "function" || !IDENT.test(table || "") || typeof scope !== "string" || !scope || typeof base !== "string" || typeof uidOf !== "function") {
     throw new Error("mountGrantStore: db, table, scope, base and uidOf are required");
   }
@@ -134,7 +142,10 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
     return String(uid);
   };
   const keyRow = async (where, v) => (await db.query(`SELECT uid, address, kem_pub, owner_pub FROM ${table}_keys WHERE ${where} = $1`, [v])).rows[0] || null;
-  const itemRow = async (uid) => (await db.query(`SELECT owner_uid, item_id, signer, sealed, updated_at FROM ${table}_items WHERE owner_uid = $1`, [uid])).rows[0] || null;
+  const itemRow = async (uid) => (await db.query(`SELECT owner_uid, item_id, signer, sealed, vouch, updated_at FROM ${table}_items WHERE owner_uid = $1`, [uid])).rows[0] || null;
+  const allowed = async (ownerUid, granteeUid) => (mayGrantTo ? Boolean(await mayGrantTo(ownerUid, granteeUid))
+    : (await granteesFor(ownerUid)).some((x) => String(x?.uid) === granteeUid));
+  const vouched = async (uid, signer, vouch) => !vouchSigner || (typeof vouch === "string" && vouch.length <= 16384 && Boolean(await vouchSigner({ uid, signer, vouch })));
   const dropGrants = async (itemId) => {
     await db.query(`DELETE FROM ${table}_reads WHERE grant_id IN (SELECT grant_id FROM ${table}_grants WHERE item_id = $1)`, [itemId]);
     await db.query(`DELETE FROM ${table}_grants WHERE item_id = $1`, [itemId]);
@@ -158,7 +169,7 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
   app.get(`${base}/keys`, reply(async (req) => {
     const uid = await caller(req);
     const out = [];
-    for (const g of await granteesFor(uid)) {
+    for (const g of await granteesFor(uid, req)) {
       const k = g?.uid && g.uid !== uid ? await keyRow("uid", String(g.uid)) : null;
       if (k) out.push({ address: k.address, kem_pub: k.kem_pub, label: String(g.label || "").slice(0, 120) });
     }
@@ -181,9 +192,12 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
     if (was && was.item_id === it.item_id && was.signer !== it.signer) refuse(403, "only the item's signer replaces it", "not_owner");
     const taken = (await db.query(`SELECT owner_uid FROM ${table}_items WHERE item_id = $1`, [it.item_id])).rows[0];
     if (taken && taken.owner_uid !== uid) refuse(409, "that item id is taken", "item_taken");
+    const vouch = vouchSigner ? req.body?.vouch : null;
+    if (!(await vouched(uid, it.signer, vouch))) refuse(403, "the item's signer isn't vouched for this account", "vouch_required");
     if (was && was.item_id !== it.item_id) await dropGrants(was.item_id);
-    await db.query(`INSERT INTO ${table}_items (owner_uid, item_id, signer, sealed, updated_at) VALUES ($1, $2, $3, $4, now())
-      ON CONFLICT (owner_uid) DO UPDATE SET item_id = excluded.item_id, signer = excluded.signer, sealed = excluded.sealed, updated_at = now()`, [uid, it.item_id, it.signer, sealed]);
+    await db.query(`INSERT INTO ${table}_items (owner_uid, item_id, signer, sealed, vouch, updated_at) VALUES ($1, $2, $3, $4, $5, now())
+      ON CONFLICT (owner_uid) DO UPDATE SET item_id = excluded.item_id, signer = excluded.signer, sealed = excluded.sealed, vouch = excluded.vouch, updated_at = now()`,
+      [uid, it.item_id, it.signer, sealed, vouch]);
     return { ok: true, item_id: it.item_id, grants_ended: Boolean(was && was.item_id !== it.item_id) };
   }));
 
@@ -202,7 +216,7 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
     if (!it || it.item_id !== g.item_id || it.signer !== g.signer) refuse(403, "only the item's owner grants it", "not_owner");
     const grantee = await keyRow("address", g.grantee);
     if (!grantee) refuse(404, "no key here has that address", "no_grantee");
-    if (!(await granteesFor(uid)).some((x) => String(x?.uid) === grantee.uid)) refuse(403, "this item can't be granted to that account", "grantee_refused");
+    if (grantee.uid === uid || !(await allowed(uid, grantee.uid))) refuse(403, "this item can't be granted to that account", "grantee_refused");
     const have = await db.query(`SELECT grant_id FROM ${table}_grants WHERE item_id = $1 AND grantee = $2 AND revoked_at IS NULL`, [g.item_id, g.grantee]);
     if (have.rows[0]) return { ok: true, grant_id: have.rows[0].grant_id, already: true };
     await db.query(`INSERT INTO ${table}_grants (grant_id, item_id, owner_uid, grantee, grantee_uid, purpose, grant_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, now())`,
@@ -251,13 +265,32 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
     return { items, held };
   }));
 
+  /**
+   * The owner's live grant to an account (any address it held), checked again here -- the grant's
+   * signature by the current item's signer, and that signer's vouch -- and logged as a read
+   * (log: false to only look); null when there is none. A gate for data the consumer serves itself.
+   */
+  async function liveGrant(ownerUid, granteeUid, { log = true } = {}) {
+    if (!ownerUid || !granteeUid || String(ownerUid) === String(granteeUid)) return null;
+    const { rows } = await db.query(`SELECT g.grant_id, g.grant_json, i.signer, i.vouch FROM ${table}_grants g JOIN ${table}_items i ON i.item_id = g.item_id
+      WHERE g.owner_uid = $1 AND g.grantee_uid = $2 AND i.owner_uid = $1 AND g.revoked_at IS NULL ORDER BY g.created_at DESC`, [String(ownerUid), String(granteeUid)]);
+    for (const r of rows) {
+      const g = parse(r.grant_json);
+      if (g?.signer !== r.signer || g.scope !== scope || !mldsa.verify(g.signer, grantMessage(g), g.sig)) continue;
+      if (!(await vouched(String(ownerUid), r.signer, r.vouch))) continue;
+      if (log) await db.query(`INSERT INTO ${table}_reads (id, grant_id, read_at) VALUES ($1, $2, now())`, [crypto.randomUUID(), r.grant_id]);
+      return g;
+    }
+    return null;
+  }
+
   /** Creates the store's tables (idempotent). */
   async function init() { for (const q of grantStoreSchema(table)) await db.query(q); }
 
   /** An account's erasure: its item (with grants and reads), grants made to it, and its directory key. */
   async function forget(uid) { for (const [q, args] of forgetQueries(table, uid)) await db.query(q, args); }
 
-  return { init, forget, scope };
+  return { init, forget, liveGrant, scope };
 }
 
 module.exports = { GRANT_CONTRACT, ITEM_CONTRACT, grantMessage, revokeMessage, accessMessage, answerMessage, directoryMessage, addressOf, itemOf, checkGrant,

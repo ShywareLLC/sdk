@@ -148,16 +148,21 @@ export function createGrantStore({ base, scope, headers = async () => ({}), fetc
     scope,
     /** The account's own item, opened: {itemId, itemKeyHex, entry} or null. */
     async item(ownerKeyHex) { return (mine = await ownItem(ownerKeyHex)); },
-    /** Seals entry as the account's item, keeping the item (and so its grants) when it opens. */
-    async publish(ownerKeyHex, entry) {
+    /** The item signer's public key (hex), for a config that vouches for it (mountGrantStore vouchSigner). */
+    async signerPubHex(ownerKeyHex) { return (await grantSigner(ownerKeyHex)).publicKeyHex; },
+    /**
+     * Seals entry as the account's item, keeping the item (and so its grants) when it opens.
+     * vouch: the config's proof that the signer is this account's, when the store asks for one.
+     */
+    async publish(ownerKeyHex, entry, { vouch } = {}) {
       const was = mine || (await ownItem(ownerKeyHex));
       const it = was ? { itemId: was.itemId, itemKeyHex: was.itemKeyHex } : newItem();
-      await call("PUT", "/item", { sealed: await sealItem(ownerKeyHex, scope, it, entry) });
+      await call("PUT", "/item", { sealed: await sealItem(ownerKeyHex, scope, it, entry), ...(vouch ? { vouch } : {}) });
       mine = { ...it, entry };
       return mine;
     },
-    /** The addresses this account may grant to: [{address, kem_pub, label}]. */
-    async grantees() { return (await call("GET", "/keys")).grantees || []; },
+    /** The addresses this account may grant to: [{address, kem_pub, label}]; {for: uid} names one account, where the store allows it. */
+    async grantees({ for: forUid } = {}) { return (await call("GET", forUid ? `/keys?for=${encodeURIComponent(forUid)}` : "/keys")).grantees || []; },
     async grantTo(ownerKeyHex, grantee, purpose) {
       const it = mine || (await ownItem(ownerKeyHex));
       if (!it) throw Object.assign(new Error("Publish the item first"), { code: "no_item" });
