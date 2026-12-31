@@ -1,6 +1,6 @@
 {
   "name": "@shyware/sdk",
-  "version": "0.13.99",
+  "version": "0.13.100",
   "description": "Structurally anonymous distributed-ledger protocol SDK. Non-linkability by write architecture — not policy.",
   "type": "module",
   "main": "./index.js",

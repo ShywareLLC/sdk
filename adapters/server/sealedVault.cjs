@@ -247,6 +247,23 @@ function mountSealedVault(app, o) {
       return (await directory()) || refuse(502, "the ledger has not published the key yet", "ledger_unavailable");
     }, 201));
 
+    // The recipient replaces its published keys (the owner factor came on): signed by the published owner key,
+    // for the next version; the ledger checks it (shychat tx 8).
+    app.post(`${base}/recipient/rekey`, reply(async (req) => {
+      await recipientUid(req);
+      const b = req.body || {};
+      const have = await directory();
+      if (!have) refuse(404, "the recipient has not published a key yet", "no_recipient");
+      if (b.data?.mailbox_id !== have.mailbox_id) refuse(400, "a rekey names the published entry", "invalid_rekey");
+      await mail.rekey({ data: b.data, signature: b.signature });
+      for (let i = 0; i < 20; i++) {
+        const e = await directory();
+        if (e?.kem_pub === b.data.kem_pub) return e;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      refuse(502, "the ledger has not published the new key yet", "ledger_unavailable");
+    }));
+
     /** The commitments every live entry names. */
     async function liveCommitments() {
       const res = await fetchImpl(`${apiBase}/v1/${TENANT}/store/query/records/${encodeURIComponent(bucket)}`);

@@ -40,7 +40,7 @@ import { canonical } from "./ballotRules.js";
 import { sha256, sha256Hex, toBase64, fromBase64, fromHex, concat } from "./encoding.js";
 import { ownerKeysFor, storeSealScope } from "./splitKey.js";
 import { passkeyFactor } from "./ownerFactor.js";
-import { mailKeysFromSeed } from "./mailClient.js";
+import { mailKeysFromSeed, rekeyMessage } from "./mailClient.js";
 import { keyFromSeed } from "./mldsa.js";
 import { accessMessage, addressOf, answerMessage, itemOf, makeGrant, newItem, openAnswer, openGrant, openItem, openOwnItem, sealAnswer, sealItem } from "./grants.js";
 
@@ -363,9 +363,14 @@ export function createVaultRecipient({ tenant, bucket, idToken, items = "vault",
     return t;
   };
   const headers = async () => ({ "Content-Type": "application/json", ...(getHeaders ? await getHeaders() : { Authorization: `Bearer ${await token()}` }) });
-  let keys = null;
+  let keys = null, splitOnlyKey = null;
   const itemKeys = new Map();
-  const keysOf = async () => (keys ||= await recipientKeys((await accountSealKey({ ledger, tenant, sealScope, idToken: token, gateBase, ohttpConfigs, root, fetchImpl, factor })).key));
+  const keysOf = async () => {
+    if (keys) return keys;
+    const k = await accountSealKey({ ledger, tenant, sealScope, idToken: token, gateBase, ohttpConfigs, root, fetchImpl, factor });
+    splitOnlyKey = k.key === k.splitKey ? null : k.splitKey;
+    return (keys = await recipientKeys(k.key));
+  };
   async function call(method, path, body) {
     const res = await fetchImpl(`${root}/${items}/${path}`, { method, headers: await headers(), ...(body ? { body: JSON.stringify(body) } : {}) });
     const out = await res.json().catch(() => ({}));
@@ -377,7 +382,16 @@ export function createVaultRecipient({ tenant, bucket, idToken, items = "vault",
     /** Publishes this account's keys as the recipient (idempotent: the same keys every time). */
     async publish() {
       const k = await keysOf();
-      return call("POST", "recipient", { mailbox_id: k.mailboxId, kem_pub: k.kemPubHex, owner_pub: k.ownerPubHex });
+      try { return await call("POST", "recipient", { mailbox_id: k.mailboxId, kem_pub: k.kemPubHex, owner_pub: k.ownerPubHex }); } catch (e) {
+        if (e.code !== "already_published" || !splitOnlyKey) throw e;
+        // Published before the owner factor: replace those keys with these, signed by the published owner key.
+        const have = await call("GET", "recipient");
+        const old = await recipientKeys(splitOnlyKey);
+        if (have.kem_pub !== old.kemPubHex || have.owner_pub !== old.ownerPubHex) throw e;
+        const dataJSON = JSON.stringify({ mailbox_id: have.mailbox_id, version: Number(have.version) + 1, kem_pub: k.kemPubHex, owner_pub: k.ownerPubHex });
+        const signature = toBase64(await old.owner.sign(await rekeyMessage(dataJSON)));
+        return call("POST", "recipient/rekey", { data: JSON.parse(dataJSON), signature });
+      }
     },
     /** Whether the published key is this account's. */
     async published() {
