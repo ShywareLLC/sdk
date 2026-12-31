@@ -4,7 +4,8 @@ import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import express from "express";
 
-import { createMail, createMailKeys, mailKeysFromSeed, sealMail, openMail, unarmor, rekeyMessage, MAIL_CONTRACT } from "../clients/utilities/mailClient.js";
+import { createMail, createMailKeys, mailKeysFromSeed, sealMail, openMail, unarmor, rekeyMessage, MAIL_CONTRACT, mailboxSeedsFromOwnerKey } from "../clients/utilities/mailClient.js";
+import { passkeyFactor } from "../clients/utilities/ownerFactor.js";
 import { verify as mldsaVerify } from "../clients/utilities/mldsa.js";
 import { passkeyKeySource, mailKeySeedsFromRoot } from "../clients/utilities/passkeyKeys.js";
 import { submissionId } from "../clients/utilities/twoListClient.js";
@@ -15,6 +16,7 @@ const require = createRequire(import.meta.url);
 const { createTenantMail, mountMailRoutes, addressHash } = require("../adapters/server/tenantMail.cjs");
 const ohttp = require("../adapters/server/ohttpGateway.cjs");
 const { enrollmentDigest } = require("../adapters/server/twoListRoutes.cjs");
+const { wireTicketMessage } = require("../adapters/server/reconcilingAuthority.cjs");
 
 function memoryDb() {
   const t = { entries: [], inbound: [], sealed: [], linkage: [] };
@@ -43,6 +45,10 @@ function memoryDb() {
     if (/INSERT INTO shymail_inbound/.test(sql)) { t.inbound.push({ mailbox_id: p[1], id: p[2], sender: p[3], subject: p[4], body: p[5], received_at: new Date() }); return { rows: [] }; }
     if (/SELECT id, sender, subject, body, received_at FROM shymail_inbound/.test(sql)) return { rows: t.inbound.filter((m) => m.mailbox_id === p[1]) };
     if (/DELETE FROM shymail_inbound/.test(sql)) { t.inbound = t.inbound.filter((m) => !(m.mailbox_id === p[1] && m.id === p[2])); return { rows: [] }; }
+    if (/INSERT INTO \w+_wire/.test(sql)) { t.halves ||= new Map(); const k = p[0] + "|" + p[1]; if (!t.halves.has(k)) t.halves.set(k, p[2]); return { rows: [] }; }
+    if (/SELECT half FROM \w+_wire/.test(sql)) { const h = t.halves?.get(p[0] + "|" + p[1]); return { rows: h ? [{ half: h }] : [] }; }
+    if (/INSERT INTO \w+_factor/.test(sql)) { t.wraps ||= []; if (!t.wraps.some((w) => w.tenant === p[0] && w.person === p[1] && w.cred === p[2])) t.wraps.push({ tenant: p[0], person: p[1], cred: p[2], wrap: p[3] }); return { rows: [] }; }
+    if (/SELECT cred, wrap FROM \w+_factor/.test(sql)) return { rows: (t.wraps || []).filter((w) => w.tenant === p[0] && w.person === p[1]) };
     if (/INSERT INTO shyware_ra_linkage/.test(sql)) { t.linkage.push({ core: p[1], submission_id: p[4], identity_hash: p[3], mailbox_id: p[2] }); return { rows: [] }; }
     throw new Error("unexpected SQL " + sql);
   };
@@ -103,18 +109,26 @@ async function fakeEnclave(gate) {
   const pair = await ohttp.generateKeyPair("xwing");
   const config = ohttp.keyConfig(2, pair.publicKey, ohttp.SUITES.xwing).toString("hex");
   const gateway = ohttp.createGateway([{ keyId: 2, privateKey: pair.privateKey, kem: "xwing" }]);
-  const sealedBodies = [];
+  const sealedBodies = [], splitCalls = [];
   const fetchFor = (uid) => async (url, init = {}) => {
     const u = String(url);
     if (u === "https://gate.test/ohttp") {
       sealedBodies.push(Buffer.from(init.body));
       const opened = await gateway.open(init.body);
       const req = ohttp.decodeRequest(opened.request);
-      assert.equal(req.path, "/mail/key");
       const b = JSON.parse(req.body.toString());
-      const material = crypto.createHmac("sha256", "enclave-root").update([uid, b.tenant, b.mailbox_id, b.version].join("\n")).digest();
-      const out = Buffer.from(crypto.hkdfSync("sha256", material, Buffer.alloc(0), Buffer.from("shyware-mail-keys-v1"), 96));
-      const answer = JSON.stringify({ kem_seed: out.subarray(0, 64).toString("hex"), owner_seed: out.subarray(64).toString("hex") });
+      let answer;
+      if (req.path === "/split-key") {
+        // The enclave's half and a ticket for the RA's half, per person and scope (notesPublication.cjs).
+        assert.equal(b.scope, `${b.tenant}/mail/seal`);
+        splitCalls.push(uid);
+        const mac = (x) => crypto.createHmac("sha256", "enclave-root").update(x).digest("hex");
+        const tk = { contract: "shynotes-wire-ticket-v1", tenant: b.tenant, person: mac(`ticket\0${b.tenant}\0${uid}\0${b.scope}`), kem_pub: b.kem_pub, expires_at: Math.floor(Date.now() / 1000) + 300 };
+        answer = JSON.stringify({ half: mac(`half\0${b.tenant}\0${uid}\0${b.scope}`), ticket: { ...tk, sig: crypto.sign(null, wireTicketMessage(tk), gate.privateKey).toString("base64") } });
+      } else {
+        assert.equal(req.path, "/mail/key");
+        answer = JSON.stringify(legacySeeds(uid, b.tenant, b.mailbox_id, b.version));
+      }
       const sealed = opened.seal(ohttp.encodeResponse({ status: 200, headers: [["content-type", "application/json"]], body: Buffer.from(answer) }));
       return new Response(sealed, { status: 200 });
     }
@@ -127,7 +141,13 @@ async function fakeEnclave(gate) {
     }
     return fetch(url, init);
   };
-  return { config, fetchFor, sealedBodies };
+  return { config, fetchFor, sealedBodies, splitCalls };
+}
+// The enclave's pre-2026-12-31 mailbox keys: from the sign-in alone (/mail/key).
+function legacySeeds(uid, tenant, mailboxId, version) {
+  const material = crypto.createHmac("sha256", "enclave-root").update([uid, tenant, mailboxId, version].join("\n")).digest();
+  const out = Buffer.from(crypto.hkdfSync("sha256", material, Buffer.alloc(0), Buffer.from("shyware-mail-keys-v1"), 96));
+  return { kem_seed: out.subarray(0, 64).toString("hex"), owner_seed: out.subarray(64).toString("hex") };
 }
 
 test("Keybox x Shyware end to end: ledger directory, keys from the sign-in, sealed and armored delivery, inbound mail, rekey, unsend", async () => {
@@ -137,7 +157,8 @@ test("Keybox x Shyware end to end: ledger directory, keys from the sign-in, seal
   const enclave = await fakeEnclave(gate);
   const relayed = [];
   const mail = createTenantMail({ tenant: "keybox-mail", chainId: "testchain", domain: "keybox.fyi", authorityKey: authority.privateKey,
-    refSecret: "6b".repeat(32), query, relay: async (m) => { relayed.push(m); return { id: "ses-1" }; }, apiBase: "http://ledger.test", fetchImpl: ledger.fetch });
+    refSecret: "6b".repeat(32), query, relay: async (m) => { relayed.push(m); return { id: "ses-1" }; }, apiBase: "http://ledger.test", fetchImpl: ledger.fetch,
+    enclavePubKeyHex: gate.hex });
   const app = express();
   app.use(express.json({ limit: "1mb" }));
   const signIn = (req, _res, next) => { req.uid = req.get("x-test-uid") || null; next(); };
@@ -146,7 +167,11 @@ test("Keybox x Shyware end to end: ledger directory, keys from the sign-in, seal
     gatewayToken: "g".repeat(40), apiBase: "http://ledger.test", fetchImpl: ledger.fetch });
   const server = app.listen(0);
   const base = `http://127.0.0.1:${server.address().port}/api/mail`;
-  const as = (uid) => createMail({ tenant: "keybox-mail", ledger: "community", gateBase: "https://gate.test", ohttpConfigs: [enclave.config], base,
+  // Each person's synced passkeys (the same on every device of theirs).
+  const passkeys = new Map();
+  const passkeysOf = (uid) => passkeys.get(uid) || passkeys.set(uid, softwarePasskeys()).get(uid);
+  const as = (uid, { factor = passkeyFactor({ rpId: "keybox.fyi", credentials: passkeysOf(uid) }) } = {}) => createMail({ tenant: "keybox-mail", ledger: "community",
+    gateBase: "https://gate.test", ohttpConfigs: [enclave.config], base, factor,
     getIdToken: async () => `hdr.idtokenof${uid}.sig`, getHeaders: async () => ({ "x-test-uid": uid }), fetchImpl: enclave.fetchFor(uid) });
 
   try {
@@ -221,6 +246,33 @@ test("Keybox x Shyware end to end: ledger directory, keys from the sign-in, seal
     const toBob = sent.delivered.find((d) => d.to === "bob@keybox.fyi");
     await alice.unsend({ mailboxId: bBox.id, ...toBob });
     assert.deepEqual((await bob.read(bBox)).map((m) => m.subject), ["After"]);
+
+    // Shyware keys need the passkey part: the split key alone (enclave half + RA half) opens nothing.
+    await assert.rejects(as("bob", { factor: null }).read(bBox), (e) => e.code === "passkey_required");
+    assert.notEqual((await mailKeysFromSeed(legacySeeds("bob", "keybox-mail", bBox.id, 1).kem_seed)).kemPubHex, looked.entry.kem_pub,
+      "the enclave's sign-in-only keys are not this mailbox's");
+
+    // A mailbox published before the owner key (enclave-only keys) moves onto it at its owner's next read;
+    // mail sealed to the old key still opens.
+    const legacyId = "m-" + "e".repeat(32);
+    const old = { ...(await mailKeysFromSeed(legacySeeds("erin", "keybox-mail", legacyId, 1).kem_seed)) };
+    const oldOwner = await (await import("../clients/utilities/mldsa.js")).keyFromSeed(Buffer.from(legacySeeds("erin", "keybox-mail", legacyId, 1).owner_seed, "hex"));
+    const made = await fetch(`${base}/mailboxes`, { method: "POST", headers: { "content-type": "application/json", "x-test-uid": "erin" },
+      body: JSON.stringify({ stem: "erin", tier: "shyware", mailbox_id: legacyId, kem_pub: old.kemPubHex, owner_pub: oldOwner.publicKeyHex }) });
+    assert.equal(made.status, 200);
+    await alice.send({ from: aBox.address, to: "erin@keybox.fyi", subject: "Before", text: "to the old key" });
+    const erinBox = { id: legacyId, address: "erin@keybox.fyi" };
+    const first = await as("erin").read(erinBox);
+    assert.equal(first.upgraded, true, "moved onto owner-key keys");
+    assert.deepEqual(first.filter((m) => m.sealed).map((m) => m.subject), ["Before"], "old mail still opens");
+    assert.equal(ledger.byId.get(legacyId).version, 2);
+    await alice.send({ from: aBox.address, to: "erin@keybox.fyi", subject: "After upgrade", text: "to the new key" });
+    const second = await as("erin").read(erinBox);
+    assert.equal(second.upgraded, undefined, "upgraded once");
+    assert.deepEqual(second.filter((m) => m.sealed).map((m) => m.subject).sort(), ["After upgrade", "Before"]);
+    const ownerKeyed = await as("erin").keysFor(legacyId, 2, "shyware");
+    assert.equal(ledger.byId.get(legacyId).kem_pub, ownerKeyed.kemPubHex);
+    assert.ok(enclave.splitCalls.includes("erin"));
   } finally {
     server.close();
   }
@@ -329,3 +381,18 @@ test("Keybox (lite, the flagship) end to end: server directory, keys from the pa
     server.close();
   }
 });
+
+// A software passkey provider with PRF (as in owner-factor.test.mjs): one secret per credential.
+function softwarePasskeys() {
+  const creds = new Map();
+  const prfOf = (id, salt) => crypto.createHmac("sha256", creds.get(id)).update(Buffer.from(salt)).digest();
+  const b64url = (b) => Buffer.from(b).toString("base64url");
+  return {
+    async create() { const raw = crypto.randomBytes(16); creds.set(b64url(raw), crypto.randomBytes(32)); return { rawId: raw, getClientExtensionResults: () => ({ prf: { enabled: true } }) }; },
+    async get({ publicKey }) {
+      const allowed = (publicKey.allowCredentials || []).map((c) => b64url(c.id)).filter((id) => creds.has(id));
+      const id = allowed[0] || (publicKey.allowCredentials?.length ? null : [...creds.keys()][0]);
+      if (!id) throw Object.assign(new Error("NotAllowedError"), { name: "NotAllowedError" });
+      return { rawId: Buffer.from(id, "base64url"), getClientExtensionResults: () => ({ prf: { results: { first: prfOf(id, publicKey.extensions.prf.eval.first) } } }) };
+    } };
+}

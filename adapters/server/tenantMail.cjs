@@ -43,7 +43,7 @@
 // mail as received. It holds no private key and cannot open sealed mail.
 
 const crypto = require("node:crypto");
-const { createReconcilingAuthority, mountLinkageRoutes } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountLinkageRoutes, mountWireHalfRoute } = require("./reconcilingAuthority.cjs");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
@@ -104,7 +104,7 @@ const MAX_SEALED = 64 * 1024;
  *   refSecret:    32+ bytes (hex) only this server holds; owner refs are HMACs under it
  *   relay:        async ({from, to, subject, text}) => {id} sends internet mail (omit: outbound off)
  */
-function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, query, relay = null, raSeed, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
+function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, query, relay = null, raSeed, enclavePubKeyHex, apiBase = "http://127.0.0.1:8095", fetchImpl = globalThis.fetch } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createTenantMail: tenant is required");
   const premium = Boolean(chainId || authorityKey);
   if (premium && !/^[A-Za-z0-9._-]{1,64}$/.test(chainId || "")) throw new Error("createTenantMail: chainId (shyconfig app.chain_id) is required for the ledger tier");
@@ -117,7 +117,10 @@ function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, qu
   let ready;
   const migrate = () => (ready ||= (async () => { for (const sql of SCHEMA) await query(sql, []); })().catch((e) => { ready = null; throw e; }));
   // raSeed (32-byte hex): signs the linkage checkpoints and archives the journal; no recovery.
-  const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "mail", ledgerCore: "chat", apiBase, fetchImpl, ...(raSeed ? { archiveSeedHex: raSeed } : {}) });
+  // enclavePubKeyHex (the manifest's identity.issuer_pubkey_hex): the RA also holds its half of each
+  // account's mail owner key (scope "<tenant>/mail/seal"), released only on the enclave's ticket.
+  const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "mail", ledgerCore: "chat", apiBase, fetchImpl,
+    ...(raSeed ? { archiveSeedHex: raSeed } : {}), ...(enclavePubKeyHex ? { enclavePubKeyHex } : {}) });
   const ownerRef = (uid) => crypto.createHmac("sha256", secret).update(`shymail-owner-v1\0${tenant}\0${uid}`).digest("hex");
   const isLocal = (address) => String(address).toLowerCase().endsWith("@" + domain);
 
@@ -175,6 +178,8 @@ function createTenantMail({ tenant, chainId, domain, authorityKey, refSecret, qu
     tenant,
     domain,
     linkage: reconciler,
+    /** Whether the RA serves its half of the mail owner key (the shyware tier's keys). */
+    ownerKeys: Boolean(enclavePubKeyHex),
     isMailboxId: (id) => MAILBOX.test(id || ""),
     isLocal,
     outboundEnabled: Boolean(relay),
@@ -377,6 +382,8 @@ function mountMailRoutes(app, { mail, uidOf, emailOf = null, middleware = [], au
   if (mail.premium) mountTwoListRoutes(app, { tenant: mail.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
     scopes: (id) => mail.isMailboxId(id), onQueued: (q) => mail.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
   if (mail.premium && mail.linkage) mountLinkageRoutes(app, { ra: mail.linkage, prefix: `${prefix}/ledger` });
+  // The RA's half of each account's mail owner key (no sign-in: the enclave's ticket is the proof).
+  if (mail.premium && mail.ownerKeys) mountWireHalfRoute(app, { ra: mail.linkage, prefix: `${prefix}/ledger` });
 }
 
 module.exports = { createTenantMail, mountMailRoutes, TenantMailError, addressHash, rekeyMessage };
