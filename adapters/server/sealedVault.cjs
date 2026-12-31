@@ -37,10 +37,11 @@
 // recipient's public key. One copy, delegated access: the RA (linkage and a
 // key half) holds no item key, and serves a grant only while it is live.
 //   GET  /api/<items>/recipient           the recipient's directory entry (ledger)
+//   GET  /api/<items>/recipient/keys      every address that entry has held (its key history)
 //   POST /api/<items>/recipient           the recipient publishes its keys (recipient only)
 //   POST /api/<items>/grants {grant, content_commitment}   the owner grants its item
 //   POST /api/<items>/grants/revoke {grant_id, timestamp, signature}  by the grant's signer
-//   POST /api/<items>/inbox {address, timestamp, signature}  live grants to that address
+//   POST /api/<items>/inbox {address, timestamp, signature} | {keys: [...]}  live grants to those addresses
 //        with their items, signed by the address's directory owner key; each read logged
 //   POST /api/<items>/reply {item_id, address, sealed, timestamp, signature}  an answer
 //        under the item's key, by a live grantee
@@ -58,6 +59,7 @@ const { createReconcilingAuthority, mountRecoveryRoutes, mountLinkageRoutes, mou
 const HEX32 = /^[0-9a-f]{64}$/;
 const MAX_REPLIES = 200;
 const HEX16 = /^[0-9a-f]{32}$/;
+const KEM_PUB_HEX = /^[0-9a-f]{2368}$/;
 // The grant checks are shared with every grant-keeping server (grants.cjs).
 const { grantMessage, revokeMessage, accessMessage, answerMessage, itemOf, checkGrant } = require("./grants.cjs");
 const FRESH_S = 300;
@@ -225,13 +227,21 @@ function mountSealedVault(app, o) {
     };
     const directory = async () => {
       const e = await mail.lookup(address);
-      return e && e.kem_pub ? { address, mailbox_id: e.mailbox_id, kem_pub: e.kem_pub, owner_pub: e.owner_pub, version: e.version } : null;
+      return e && e.kem_pub ? { address, mailbox_id: e.mailbox_id, kem_pub: e.kem_pub, owner_pub: e.owner_pub, version: e.version, history: e.history || [] } : null;
     };
 
     app.get(`${base}/recipient`, reply(async () => {
       const e = await directory();
       if (!e) refuse(404, "the recipient has not published a key yet", "no_recipient");
-      return e;
+      const { history: _h, ...current } = e;
+      return current;
+    }));
+
+    // Every address the recipient's directory entry has held (current first): public, from the ledger's key history.
+    app.get(`${base}/recipient/keys`, reply(async () => {
+      const e = await directory();
+      if (!e) refuse(404, "the recipient has not published a key yet", "no_recipient");
+      return { addresses: [e.kem_pub, ...[...e.history].reverse().map((h) => h.kem_pub)].filter((k) => KEM_PUB_HEX.test(k || "")).map((k) => sha256(Buffer.from(k, "hex"))) };
     }));
 
     // The recipient publishes the keys its device derived from its own split key.
@@ -240,11 +250,13 @@ function mountSealedVault(app, o) {
       const b = req.body || {};
       const have = await directory();
       if (have) {
-        if (have.kem_pub === b.kem_pub && have.owner_pub === b.owner_pub) return have;
+        if (have.kem_pub === b.kem_pub && have.owner_pub === b.owner_pub) { const { history: _h, ...current } = have; return current; }
         refuse(409, "the recipient's key is already published; replace it with a rekey signed by its owner key", "already_published");
       }
       await mail.create(uid, { stem: address.split("@")[0], tier: "shyware", mailbox_id: b.mailbox_id, kem_pub: b.kem_pub, owner_pub: b.owner_pub });
-      return (await directory()) || refuse(502, "the ledger has not published the key yet", "ledger_unavailable");
+      const e = (await directory()) || refuse(502, "the ledger has not published the key yet", "ledger_unavailable");
+      const { history: _h, ...current } = e;
+      return current;
     }, 201));
 
     // The recipient replaces its published keys (the owner factor came on): signed by the published owner key,
@@ -258,7 +270,7 @@ function mountSealedVault(app, o) {
       await mail.rekey({ data: b.data, signature: b.signature });
       for (let i = 0; i < 20; i++) {
         const e = await directory();
-        if (e?.kem_pub === b.data.kem_pub) return e;
+        if (e?.kem_pub === b.data.kem_pub) { const { history: _h, ...current } = e; return current; }
         await new Promise((r) => setTimeout(r, 1500));
       }
       refuse(502, "the ledger has not published the new key yet", "ledger_unavailable");
@@ -279,12 +291,20 @@ function mountSealedVault(app, o) {
       if (!e) refuse(404, "the recipient has not published a key yet", "no_recipient");
       return { address: sha256(Buffer.from(e.kem_pub, "hex")), ownerPub: e.owner_pub };
     }
-    /** A request signed by the recipient's directory owner key, for its own address. */
+    /**
+     * A request signed by one of the recipient's directory keys, for that key's address: the current
+     * key, or an earlier one from the ledger's key history (grants made before a rekey stay readable
+     * to whoever holds that key, an org's earlier version among them; the account gate comes first).
+     */
     async function asRecipient(req, b, message) {
       await recipientUid(req);
       if (!fresh(b.timestamp)) refuse(400, "timestamp must be within 5 minutes", "stale");
-      const r = await recipientAddress();
-      if (b.address !== r.address) refuse(403, "that is not the recipient's address", "not_recipient");
+      const e = await directory();
+      if (!e) refuse(404, "the recipient has not published a key yet", "no_recipient");
+      const keysOfDirectory = [{ kem_pub: e.kem_pub, owner_pub: e.owner_pub }, ...e.history]
+        .filter((h) => KEM_PUB_HEX.test(h.kem_pub || "")).map((h) => ({ address: sha256(Buffer.from(h.kem_pub, "hex")), ownerPub: h.owner_pub }));
+      const r = keysOfDirectory.find((k) => k.address === b.address);
+      if (!r) refuse(403, "that is not the recipient's address", "not_recipient");
       if (!mldsa.verify(r.ownerPub, message, b.signature)) refuse(403, "not signed by the recipient's key", "bad_signature");
       return r;
     }
@@ -320,14 +340,19 @@ function mountSealedVault(app, o) {
     }));
 
     // Live grants to the recipient with the items they open; every grant served is a logged read.
+    // One address ({address, timestamp, signature}) or several ({keys: [...]}: an org desk's current and
+    // earlier keys in one request); each signed by its own directory key.
     app.post(`${base}/inbox`, reply(async (req) => {
       const b = req.body || {};
-      const { address } = await asRecipient(req, b, accessMessage(SCOPE, b.address, b.timestamp));
+      const asked = Array.isArray(b.keys) ? b.keys : [b];
+      if (!asked.length || asked.length > 32) refuse(400, "one to 32 keys", "invalid_request");
+      const addresses = [];
+      for (const k of asked) addresses.push((await asRecipient(req, k || {}, accessMessage(SCOPE, k?.address, k?.timestamp))).address);
       const live = await liveCommitments();
       if (!live.length) return { entries: [] };
       const { rows: items } = await db.query(`SELECT commitment, sealed, created_at FROM ${table} WHERE commitment = ANY($1)`, [live]);
       const byItem = new Map(items.map((r) => [itemOf(r.sealed)?.item_id, r]).filter(([k]) => k));
-      const { rows: grants } = await db.query(`SELECT grant_id, item_id, grant_json FROM ${table}_grants WHERE grantee = $1 AND revoked_at IS NULL`, [address]);
+      const { rows: grants } = await db.query(`SELECT grant_id, item_id, grantee, grant_json FROM ${table}_grants WHERE grantee = ANY($1) AND revoked_at IS NULL`, [addresses]);
       const entries = [];
       for (const g of grants) {
         const it = byItem.get(g.item_id);

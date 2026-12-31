@@ -42,6 +42,7 @@ import { ownerKeysFor, storeSealScope } from "./splitKey.js";
 import { passkeyFactor } from "./ownerFactor.js";
 import { mailKeysFromSeed, rekeyMessage } from "./mailClient.js";
 import { keyFromSeed } from "./mldsa.js";
+import { createOrgKeys } from "./orgKeys.js";
 import { accessMessage, addressOf, answerMessage, itemOf, makeGrant, newItem, openAnswer, openGrant, openItem, openOwnItem, sealAnswer, sealItem } from "./grants.js";
 
 const encoder = new TextEncoder();
@@ -365,9 +366,18 @@ async function accountSealKey({ ledger, tenant, sealScope, idToken, gateBase, oh
  *   await desk.inbox()            -> [{content_commitment, item_id, entry, replies}] opened here
  *   await desk.reply(item, text)  -> an answer sealed under that item's key
  * Same options as createSealedVault; getHeaders defaults to the ID token as a bearer.
+ *
+ * An org recipient (o.org = {id, base?}): the directory keys are the org's
+ * own key D (orgKeys.js), made on a member's device and wrapped to each
+ * member's personal key, which comes from that member's owner key (split key
+ * plus passkey factor; required, so no operator component re-derives it).
+ * Each member reads with the same D; publish() moves the directory onto the
+ * org's current version, signed by a key the member holds (an earlier
+ * version, or the account's own key from before the org); inbox() also opens
+ * grants made to the desk's earlier keys, so a rekey loses no report.
  */
 export function createVaultRecipient({ tenant, bucket, idToken, items = "vault", base = "/api", gateBase = "https://attest.thumbprint.us:8443",
-  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, getHeaders, factor = defaultFactor() } = {}) {
+  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, getHeaders, factor = defaultFactor(), org = null } = {}) {
   if (!tenant || !bucket || typeof idToken !== "function") throw new Error("createVaultRecipient: tenant, bucket and idToken are required");
   const root = base.replace(/\/$/, "");
   const scopeStr = `${tenant}/store/${bucket}`;
@@ -378,13 +388,25 @@ export function createVaultRecipient({ tenant, bucket, idToken, items = "vault",
     return t;
   };
   const headers = async () => ({ "Content-Type": "application/json", ...(getHeaders ? await getHeaders() : { Authorization: `Bearer ${await token()}` }) });
-  let keys = null, splitOnlyKey = null;
+  let keys = null, splitOnlyKey = null, accountKeys = null, held = [], orgState = null;
   const itemKeys = new Map();
+  const itemOpener = new Map();
+  const orgClient = org ? createOrgKeys({ base: (org.base || `${root}/orgs`).replace(/\/$/, ""), fetchImpl, headers: async () => {
+    const { "Content-Type": _ct, ...h } = await headers(); return h; } }) : null;
   const keysOf = async () => {
     if (keys) return keys;
     const k = await accountSealKey({ ledger, tenant, sealScope, idToken: token, gateBase, ohttpConfigs, root, fetchImpl, factor });
     splitOnlyKey = k.key === k.splitKey ? null : k.splitKey;
-    return (keys = await recipientKeys(k.key));
+    if (!org) return (keys = await recipientKeys(k.key));
+    if (!splitOnlyKey) throw Object.assign(new Error("Add a passkey first: the desk's key is wrapped to a key only your passkeys open."), { code: "passkey_required" });
+    accountKeys = await recipientKeys(k.key);
+    const orgId = typeof org.id === "function" ? await org.id() : org.id;
+    const memberKey = await sha256Hex(encoder.encode(`shyware-org-member-key-v1\0${tenant}\0${orgId}\0${k.key}`));
+    const opened = await orgClient.open(orgId, memberKey, { manage: true });
+    orgState = opened.state;
+    if (!opened.current) throw Object.assign(new Error("You don't hold the desk's key yet: a desk member who holds it wraps it for you the next time they open the desk."), { code: "waiting_for_wrap" });
+    held = [...opened.versions.values()].filter((v) => v.address !== opened.current.keys.address);
+    return (keys = opened.current.keys);
   };
   async function call(method, path, body) {
     const res = await fetchImpl(`${root}/${items}/${path}`, { method, headers: await headers(), ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -397,6 +419,21 @@ export function createVaultRecipient({ tenant, bucket, idToken, items = "vault",
     /** Publishes this account's keys as the recipient (idempotent: the same keys every time). */
     async publish() {
       const k = await keysOf();
+      if (org) {
+        let have;
+        try { have = await call("GET", "recipient"); } catch (e) {
+          if (e.code !== "no_recipient") throw e;
+          return call("POST", "recipient", { mailbox_id: k.mailboxId, kem_pub: k.kemPubHex, owner_pub: k.ownerPubHex });
+        }
+        if (have.kem_pub === k.kemPubHex && have.owner_pub === k.ownerPubHex) return have;
+        // The directory holds an earlier key: one this member holds signs the move to the org's current version.
+        const mine = [...held, accountKeys, splitOnlyKey ? await recipientKeys(splitOnlyKey) : null].filter(Boolean);
+        const from = mine.find((m) => m.kemPubHex === have.kem_pub && m.ownerPubHex === have.owner_pub);
+        if (!from) throw Object.assign(new Error("The desk's published key is not one you hold."), { code: "not_owner" });
+        const dataJSON = JSON.stringify({ mailbox_id: have.mailbox_id, version: Number(have.version) + 1, kem_pub: k.kemPubHex, owner_pub: k.ownerPubHex });
+        const signature = toBase64(await from.owner.sign(await rekeyMessage(dataJSON)));
+        return call("POST", "recipient/rekey", { data: JSON.parse(dataJSON), signature });
+      }
       try { return await call("POST", "recipient", { mailbox_id: k.mailboxId, kem_pub: k.kemPubHex, owner_pub: k.ownerPubHex }); } catch (e) {
         if (e.code !== "already_published" || !splitOnlyKey) throw e;
         // Published before the owner factor: replace those keys with these, signed by the published owner key.
@@ -434,17 +471,27 @@ export function createVaultRecipient({ tenant, bucket, idToken, items = "vault",
     },
     /** Every live item granted to this address, opened here (each read is logged by the server). */
     async inbox() {
-      const k = await keysOf();
+      const current = await keysOf();
+      // The current key, and for an org member the desk's earlier keys it holds that were ever the
+      // directory's (grants made before a rekey): one request, each address signed by its own key.
+      const dir = held.length ? await call("GET", "recipient/keys").catch(() => null) : null;
+      const known = new Set(dir?.addresses || []);
+      const mine = [current, ...held.filter((k) => known.has(k.address))];
       const timestamp = Math.floor(Date.now() / 1000);
-      const signature = toBase64(await k.owner.sign(await accessMessage(scopeStr, k.address, timestamp)));
-      const out = await call("POST", "inbox", { address: k.address, timestamp, signature });
+      const keys = [];
+      for (const k of mine) keys.push({ address: k.address, timestamp, signature: toBase64(await k.owner.sign(await accessMessage(scopeStr, k.address, timestamp))) });
+      const out = await call("POST", "inbox", mine.length === 1 ? keys[0] : { keys });
+      const byAddress = new Map(mine.map((k) => [k.address, k]));
       const list = [];
       for (const e of out.entries || []) {
         try {
+          const k = byAddress.get(e.grant?.grantee) || current;
           const o = itemOf(e.sealed);
           if (!o || o.item_id !== e.grant?.item_id || o.signer !== e.grant?.signer) continue;
+          if (list.some((x) => x.item_id === o.item_id)) continue; // granted to more than one of the desk's keys
           const itemKeyHex = await openGrant(k, e.grant);
           itemKeys.set(o.item_id, itemKeyHex);
+          itemOpener.set(o.item_id, k);
           const entry = await openItem(itemKeyHex, scopeStr, e.sealed);
           const replies = await answersOf({ fetchImpl, root, items, scope: scopeStr, itemId: o.item_id, itemKeyHex });
           list.push({ content_commitment: e.content_commitment, item_id: o.item_id, tag: o.item_id, grant_id: e.grant.grant_id, purpose: e.grant.purpose, entry, replies, sealed: e.sealed });
@@ -454,8 +501,9 @@ export function createVaultRecipient({ tenant, bucket, idToken, items = "vault",
     },
     /** Answers an item granted to this recipient, sealed under the item's own key. */
     async reply(item, text) {
-      const k = await keysOf();
+      const current = await keysOf();
       const itemId = item?.item_id || item?.tag;
+      const k = itemOpener.get(itemId) || current;
       const itemKeyHex = itemKeys.get(itemId);
       if (!itemKeyHex) throw Object.assign(new Error("Open the inbox first."), { code: "not_granted" });
       const msg = { text: String(text || ""), at: new Date().toISOString() };
@@ -465,6 +513,8 @@ export function createVaultRecipient({ tenant, bucket, idToken, items = "vault",
       const signature = toBase64(await k.owner.sign(await answerMessage(scopeStr, itemId, sealed, timestamp)));
       return call("POST", "reply", { item_id: itemId, address: k.address, sealed, timestamp, signature });
     },
-    forget() { keys = null; itemKeys.clear(); },
+    /** An org recipient's key state from its last open: {versions, holds, waiting, can_manage, ...} (orgKeys GET /keys). */
+    orgState() { return orgState; },
+    forget() { keys = null; held = []; orgState = null; itemKeys.clear(); itemOpener.clear(); },
   };
 }

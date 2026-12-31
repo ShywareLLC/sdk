@@ -65,7 +65,7 @@ function harness() {
     if (/^INSERT INTO desk_reports_grants/.test(sql)) { grantRows.push({ grant_id: args[0], item_id: args[1], grantee: args[2], grant_json: args[3] }); return { rows: [] }; }
     if (/^SELECT grant_json FROM desk_reports_grants/.test(sql)) return { rows: grantRows.filter((g) => g.grant_id === args[0] && !g.revoked) };
     if (/^UPDATE desk_reports_grants SET revoked_at/.test(sql)) { grantRows.filter((g) => g.grant_id === args[0]).forEach((g) => { g.revoked = true; }); return { rows: [] }; }
-    if (/^SELECT grant_id, item_id, grant_json FROM desk_reports_grants/.test(sql)) return { rows: grantRows.filter((g) => g.grantee === args[0] && !g.revoked) };
+    if (/^SELECT grant_id, item_id, grantee, grant_json FROM desk_reports_grants/.test(sql)) return { rows: grantRows.filter((g) => args[0].includes(g.grantee) && !g.revoked) };
     if (/^INSERT INTO desk_reports_grant_reads/.test(sql)) { reads.push(args[1]); return { rows: [] }; }
     if (/^DELETE FROM desk_reports_grant_reads/.test(sql)) { const ids = grantRows.filter((g) => g.item_id === args[0]).map((g) => g.grant_id); for (let i = reads.length - 1; i >= 0; i--) if (ids.includes(reads[i])) reads.splice(i, 1); return { rows: [] }; }
     if (/^DELETE FROM desk_reports_grants/.test(sql)) { for (let i = grantRows.length - 1; i >= 0; i--) if (grantRows[i].item_id === args[0]) grantRows.splice(i, 1); return { rows: [] }; }
