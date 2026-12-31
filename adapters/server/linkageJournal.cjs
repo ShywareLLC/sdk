@@ -172,7 +172,9 @@ async function restore({ archive, label, key, raPublicKey, rebase = false }) {
 
   let head = GENESIS, seq = 0;
   const live = new Map(), sealed = new Map(), replayed = [];
-  if (!events.has(1) || !rebase) {
+  // An archive with no events and no snapshot past seq 0 is an empty history: it re-bases to genesis.
+  const gap = !events.has(1) && (events.size > 0 || (snap?.seq || 0) > 0);
+  if (gap || !rebase) {
     if (rebase) throw new Error("restore: the archive's public history doesn't start at seq 1, so the journal can't continue its head");
     if (snap) {
       for (const r of snap.rows) { (live.get(r.scope) || live.set(r.scope, new Set()).get(r.scope)).add(r.submission_id); sealed.set(`${r.scope}\0${r.submission_id}`, r.sealed || ""); }

@@ -194,3 +194,14 @@ test("a linkage-only RA given a seed signs its checkpoints and archives, without
   const ra2 = createReconcilingAuthority({ db: sqlite(), tenant: "scytale", core: "chat", archiveSeedHex: seed, archive });
   assert.equal((await ra2.restoreFromArchive()).rows, 1);
 });
+
+test("an RA whose journal is still empty restores to genesis", async () => {
+  const seed = crypto.randomBytes(32).toString("hex");
+  const archive = memoryArchive();
+  const ra = createReconcilingAuthority({ db: sqlite(), tenant: "keybox-mail", core: "mail", archiveSeedHex: seed, archive });
+  await ra.journal.snapshot();
+  const ra2 = createReconcilingAuthority({ db: sqlite(), tenant: "keybox-mail", core: "mail", archiveSeedHex: seed, archive });
+  const out = await ra2.restoreFromArchive();
+  assert.equal(out.seq, 0);
+  assert.equal(out.rows, 0);
+});
