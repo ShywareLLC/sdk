@@ -72,6 +72,37 @@ function checkGrant(g, scope, now) {
     wrap: g.wrap, signer: g.signer, sig: g.sig };
 }
 
+/** The store's tables (idempotent statements). */
+function grantStoreSchema(table) {
+  if (!IDENT.test(table || "")) throw new Error("grantStoreSchema: invalid table");
+  return [
+    `CREATE TABLE IF NOT EXISTS ${table}_keys (
+      uid TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE, kem_pub TEXT NOT NULL, owner_pub TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+    `CREATE TABLE IF NOT EXISTS ${table}_items (
+      owner_uid TEXT PRIMARY KEY, item_id TEXT NOT NULL UNIQUE, signer TEXT NOT NULL, sealed TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+    `CREATE TABLE IF NOT EXISTS ${table}_grants (
+      grant_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, owner_uid TEXT NOT NULL, grantee TEXT NOT NULL, grantee_uid TEXT NOT NULL, purpose TEXT NOT NULL,
+      grant_json TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), revoked_at TIMESTAMPTZ)`,
+    `CREATE INDEX IF NOT EXISTS ${table}_grants_item ON ${table}_grants (item_id)`,
+    `CREATE INDEX IF NOT EXISTS ${table}_grants_grantee ON ${table}_grants (grantee)`,
+    `CREATE INDEX IF NOT EXISTS ${table}_grants_owner ON ${table}_grants (owner_uid)`,
+    `CREATE TABLE IF NOT EXISTS ${table}_reads (id TEXT PRIMARY KEY, grant_id TEXT NOT NULL, read_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
+  ];
+}
+
+/** An account's erasure as [sql, args] pairs (run them in the consumer's own transaction if it has one). */
+function forgetQueries(table, uid) {
+  if (!IDENT.test(table || "")) throw new Error("forgetQueries: invalid table");
+  const u = String(uid);
+  return [
+    [`DELETE FROM ${table}_reads WHERE grant_id IN (SELECT grant_id FROM ${table}_grants WHERE owner_uid = $1)`, [u]],
+    [`DELETE FROM ${table}_grants WHERE owner_uid = $1`, [u]],
+    [`DELETE FROM ${table}_items WHERE owner_uid = $1`, [u]],
+    [`UPDATE ${table}_grants SET revoked_at = now() WHERE grantee_uid = $1 AND revoked_at IS NULL`, [u]],
+    [`DELETE FROM ${table}_keys WHERE uid = $1`, [u]],
+  ];
+}
+
 const reply = (fn) => async (req, res) => {
   try { res.set?.("Cache-Control", "no-store"); res.json(await fn(req)); }
   catch (e) { res.status(e.status || 500).json({ error: e.status ? e.message : "server error", code: e.code }); if (!e.status) console.error(e); }
@@ -221,31 +252,13 @@ function mountGrantStore(app, { db, table, scope, base, uidOf, mayPublishKey = a
   }));
 
   /** Creates the store's tables (idempotent). */
-  async function init() {
-    await db.query(`CREATE TABLE IF NOT EXISTS ${table}_keys (
-      uid TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE, kem_pub TEXT NOT NULL, owner_pub TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-    await db.query(`CREATE TABLE IF NOT EXISTS ${table}_items (
-      owner_uid TEXT PRIMARY KEY, item_id TEXT NOT NULL UNIQUE, signer TEXT NOT NULL, sealed TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-    await db.query(`CREATE TABLE IF NOT EXISTS ${table}_grants (
-      grant_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, owner_uid TEXT NOT NULL, grantee TEXT NOT NULL, grantee_uid TEXT NOT NULL, purpose TEXT NOT NULL,
-      grant_json TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), revoked_at TIMESTAMPTZ)`);
-    await db.query(`CREATE INDEX IF NOT EXISTS ${table}_grants_item ON ${table}_grants (item_id)`);
-    await db.query(`CREATE INDEX IF NOT EXISTS ${table}_grants_grantee ON ${table}_grants (grantee)`);
-    await db.query(`CREATE INDEX IF NOT EXISTS ${table}_grants_owner ON ${table}_grants (owner_uid)`);
-    await db.query(`CREATE TABLE IF NOT EXISTS ${table}_reads (id TEXT PRIMARY KEY, grant_id TEXT NOT NULL, read_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
-  }
+  async function init() { for (const q of grantStoreSchema(table)) await db.query(q); }
 
-  /** An account's erasure: its item (with grants and reads) and its directory key. */
-  async function forget(uid) {
-    const was = await itemRow(String(uid));
-    if (was) await dropGrants(was.item_id);
-    await db.query(`DELETE FROM ${table}_items WHERE owner_uid = $1`, [String(uid)]);
-    await db.query(`UPDATE ${table}_grants SET revoked_at = now() WHERE grantee_uid = $1 AND revoked_at IS NULL`, [String(uid)]);
-    await db.query(`DELETE FROM ${table}_keys WHERE uid = $1`, [String(uid)]);
-  }
+  /** An account's erasure: its item (with grants and reads), grants made to it, and its directory key. */
+  async function forget(uid) { for (const [q, args] of forgetQueries(table, uid)) await db.query(q, args); }
 
   return { init, forget, scope };
 }
 
 module.exports = { GRANT_CONTRACT, ITEM_CONTRACT, grantMessage, revokeMessage, accessMessage, answerMessage, directoryMessage, addressOf, itemOf, checkGrant,
-  mountGrantStore, GrantError };
+  mountGrantStore, grantStoreSchema, forgetQueries, GrantError };
