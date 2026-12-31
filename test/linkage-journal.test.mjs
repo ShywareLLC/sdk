@@ -1,0 +1,89 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { createRequire } from "node:module";
+import { mldsaKey } from "./_mldsa.mjs";
+
+const require = createRequire(import.meta.url);
+const { createReconcilingAuthority, mountLinkageRoutes } = require("../adapters/server/reconcilingAuthority.cjs");
+const { GENESIS, journalHead, checkpointMessage, replay } = require("../adapters/server/linkageJournal.cjs");
+
+function sqlite() {
+  const d = new DatabaseSync(":memory:");
+  return { raw: d, query: async (text, params = []) => {
+    const st = d.prepare(text.replace(/\$(\d+)/g, "?$1"));
+    return /^\s*SELECT|RETURNING/is.test(text) ? { rows: st.all(...params) } : (st.run(...params), { rows: [] });
+  } };
+}
+const ids = (n) => n.repeat(64).slice(0, 64);
+
+test("journal format is Thumbprint's (core services/reconcile journal vector)", () => {
+  const e1 = { seq: 1, kind: "add", scope: "poll-1", submission_id: "ab".repeat(32), at: 1800000000 };
+  const h1 = journalHead(GENESIS, e1);
+  const e2 = { seq: 2, kind: "erase", scope: "poll-1", submission_id: "ab".repeat(32), reason: "withdrawn", at: 1800000001 };
+  const h2 = journalHead(h1, e2);
+  assert.equal(h1, "163b0804179fe9d734d6069c63b94c4e1a4b42796897424c58dc2dbb1e46e016");
+  assert.equal(h2, "aec43203dbb3b57f78fc18aab8adcb5141c4cc3ecf71146603ad75a1abe3bf92");
+  const msg = checkpointMessage({ tenant: "t", seq: 2, head: h2, at: 1800000002, scopes: { "poll-1": { journal: 0, store: 0 } }, mismatches: [] });
+  assert.equal(msg.toString("hex"), "f29ddea21dd57b2839031df40ac771761999177daa9049614b21d9e95c12eb96");
+  assert.throws(() => replay([{ ...e1, head: h1 }, { ...e2, head: h1 }]), /doesn't chain/);
+});
+
+test("RA tamper drills: purge, forged row, scope purge and a rewritten journal all show; lawful erasure doesn't", async () => {
+  const db = sqlite();
+  const enclave = crypto.generateKeyPairSync("ml-dsa-65");
+  const raKey = crypto.generateKeyPairSync("ml-dsa-65");
+  let t = 1800000000;
+  const ra = createReconcilingAuthority({ db, tenant: "keybox", core: "store", reconcileKey: raKey.privateKey, enclavePubKeyHex: mldsaKey.rawPublicHex(enclave.publicKey), now: () => ++t });
+  const q = (op, sid, ih = "e".repeat(64), scope = "vault") => ra.onQueued({ op, scoping_id: scope, identity_hash: ih, submission_id: sid });
+  await q("replace", ids("a"));
+  await q("replace", ids("b"), "f".repeat(64));
+  await q("replace", ids("a")); // a retry: no second add
+  await q("replace", ids("c"), "1".repeat(64), "vault-2");
+
+  let c = await ra.checkpoint();
+  assert.equal(c.seq, 3);
+  assert.deepEqual(c.mismatches, []);
+  assert.deepEqual(c.scopes.vault, { journal: 2, store: 2 });
+  assert.ok(crypto.verify(null, checkpointMessage(c), mldsaKey.publicKeyFromHex(c.ra_pub_key), Buffer.from(c.sig, "hex")), "checkpoint signed by the RA key");
+  const events = await ra.journalSince(0);
+  assert.ok(!JSON.stringify(events).includes("e".repeat(64)), "the journal names no identity hash");
+
+  // Lawful erasure: journaled with its reason, not a mismatch.
+  assert.equal(await ra.forget("vault", "f".repeat(64)), 1);
+  c = await ra.checkpoint();
+  assert.deepEqual(c.mismatches, []);
+  assert.equal((await ra.journalSince(3))[0].reason, "erasure_request");
+
+  // Purge behind the RA's back.
+  db.raw.prepare("DELETE FROM shyware_ra_linkage WHERE submission_id = ?").run(ids("a"));
+  c = await ra.checkpoint();
+  assert.deepEqual(c.mismatches, [{ scope: "vault", missing: [ids("a")] }]);
+
+  // A forged row.
+  db.raw.prepare("INSERT INTO shyware_ra_linkage VALUES ('keybox','store','vault-2',?,?,1)").run("9".repeat(64), ids("d"));
+  c = await ra.checkpoint();
+  assert.deepEqual(c.mismatches.find((m) => m.scope === "vault-2"), { scope: "vault-2", unjournaled: [ids("d")] });
+
+  // A rewritten journal: reload fails instead of covering it up.
+  db.raw.prepare("UPDATE shyware_ra_linkage_journal SET submission_id = ? WHERE seq = 1").run(ids("z"));
+  await assert.rejects(ra.checkpoint(), /doesn't chain/);
+});
+
+test("a table that predates the journal is adopted once; the routes serve journal and checkpoint", async () => {
+  const db = sqlite();
+  await db.query(`CREATE TABLE shyware_ra_linkage (tenant TEXT NOT NULL, core TEXT NOT NULL, scoping_id TEXT NOT NULL, identity_hash TEXT NOT NULL, submission_id TEXT NOT NULL,
+      queued_at INT8 NOT NULL, PRIMARY KEY (tenant, core, scoping_id, identity_hash, submission_id))`);
+  db.raw.prepare("INSERT INTO shyware_ra_linkage VALUES ('scytale','chat','m1',?,?,1)").run("e".repeat(64), ids("a"));
+  const ra = createReconcilingAuthority({ db, tenant: "scytale", core: "chat" });
+  const c = await ra.checkpoint();
+  assert.equal(c.seq, 1);
+  assert.equal((await ra.journalSince(0))[0].reason, "adopted");
+  assert.equal(c.sig, undefined, "a linkage-only RA has no key to sign with");
+  const routes = {};
+  mountLinkageRoutes({ get: (p, h) => { routes[p] = h; } }, { ra, prefix: "/api/chat" });
+  const call = async (p, query = {}) => { let out; await routes[p]({ query }, { set() {}, json: (b) => { out = b; }, status() { return this; } }); return out; };
+  assert.equal((await call("/api/chat/ra/journal", { after: "0" })).events.length, 1);
+  assert.equal((await call("/api/chat/ra/checkpoint")).seq, 1);
+});

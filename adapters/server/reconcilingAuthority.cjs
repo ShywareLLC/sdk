@@ -20,6 +20,11 @@
 // shyware-two-list-reconcile-v1 and name the core. The RA reads live ids from
 // the ledger itself. It can't open scopes or write to the chain.
 //
+//   journal         every linkage write is journaled (linkageJournal.cjs:
+//                   scope + submission id, never an identity hash) and
+//                   checkpoint() audits the table against it, signed by the
+//                   RA key, so a purge or a forged row shows.
+//
 //   wireHalf        a wire tenant's half of a person's wire key (notes): the
 //                   enclave's signed ticket names the person by a pseudonym
 //                   only the enclave can derive and a one-time ML-KEM-768 key
@@ -34,6 +39,7 @@
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantAuthority } = require("./tenantAuthority.cjs");
+const { createLinkageJournal, auditCheckpoint } = require("./linkageJournal.cjs");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const TABLE = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -92,7 +98,16 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   let ready;
   const ensure = () => (ready ||= db.query(`CREATE TABLE IF NOT EXISTS ${table} (
       tenant TEXT NOT NULL, core TEXT NOT NULL, scoping_id TEXT NOT NULL, identity_hash TEXT NOT NULL, submission_id TEXT NOT NULL,
-      queued_at INT8 NOT NULL, PRIMARY KEY (tenant, core, scoping_id, identity_hash, submission_id))`).catch((e) => { ready = undefined; throw e; }));
+      queued_at INT8 NOT NULL, PRIMARY KEY (tenant, core, scoping_id, identity_hash, submission_id))`).then(adopt).catch((e) => { ready = undefined; throw e; }));
+  const journal = createLinkageJournal({ db, tenant, core, table: `${table}_journal`, now });
+
+  /** A table that predates the journal is adopted once, when the journal is empty. */
+  async function adopt() {
+    const s = await journal.live();
+    if (s.seq > 0) return;
+    const { rows } = await db.query(`SELECT scoping_id, submission_id FROM ${table} WHERE tenant = $1 AND core = $2 ORDER BY scoping_id, submission_id`, [tenant, core]);
+    for (const r of rows) await journal.add(r.scoping_id, r.submission_id, "adopted");
+  }
 
   /**
    * twoListRoutes' onQueued: keeps the linkage. Every queued id is kept (a
@@ -102,8 +117,9 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   async function onQueued({ op, scoping_id, identity_hash, submission_id }) {
     if (op === "withdraw" || !HEX32.test(identity_hash || "") || !HEX32.test(submission_id || "")) return;
     await ensure();
-    await db.query(`INSERT INTO ${table} (tenant, core, scoping_id, identity_hash, submission_id, queued_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+    const { rows } = await db.query(`INSERT INTO ${table} (tenant, core, scoping_id, identity_hash, submission_id, queued_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING submission_id`,
       [tenant, core, scoping_id, identity_hash, submission_id, now()]);
+    if (rows.length) await journal.add(scoping_id, submission_id);
   }
 
   async function linked(scopingId, identityHash) {
@@ -117,7 +133,29 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   async function forgetScope(scopingId) {
     await ensure();
     await db.query(`DELETE FROM ${table} WHERE tenant = $1 AND core = $2 AND scoping_id = $3`, [tenant, core, scopingId]);
+    await journal.eraseScope(scopingId, "scope_deleted");
   }
+
+  /** Drops one identity's linkage in a scope (an erasure request), journaled with its reason. */
+  async function forget(scopingId, identityHash, reason = "erasure_request") {
+    await ensure();
+    const { rows } = await db.query(`DELETE FROM ${table} WHERE tenant = $1 AND core = $2 AND scoping_id = $3 AND identity_hash = $4 RETURNING submission_id`,
+      [tenant, core, scopingId, identityHash]);
+    for (const r of rows) await journal.erase(scopingId, r.submission_id, reason);
+    return rows.length;
+  }
+
+  /** The linkage table audited against the journal, signed by the RA key when it has one. */
+  async function checkpoint() {
+    await ensure();
+    const { rows } = await db.query(`SELECT scoping_id, submission_id FROM ${table} WHERE tenant = $1 AND core = $2`, [tenant, core]);
+    const stored = {};
+    for (const r of rows) (stored[r.scoping_id] ||= []).push(r.submission_id);
+    return auditCheckpoint(journal, stored, { label: `${tenant}/${core}`, now,
+      ...(ra ? { sign: (m) => crypto.sign(null, m, ra), publicKeyHex: mldsa.rawPublicHex(ra) } : {}) });
+  }
+
+  const journalSince = async (after, limit) => { await ensure(); return journal.since(after, limit); };
 
   async function liveIds(scopingId) {
     let records;
@@ -225,7 +263,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     return { kem_ct: Buffer.from(cipherText).toString("base64"), iv: iv.toString("base64"), ct: ct.toString("base64") };
   }
 
-  return { onQueued, linked, forgetScope, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
+  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
 }
 
 /**
@@ -242,6 +280,29 @@ function mountWireHalfRoute(app, { ra, prefix } = {}) {
       console.error(`reconciling authority: ${e.message}`);
       res.status(503).json({ error: "Wire keys are unavailable" });
     }
+  });
+}
+
+/**
+ * GET <prefix>/ra/journal?after=&limit= and GET <prefix>/ra/checkpoint:
+ * public (no identity hash in either), so a witness outside the operator can
+ * replay the journal and timestamp the checkpoint. The audit runs at most
+ * once a minute.
+ */
+function mountLinkageRoutes(app, { ra, prefix } = {}) {
+  if (!ra || typeof prefix !== "string") throw new Error("mountLinkageRoutes: ra and prefix are required");
+  let cached, cachedAt = 0;
+  const fail = (res, e) => { console.error(`reconciling authority journal: ${e.message}`); res.status(503).json({ error: "The linkage journal is unavailable" }); };
+  app.get(`${prefix}/ra/journal`, async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try { res.json({ events: await ra.journalSince(Number(req.query?.after) || 0, Number(req.query?.limit) || 1000) }); } catch (e) { fail(res, e); }
+  });
+  app.get(`${prefix}/ra/checkpoint`, async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+      if (!cached || Date.now() - cachedAt > 60_000) { cached = await ra.checkpoint(); cachedAt = Date.now(); }
+      res.json(cached);
+    } catch (e) { fail(res, e); }
   });
 }
 
@@ -264,6 +325,7 @@ function mountRecoveryRoutes(app, { ra, prefix, tenant, apiBase, locationProof, 
   };
   app.post(`${prefix}/recovery/target`, ...middleware, handle((b) => ra.recoveryTarget(b)));
   app.post(`${prefix}/recovery/cosign`, ...middleware, handle((b) => ra.cosign(b)));
+  mountLinkageRoutes(app, { ra, prefix });
 }
 
-module.exports = { createReconcilingAuthority, mountRecoveryRoutes, mountWireHalfRoute, wireTicketMessage, recoveryTargetMessage, ReconcileError };
+module.exports = { createReconcilingAuthority, mountRecoveryRoutes, mountLinkageRoutes, mountWireHalfRoute, wireTicketMessage, recoveryTargetMessage, ReconcileError };

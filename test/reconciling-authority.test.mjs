@@ -15,7 +15,7 @@ function sqlite() {
   const d = new DatabaseSync(":memory:");
   return { query: async (text, params = []) => {
     const st = d.prepare(text.replace(/\$(\d+)/g, "?$1"));
-    return /^\s*SELECT/is.test(text) ? { rows: st.all(...params) } : (st.run(...params), { rows: [] });
+    return /^\s*SELECT|RETURNING/is.test(text) ? { rows: st.all(...params) } : (st.run(...params), { rows: [] });
   } };
 }
 const hex = (k) => mldsaKey.rawPublicHex(k.publicKey);

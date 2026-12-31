@@ -15,7 +15,7 @@ const { enrollmentDigest } = require("../adapters/server/twoListRoutes.cjs");
 
 // An in-memory stand-in for the CockroachDB tables tenantChat keeps.
 function memoryDb() {
-  const t = { conversations: [], members: [], invites: [], linkage: [] };
+  const t = { conversations: [], members: [], invites: [], linkage: [], journal: [] };
   const query = async (sql, p) => {
     if (/^CREATE TABLE/.test(sql)) return { rows: [] };
     if (/INSERT INTO shychat_conversations/.test(sql)) { t.conversations.push({ tenant: p[0], conversation_id: p[1], title_sealed: null, created_at: new Date() }); return { rows: [] }; }
@@ -26,7 +26,10 @@ function memoryDb() {
     if (/INSERT INTO shychat_invites/.test(sql)) { t.invites.push({ code_hash: p[1], conversation_id: p[2] }); return { rows: [] }; }
     if (/SELECT conversation_id FROM shychat_invites/.test(sql)) return { rows: t.invites.filter((i) => i.code_hash === p[1]) };
     if (/DELETE FROM shychat_members/.test(sql)) { t.members = t.members.filter((m) => !(m.conversation_id === p[1] && m.member_ref === p[2])); return { rows: [] }; }
-    if (/INSERT INTO shyware_ra_linkage/.test(sql)) { t.linkage.push({ core: p[1], submission_id: p[4], identity_hash: p[3], conversation_id: p[2] }); return { rows: [] }; }
+    if (/INSERT INTO shyware_ra_linkage_journal/.test(sql)) { t.journal.push({ seq: p[2], kind: p[3], scope: p[4], submission_id: p[5], reason: p[6], at: p[7], head: p[8] }); return { rows: [] }; }
+    if (/FROM shyware_ra_linkage_journal/.test(sql)) return { rows: t.journal.filter((e) => e.seq > p[2]) };
+    if (/SELECT scoping_id, submission_id FROM shyware_ra_linkage/.test(sql)) return { rows: [] };
+    if (/INSERT INTO shyware_ra_linkage/.test(sql)) { t.linkage.push({ core: p[1], submission_id: p[4], identity_hash: p[3], conversation_id: p[2] }); return { rows: [{ submission_id: p[4] }] }; }
     throw new Error("unexpected SQL " + sql);
   };
   return { t, query };
@@ -127,6 +130,8 @@ test("messenger end to end: conversations, invites, one enrollment per message, 
     for (const s of seen.filter((s) => s.url.includes("/ledger/"))) assert.equal("x-test-uid" in s.headers, false);
     // The RA's linkage names messages and identity hashes, never an account.
     assert.equal(t.linkage.length, 3);
+    assert.deepEqual(t.journal.map((e) => e.kind), ["add", "add", "add"], "each linkage write is journaled");
+    assert.equal(JSON.stringify(t.journal).includes(t.linkage[0].identity_hash), false, "the journal names no identity hash");
     assert.equal(JSON.stringify(t.linkage).includes("alice"), false);
     assert.equal(JSON.stringify(t.members).includes("alice"), false);
 
