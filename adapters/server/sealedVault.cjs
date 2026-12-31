@@ -186,12 +186,13 @@ function mountSealedVault(app, o) {
       || Buffer.from(b.sealed, "base64").length < 28) refuse(400, "sealed must be the device-sealed vault (base64)", "invalid_vault");
     if (b.replaces !== undefined && !HEX32.test(b.replaces)) refuse(400, "replaces must be a commitment", "invalid_request");
     if (Buffer.from(b.sealed, "base64").length > maxSealed) refuse(413, `a vault is at most ${maxBytes} bytes`, "too_large");
-    if (recipient && !itemOf(b.sealed)) refuse(400, "a recipient-class entry is a sealed item", "invalid_vault");
     const enrolled = mldsa.verify(ENCLAVE_KEY, crypto.createHash("sha256").update(b.device_pub_key + SCOPE + b.identity_hash).digest(), b.idv_attestation_sig);
     if (!enrolled) refuse(403, "the key is not enrolled for this vault", "not_enrolled");
     const sealed = b.sealed;
     const commitment = commitmentOfSealed(sealed);
     if (!mldsa.verify(b.device_pub_key, sealMessage(domain, TENANT, bucket, b.timestamp, commitment, b.replaces), b.signature)) refuse(403, "not signed by this key", "bad_signature");
+    // Who is asking comes first (enrollment, signature); then what a recipient-class entry must be.
+    if (recipient && !itemOf(sealed)) refuse(400, "a recipient-class entry is a sealed item", "invalid_vault");
     await db.query(`UPSERT INTO ${table} (commitment, sealed, created_at) VALUES ($1, $2, now())`, [commitment, sealed]);
     if (b.replaces) {
       // Only the key that owns the entry naming the old vault drops it.

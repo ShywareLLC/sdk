@@ -174,6 +174,13 @@ test('grant routes: the owner grants, the desk reads only live grants (logged) a
   assert.equal(h.answers.length, 0);
 });
 
+test('a seal from a key the enclave did not enroll is refused as such, before its format', async () => {
+  const h = harness();
+  const out = await h.call('POST /api/reports/seal', { sealed: Buffer.alloc(32).toString('base64'), device_pub_key: 'ab'.repeat(1952), identity_hash: 'c'.repeat(64),
+    idv_attestation_sig: 'AA==', timestamp: now(), signature: 'AA==' });
+  assert.equal(out.json.code, 'not_enrolled');
+});
+
 test('a recipient-class seal must be a sealed item', async () => {
   const h = harness();
   const d = h.device();
