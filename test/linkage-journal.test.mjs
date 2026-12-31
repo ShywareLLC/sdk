@@ -7,7 +7,7 @@ import { mldsaKey } from "./_mldsa.mjs";
 
 const require = createRequire(import.meta.url);
 const { createReconcilingAuthority, mountLinkageRoutes } = require("../adapters/server/reconcilingAuthority.cjs");
-const { GENESIS, journalHead, checkpointMessage, replay } = require("../adapters/server/linkageJournal.cjs");
+const { GENESIS, journalHead, checkpointMessage, replay, memoryArchive, archiveKeyFromSeed } = require("../adapters/server/linkageJournal.cjs");
 
 function sqlite() {
   const d = new DatabaseSync(":memory:");
@@ -26,7 +26,7 @@ test("journal format is Thumbprint's (core services/reconcile journal vector)", 
   assert.equal(h1, "163b0804179fe9d734d6069c63b94c4e1a4b42796897424c58dc2dbb1e46e016");
   assert.equal(h2, "aec43203dbb3b57f78fc18aab8adcb5141c4cc3ecf71146603ad75a1abe3bf92");
   const msg = checkpointMessage({ tenant: "t", seq: 2, head: h2, at: 1800000002, scopes: { "poll-1": { journal: 0, store: 0 } }, mismatches: [] });
-  assert.equal(msg.toString("hex"), "f29ddea21dd57b2839031df40ac771761999177daa9049614b21d9e95c12eb96");
+  assert.equal(msg.toString("hex"), "bd57da4e230a96e0ec482d9d382c30eb6c8f3a24f872d9bdf866aa66dce5d61f");
   assert.throws(() => replay([{ ...e1, head: h1 }, { ...e2, head: h1 }]), /doesn't chain/);
 });
 
@@ -86,4 +86,40 @@ test("a table that predates the journal is adopted once; the routes serve journa
   const call = async (p, query = {}) => { let out; await routes[p]({ query }, { set() {}, json: (b) => { out = b; }, status() { return this; } }); return out; };
   assert.equal((await call("/api/chat/ra/journal", { after: "0" })).events.length, 1);
   assert.equal((await call("/api/chat/ra/checkpoint")).seq, 1);
+});
+
+test("locked archive drill: the operator wipes the RA's tables; the archive rebuilds them, erasures kept", async () => {
+  const seed = crypto.randomBytes(32).toString("hex");
+  const enclave = crypto.generateKeyPairSync("ml-dsa-65");
+  const archive = memoryArchive();
+  let t = 1800000000;
+  const opts = { tenant: "keybox", core: "store", reconcileKey: seed, enclavePubKeyHex: mldsaKey.rawPublicHex(enclave.publicKey), archive, now: () => ++t };
+  const db = sqlite();
+  const ra = createReconcilingAuthority({ db, ...opts });
+  const q = (sid, ih, scope = "vault") => ra.onQueued({ op: "replace", scoping_id: scope, identity_hash: ih, submission_id: sid });
+  await q(ids("a"), "1".repeat(64));
+  await q(ids("b"), "2".repeat(64));
+  await ra.journal.snapshot();
+  await q(ids("c"), "3".repeat(64), "vault-2");
+  await ra.forget("vault", "2".repeat(64));
+  const before = await ra.checkpoint();
+  assert.equal(before.archived_seq, before.seq, "every event is locked as it is journaled");
+  for (const [name, body] of archive.objs) assert.ok(!String(body).includes("1".repeat(64)), `${name} holds an identity hash in the clear`);
+  await assert.rejects(archive.put([...archive.objs.keys()][0], "{}"), /exists/);
+  assert.ok(!JSON.stringify(await ra.journalSince(0)).includes("sealed"), "the public journal has no sealed copies");
+
+  // The wipe: a new database; only the archive is left.
+  const ra2 = createReconcilingAuthority({ db: sqlite(), ...opts });
+  const out = await ra2.restoreFromArchive();
+  assert.equal(out.head, before.head);
+  assert.equal(out.rows, 2);
+  assert.deepEqual([...(await ra2.linked("vault", "1".repeat(64)))], [ids("a")]);
+  assert.deepEqual([...(await ra2.linked("vault-2", "3".repeat(64)))], [ids("c")]);
+  assert.equal((await ra2.linked("vault", "2".repeat(64))).size, 0, "the erased row stays erased");
+
+  // Another RA's seed can't open it.
+  const other = await archiveKeyFromSeed(crypto.randomBytes(32).toString("hex"));
+  const sealedEvent = JSON.parse(String(archive.objs.get("keybox/store/journal/0000000000000001.json")));
+  assert.throws(() => other.open("keybox/store", "vault", ids("a"), sealedEvent.sealed));
+  if (process.env.RA_ARCHIVE_DUMP) require("node:fs").writeFileSync(process.env.RA_ARCHIVE_DUMP, JSON.stringify({ seed, objs: Object.fromEntries([...archive.objs].map(([k, v]) => [k, String(v)])) }));
 });

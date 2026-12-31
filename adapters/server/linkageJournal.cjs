@@ -14,6 +14,13 @@
 //
 // Storage is any pg-compatible db.query (CockroachDB in production); the
 // audit reads the linkage table through the same interface.
+//
+// Locked archive (same objects as core services/reconcile/archive.go): with
+// an archive (s3Archive: a bucket with Object Lock in COMPLIANCE mode) every
+// event goes there as it is journaled, each add carrying its identity hash
+// sealed to an ML-KEM-768 key derived from the RA's own seed, plus a signed
+// daily snapshot, so deleting the RA's database destroys nothing: restore()
+// rebuilds it, erasures kept. No enclave half: the archive adds no reader.
 
 const crypto = require("node:crypto");
 
@@ -30,10 +37,123 @@ const joined = (parts) => {
 /** The head an event chains onto prev. */
 const journalHead = (prev, e) => joined(["shyware-ra-journal-v1", prev, e.seq, e.kind, e.scope, e.submission_id, e.reason || "", e.at]).digest("hex");
 
-/** What the RA signs for a checkpoint (32 bytes). */
+const CHECKPOINT_V = "shyware-ra-checkpoint-v2";
+
+/** What the RA signs for a checkpoint (32 bytes); v2 also names the archived seq. */
 function checkpointMessage(c) {
   const lines = Object.keys(c.scopes || {}).sort().map((s) => `${s}:${c.scopes[s].journal}:${c.scopes[s].store}\n`).join("");
-  return joined(["shyware-ra-checkpoint-v1", c.tenant, c.seq, c.head, c.at, lines, (c.mismatches || []).length]).digest();
+  const v = c.v || CHECKPOINT_V;
+  return joined([v, c.tenant, c.seq, c.head, c.at, lines, (c.mismatches || []).length, ...(v === CHECKPOINT_V ? [c.archived_seq || 0] : [])]).digest();
+}
+
+// ── locked archive ──────────────────────────────────────────────────────────
+
+const KEM_DOMAIN = "shyware-ra-archive-kem-v1\0";
+const SEAL_DOMAIN = "shyware-ra-archive-seal-v1\0";
+const rowAAD = (label, scope, id) => Buffer.from(["shyware-ra-archive-row-v1", label, scope, id].join("\0"));
+const pad = (n) => String(n).padStart(16, "0");
+const eventName = (label, seq) => `${label}/journal/${pad(seq)}.json`;
+const snapshotName = (label, seq) => `${label}/snapshot/${pad(seq)}.json`;
+const seqOf = (name) => Number(name.slice(name.lastIndexOf("/") + 1, -5));
+
+/** The archive key, from the RA's 32-byte ML-DSA-65 seed (hex): seal, open. */
+async function archiveKeyFromSeed(seedHex) {
+  if (!/^[0-9a-f]{64}$/i.test(seedHex || "")) throw new Error("archiveKeyFromSeed: the RA seed is 32 bytes (hex)");
+  const { ml_kem768 } = await import("@noble/post-quantum/ml-kem.js");
+  const s64 = crypto.createHash("sha512").update(Buffer.concat([Buffer.from(KEM_DOMAIN), Buffer.from(seedHex, "hex")])).digest();
+  const { publicKey, secretKey } = ml_kem768.keygen(new Uint8Array(s64));
+  const aesKey = (ss) => crypto.createHash("sha256").update(Buffer.concat([Buffer.from(SEAL_DOMAIN), Buffer.from(ss)])).digest();
+  return {
+    publicKeyHex: Buffer.from(publicKey).toString("hex"),
+    seal(label, scope, id, identityHash) {
+      const { cipherText, sharedSecret } = ml_kem768.encapsulate(publicKey);
+      const iv = crypto.randomBytes(12);
+      const c = crypto.createCipheriv("aes-256-gcm", aesKey(sharedSecret), iv);
+      c.setAAD(rowAAD(label, scope, id));
+      return Buffer.concat([Buffer.from(cipherText), iv, c.update(identityHash, "utf8"), c.final(), c.getAuthTag()]).toString("base64");
+    },
+    open(label, scope, id, sealed) {
+      const raw = Buffer.from(sealed, "base64");
+      const ss = ml_kem768.decapsulate(raw.subarray(0, 1088), secretKey);
+      const iv = raw.subarray(1088, 1100), body = raw.subarray(1100, raw.length - 16), tag = raw.subarray(raw.length - 16);
+      const d = crypto.createDecipheriv("aes-256-gcm", aesKey(ss), iv);
+      d.setAAD(rowAAD(label, scope, id)); d.setAuthTag(tag);
+      return Buffer.concat([d.update(body), d.final()]).toString("utf8");
+    },
+  };
+}
+
+function snapshotMessage(s) {
+  const h = joined(["shyware-ra-snapshot-v1", s.tenant, s.seq, s.head, s.at]);
+  for (const r of s.rows) { h.update(Buffer.from([0])); h.update(`${r.scope}\x01${r.submission_id}\x01${r.sealed || ""}`); }
+  return h.digest();
+}
+
+/** A write-once in-memory archive (tests, drills). */
+function memoryArchive() {
+  const objs = new Map();
+  return {
+    objs,
+    async put(name, body) { if (objs.has(name)) { const e = new Error("archive: object exists"); e.code = "exists"; throw e; } objs.set(name, Buffer.from(body)); },
+    async get(name) { if (!objs.has(name)) throw new Error(`archive: no ${name}`); return objs.get(name); },
+    async list(prefix) { return [...objs.keys()].filter((k) => k.startsWith(prefix)).sort(); },
+  };
+}
+
+/**
+ * An S3 bucket created with Object Lock (COMPLIANCE default retention):
+ * nobody, the account root included, deletes or overwrites an object before
+ * its retention ends. Needs @aws-sdk/client-s3 (an optional dependency);
+ * credentials from the default chain (the host's instance role).
+ */
+function s3Archive({ bucket, region = "us-east-1", client } = {}) {
+  if (!bucket) throw new Error("s3Archive: bucket is required");
+  let s3;
+  const lib = () => (s3 ||= import("@aws-sdk/client-s3").then((m) => ({ m, c: client || new m.S3Client({ region }) })));
+  return {
+    async put(name, body) {
+      const { m, c } = await lib();
+      try { await c.send(new m.PutObjectCommand({ Bucket: bucket, Key: name, Body: body, IfNoneMatch: "*", ContentType: "application/json" })); }
+      catch (e) { if (e?.name === "PreconditionFailed" || e?.$metadata?.httpStatusCode === 412) { const x = new Error("archive: object exists"); x.code = "exists"; throw x; } throw e; }
+    },
+    async get(name) { const { m, c } = await lib(); const o = await c.send(new m.GetObjectCommand({ Bucket: bucket, Key: name })); return Buffer.from(await o.Body.transformToByteArray()); },
+    async list(prefix) {
+      const { m, c } = await lib(); const out = []; let token;
+      do { const r = await c.send(new m.ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token })); for (const o of r.Contents || []) out.push(o.Key); token = r.NextContinuationToken; } while (token);
+      return out.sort();
+    },
+  };
+}
+
+/**
+ * Rebuilds the live linkage from the archive: the latest snapshot (its
+ * signature checked against the RA's public key), then every event after it,
+ * replayed and checked. Returns {head, seq, rows:[{scope, submission_id,
+ * identity_hash}]}; erased rows aren't in it.
+ */
+async function restore({ archive, label, key, raPublicKey }) {
+  const snaps = await archive.list(`${label}/snapshot/`);
+  let head = GENESIS, seq = 0;
+  const live = new Map(), sealed = new Map();
+  if (snaps.length) {
+    const s = JSON.parse(String(await archive.get(snaps[snaps.length - 1])));
+    if (s.tenant !== label || !crypto.verify(null, snapshotMessage(s), raPublicKey, Buffer.from(s.sig, "hex"))) throw new Error("restore: the snapshot isn't the RA's");
+    for (const r of s.rows) { (live.get(r.scope) || live.set(r.scope, new Set()).get(r.scope)).add(r.submission_id); sealed.set(`${r.scope}\0${r.submission_id}`, r.sealed); }
+    head = s.head; seq = s.seq;
+  }
+  for (const name of await archive.list(`${label}/journal/`)) {
+    if (seqOf(name) <= seq) continue;
+    const e = JSON.parse(String(await archive.get(name)));
+    ({ head, seq } = replay([e], head, seq, live));
+    if (e.kind === "add") sealed.set(`${e.scope}\0${e.submission_id}`, e.sealed); else sealed.delete(`${e.scope}\0${e.submission_id}`);
+  }
+  const rows = [];
+  for (const [scope, ids] of [...live].sort()) for (const id of [...ids].sort()) {
+    const sl = sealed.get(`${scope}\0${id}`);
+    if (!sl) throw new Error(`restore: ${scope}/${id} was adopted without a sealed copy`);
+    rows.push({ scope, submission_id: id, identity_hash: key.open(label, scope, id, sl) });
+  }
+  return { head, seq, rows };
 }
 
 /**
@@ -70,50 +190,94 @@ function replay(events, prevHead = GENESIS, prevSeq = 0, live = new Map()) {
  * @param {string} o.table          the journal table (default shyware_ra_linkage_journal)
  * @param {function} [o.now]
  */
-function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_journal", now = () => Math.floor(Date.now() / 1000) } = {}) {
+function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_journal", now = () => Math.floor(Date.now() / 1000), archive, archiveKey, sign } = {}) {
+  const label = `${tenant}/${core}`;
   if (typeof db?.query !== "function") throw new Error("createLinkageJournal: db is required");
   if (!TABLE.test(table)) throw new Error("createLinkageJournal: invalid table name");
   let ready;
   const ensure = () => (ready ||= db.query(`CREATE TABLE IF NOT EXISTS ${table} (
       tenant TEXT NOT NULL, core TEXT NOT NULL, seq INT8 NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, submission_id TEXT NOT NULL,
-      reason TEXT NOT NULL DEFAULT '', at INT8 NOT NULL, head TEXT NOT NULL, PRIMARY KEY (tenant, core, seq))`).catch((e) => { ready = undefined; throw e; }));
-  const row = (r) => ({ seq: Number(r.seq), kind: r.kind, scope: r.scope, submission_id: r.submission_id, ...(r.reason ? { reason: r.reason } : {}), at: Number(r.at), head: r.head });
+      reason TEXT NOT NULL DEFAULT '', at INT8 NOT NULL, head TEXT NOT NULL, sealed TEXT NOT NULL DEFAULT '', PRIMARY KEY (tenant, core, seq))`).catch((e) => { ready = undefined; throw e; }));
+  const row = (r, withSealed) => ({ seq: Number(r.seq), kind: r.kind, scope: r.scope, submission_id: r.submission_id, ...(r.reason ? { reason: r.reason } : {}), at: Number(r.at), head: r.head,
+    ...(withSealed && r.sealed ? { sealed: r.sealed } : {}) });
 
   let state; // {head, seq, live}
   let chain = Promise.resolve();
   const serial = (fn) => { const p = chain.then(fn, fn); chain = p.catch(() => {}); return p; };
 
-  async function since(after = 0, limit = 1000) {
+  /** Events after a seq; the sealed copies only on request (never on the public route). */
+  async function since(after = 0, limit = 1000, { withSealed = false } = {}) {
     await ensure();
-    const { rows } = await db.query(`SELECT seq, kind, scope, submission_id, reason, at, head FROM ${table} WHERE tenant = $1 AND core = $2 AND seq > $3 ORDER BY seq LIMIT $4`,
+    const { rows } = await db.query(`SELECT seq, kind, scope, submission_id, reason, at, head, sealed FROM ${table} WHERE tenant = $1 AND core = $2 AND seq > $3 ORDER BY seq LIMIT $4`,
       [tenant, core, Math.max(0, Number(after) || 0), Math.min(1000, Math.max(1, Number(limit) || 1000))]);
-    return rows.map(row);
+    return rows.map((r) => row(r, withSealed));
   }
 
   async function load() {
     if (state) return state;
     let s = { head: GENESIS, seq: 0, live: new Map() };
+    const sealed = new Map();
     for (;;) {
-      const batch = await since(s.seq, 1000);
+      const batch = await since(s.seq, 1000, { withSealed: true });
       if (!batch.length) break;
       s = replay(batch, s.head, s.seq, s.live);
+      for (const e of batch) { if (e.kind === "add") sealed.set(`${e.scope}\0${e.submission_id}`, e.sealed || ""); else sealed.delete(`${e.scope}\0${e.submission_id}`); }
+    }
+    s.sealed = sealed;
+    s.archived = state?.archived ?? 0;
+    if (archive && !state) {
+      const names = await archive.list(`${label}/journal/`);
+      if (names.length) s.archived = Math.max(s.archived, seqOf(names[names.length - 1]));
     }
     return (state = s);
   }
 
-  async function appendLocked(kind, scope, id, reason = "") {
+  async function appendLocked(kind, scope, id, reason = "", identityHash = "") {
     const s = await load();
     const e = { seq: s.seq + 1, kind, scope, submission_id: id, ...(reason ? { reason } : {}), at: now() };
     e.head = journalHead(s.head, e);
+    const ak = archiveKey && await archiveKey;
+    if (kind === "add" && identityHash && ak) e.sealed = ak.seal(label, scope, id, identityHash);
     replay([e], s.head, s.seq, s.live);
-    await db.query(`INSERT INTO ${table} (tenant, core, seq, kind, scope, submission_id, reason, at, head) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [tenant, core, e.seq, kind, scope, id, reason, e.at, e.head]);
+    await db.query(`INSERT INTO ${table} (tenant, core, seq, kind, scope, submission_id, reason, at, head, sealed) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [tenant, core, e.seq, kind, scope, id, reason, e.at, e.head, e.sealed || ""]);
     s.head = e.head; s.seq = e.seq;
+    if (kind === "add") s.sealed.set(`${scope}\0${id}`, e.sealed || ""); else s.sealed.delete(`${scope}\0${id}`);
+    if (archive && s.archived === e.seq - 1) {
+      try { await Promise.race([archive.put(eventName(label, e.seq), JSON.stringify(e)), new Promise((_, r) => setTimeout(() => r(new Error("archive timeout")), 3000).unref?.())]); s.archived = e.seq; }
+      catch { /* catchUp() uploads it */ }
+    }
     return e;
   }
 
-  /** add (once per live id) */
-  const add = (scope, id, reason = "") => serial(async () => { const s = await load(); if (!s.live.get(scope)?.has(id)) return appendLocked("add", scope, id, reason); });
+  /** Uploads events the archive is missing, in order. */
+  const catchUp = () => serial(async () => {
+    if (!archive) return 0;
+    const s = await load();
+    for (;;) {
+      const batch = await since(s.archived, 500, { withSealed: true });
+      if (!batch.length) return s.archived;
+      for (const e of batch) {
+        try { await archive.put(eventName(label, e.seq), JSON.stringify(e)); } catch (err) { if (err.code !== "exists") throw err; }
+        s.archived = e.seq;
+      }
+    }
+  });
+
+  /** A signed snapshot of the live linkage at the current seq. */
+  const snapshot = () => serial(async () => {
+    if (!archive || !sign) throw new Error("linkage journal: no archive or no RA key to sign with");
+    const s = await load();
+    const rows = [];
+    for (const [scope, ids] of [...s.live].sort()) for (const id of [...ids].sort()) rows.push({ scope, submission_id: id, ...(s.sealed.get(`${scope}\0${id}`) ? { sealed: s.sealed.get(`${scope}\0${id}`) } : {}) });
+    const snap = { v: "shyware-ra-snapshot-v1", tenant: label, seq: s.seq, head: s.head, at: now(), rows };
+    snap.sig = Buffer.from(await sign(snapshotMessage(snap))).toString("hex");
+    try { await archive.put(snapshotName(label, s.seq), JSON.stringify(snap)); } catch (err) { if (err.code !== "exists") throw err; }
+    return snap;
+  });
+
+  /** add (once per live id); the identity hash is only sealed for the archive */
+  const add = (scope, id, reason = "", identityHash = "") => serial(async () => { const s = await load(); if (!s.live.get(scope)?.has(id)) return appendLocked("add", scope, id, reason, identityHash); });
   /** erase (only a live id; a reason is required) */
   const erase = (scope, id, reason) => serial(async () => { const s = await load(); if (s.live.get(scope)?.has(id)) return appendLocked("erase", scope, id, reason); });
   /** erase every live id of a scope */
@@ -121,9 +285,9 @@ function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_jo
     const s = await load();
     for (const id of [...(s.live.get(scope) || [])].sort()) await appendLocked("erase", scope, id, reason);
   });
-  const live = () => serial(async () => { state = undefined; const s = await load(); return s; });
+  const live = () => serial(async () => { const archived = state?.archived; state = undefined; const s = await load(); if (archived > s.archived) s.archived = archived; return s; });
 
-  return { since, add, erase, eraseScope, live, tenant, core };
+  return { since, add, erase, eraseScope, live, catchUp, snapshot, tenant, core, label };
 }
 
 /**
@@ -133,7 +297,7 @@ function createLinkageJournal({ db, tenant, core, table = "shyware_ra_linkage_jo
 async function auditCheckpoint(journal, stored, { label, sign, publicKeyHex, now = () => Math.floor(Date.now() / 1000) } = {}) {
   const s = await journal.live();
   const scopes = new Set([...s.live.keys(), ...Object.keys(stored)]);
-  const c = { v: "shyware-ra-checkpoint-v1", tenant: label, seq: s.seq, head: s.head, at: now(), scopes: {}, mismatches: [] };
+  const c = { v: CHECKPOINT_V, tenant: label, seq: s.seq, head: s.head, at: now(), scopes: {}, mismatches: [], archived_seq: s.archived || 0 };
   for (const scope of [...scopes].sort()) {
     const j = s.live.get(scope) || new Set();
     const st = new Set(stored[scope] || []);
@@ -146,4 +310,5 @@ async function auditCheckpoint(journal, stored, { label, sign, publicKeyHex, now
   return c;
 }
 
-module.exports = { GENESIS, journalHead, checkpointMessage, replay, createLinkageJournal, auditCheckpoint };
+module.exports = { GENESIS, journalHead, checkpointMessage, snapshotMessage, replay, createLinkageJournal, auditCheckpoint,
+  archiveKeyFromSeed, memoryArchive, s3Archive, restore, eventName, snapshotName };

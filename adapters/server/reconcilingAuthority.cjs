@@ -39,7 +39,7 @@
 const crypto = require("node:crypto");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantAuthority } = require("./tenantAuthority.cjs");
-const { createLinkageJournal, auditCheckpoint } = require("./linkageJournal.cjs");
+const { createLinkageJournal, auditCheckpoint, archiveKeyFromSeed, restore } = require("./linkageJournal.cjs");
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const TABLE = /^[a-z_][a-z0-9_]{0,62}$/;
@@ -80,9 +80,12 @@ const refuse = (status, message, code) => { throw new ReconcileError(status, mes
  * @param {function} [o.scopeOk]         (scopingId) => boolean|Promise: a scope this tenant serves
  * @param {string} [o.ledgerCore]        the chain's core name, when it differs (mail rides on chat)
  * @param {string} [o.table]             default "shyware_ra_linkage"
+ * @param {object} [o.archive]           a write-once archive (linkageJournal s3Archive: Object Lock COMPLIANCE)
+ * @param {string} [o.archiveSeedHex]    the RA's ML-DSA-65 seed (hex) the archive key derives from;
+ *                                       defaults to reconcileKey when that is a seed
  */
 function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePubKeyHex, scopeOk = () => true, ledgerCore, apiBase = "http://127.0.0.1:8095",
-  fetchImpl = globalThis.fetch, table = "shyware_ra_linkage", now = () => Math.floor(Date.now() / 1000) } = {}) {
+  fetchImpl = globalThis.fetch, table = "shyware_ra_linkage", now = () => Math.floor(Date.now() / 1000), archive, archiveSeedHex } = {}) {
   if (typeof db?.query !== "function") throw new Error("createReconcilingAuthority: db is required");
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("createReconcilingAuthority: tenant is required");
   if (!/^[a-z]{2,16}$/.test(core || "")) throw new Error("createReconcilingAuthority: core is required");
@@ -99,7 +102,12 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   const ensure = () => (ready ||= db.query(`CREATE TABLE IF NOT EXISTS ${table} (
       tenant TEXT NOT NULL, core TEXT NOT NULL, scoping_id TEXT NOT NULL, identity_hash TEXT NOT NULL, submission_id TEXT NOT NULL,
       queued_at INT8 NOT NULL, PRIMARY KEY (tenant, core, scoping_id, identity_hash, submission_id))`).then(adopt).catch((e) => { ready = undefined; throw e; }));
-  const journal = createLinkageJournal({ db, tenant, core, table: `${table}_journal`, now });
+  const seedHex = archiveSeedHex ?? (typeof reconcileKey === "string" && /^[0-9a-f]{64}$/i.test(reconcileKey.trim()) ? reconcileKey.trim() : null);
+  if (archive && (!seedHex || !ra)) throw new Error("createReconcilingAuthority: an archive needs the RA's seed (reconcileKey as seed hex, or archiveSeedHex) and enclavePubKeyHex");
+  const archiveKey = archive ? archiveKeyFromSeed(seedHex) : undefined;
+  archiveKey?.catch(() => {});
+  const journal = createLinkageJournal({ db, tenant, core, table: `${table}_journal`, now, archive, archiveKey,
+    sign: ra ? (m) => crypto.sign(null, m, ra) : undefined });
 
   /** A table that predates the journal is adopted once, when the journal is empty. */
   async function adopt() {
@@ -119,7 +127,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     await ensure();
     const { rows } = await db.query(`INSERT INTO ${table} (tenant, core, scoping_id, identity_hash, submission_id, queued_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING submission_id`,
       [tenant, core, scoping_id, identity_hash, submission_id, now()]);
-    if (rows.length) await journal.add(scoping_id, submission_id);
+    if (rows.length) await journal.add(scoping_id, submission_id, "", identity_hash);
   }
 
   async function linked(scopingId, identityHash) {
@@ -156,6 +164,32 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
   }
 
   const journalSince = async (after, limit) => { await ensure(); return journal.since(after, limit); };
+
+  /** Uploads to the archive every interval and snapshots every snapshotEvery; returns stop(). */
+  function startArchive({ interval = 5000, snapshotEvery = 86_400_000 } = {}) {
+    if (!archive) throw new Error("startArchive: no archive");
+    let last = 0, stopped = false;
+    const tick = async () => {
+      try { await ensure(); await journal.catchUp(); if (Date.now() - last >= snapshotEvery) { await journal.snapshot(); last = Date.now(); } }
+      catch (e) { console.error(`reconciling authority archive: ${e.message}`); }
+      if (!stopped) timer = setTimeout(tick, interval).unref?.() ?? timer;
+    };
+    let timer = setTimeout(tick, 0);
+    return () => { stopped = true; clearTimeout(timer); };
+  }
+
+  /**
+   * After the linkage table is lost: rebuilds it from the archive (the signed
+   * snapshot, then every event after it; erased rows stay erased).
+   */
+  async function restoreFromArchive() {
+    if (!archive) throw new Error("restoreFromArchive: no archive");
+    await ensure();
+    const out = await restore({ archive, label: `${tenant}/${core}`, key: await archiveKey, raPublicKey: crypto.createPublicKey(ra) });
+    for (const r of out.rows) await db.query(`INSERT INTO ${table} (tenant, core, scoping_id, identity_hash, submission_id, queued_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+      [tenant, core, r.scope, r.identity_hash, r.submission_id, now()]);
+    return { head: out.head, seq: out.seq, rows: out.rows.length };
+  }
 
   async function liveIds(scopingId) {
     let records;
@@ -263,7 +297,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     return { kem_ct: Buffer.from(cipherText).toString("base64"), iv: iv.toString("base64"), ct: ct.toString("base64") };
   }
 
-  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
+  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, recoveryTarget, cosign, wireHalf, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null };
 }
 
 /**
