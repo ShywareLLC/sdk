@@ -427,6 +427,23 @@ function mountLinkageRoutes(app, { ra, prefix } = {}) {
 }
 
 /**
+ * POST <prefix>/device-clear {approval}: the RA's co-signature of the enclave's approval to clear a
+ * blocked App Attest key of this tenant's app. No sign-in and no location gate: the approval is the
+ * proof (as the wire half), and the community API needs both signatures.
+ */
+function mountDeviceClearRoute(app, { ra, prefix } = {}) {
+  if (!ra || typeof prefix !== "string") throw new Error("mountDeviceClearRoute: ra and prefix are required");
+  app.post(`${prefix}/device-clear`, async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try { res.json(await ra.cosignDeviceClear(req.body || {})); } catch (e) {
+      if (e instanceof ReconcileError) return res.status(e.status).json({ error: e.message, code: e.code });
+      console.error(`reconciling authority: ${e.message}`);
+      res.status(503).json({ error: "Device clears are unavailable" });
+    }
+  });
+}
+
+/**
  * POST <prefix>/recovery/target and <prefix>/recovery/cosign, only from a
  * safe country (twoListRoutes recoveryLocationGate for o.tenant on o.apiBase):
  * a write-only submission keeps its linkage and is recoverable from there.
@@ -445,9 +462,8 @@ function mountRecoveryRoutes(app, { ra, prefix, tenant, apiBase, locationProof, 
   };
   app.post(`${prefix}/recovery/target`, ...middleware, handle((b) => ra.recoveryTarget(b)));
   app.post(`${prefix}/recovery/cosign`, ...middleware, handle((b) => ra.cosign(b)));
-  // No sign-in and no location gate: the enclave's approval is the proof (as the wire half).
-  app.post(`${prefix}/device-clear`, (req, res, next) => next(), handle((b) => ra.cosignDeviceClear(b)));
+  mountDeviceClearRoute(app, { ra, prefix });
   mountLinkageRoutes(app, { ra, prefix });
 }
 
-module.exports = { deviceClearMessage, createReconcilingAuthority, mountRecoveryRoutes, mountLinkageRoutes, mountWireHalfRoute, wireTicketMessage, recoveryTargetMessage, ReconcileError };
+module.exports = { deviceClearMessage, mountDeviceClearRoute, createReconcilingAuthority, mountRecoveryRoutes, mountLinkageRoutes, mountWireHalfRoute, wireTicketMessage, recoveryTargetMessage, ReconcileError };

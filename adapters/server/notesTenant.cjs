@@ -27,7 +27,7 @@
 // A hook throws an error with .status to refuse.
 
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
-const { createReconcilingAuthority, mountWireHalfRoute } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountWireHalfRoute, mountDeviceClearRoute } = require("./reconcilingAuthority.cjs");
 const { createTenantNotes } = require("./tenantNotes.cjs");
 
 /**
@@ -40,6 +40,7 @@ const { createTenantNotes } = require("./tenantNotes.cjs");
 function mountNotesTenant(app, {
   shyconfig, assetId, assetName, decimals = 2, ledgerApi = "http://127.0.0.1:8095", authorityKey = null, db,
   requireAuth, requireOperator, middleware = [], prefix = "/api/notes", membersPrefix = "/api/members", didit = null, hooks = {},
+  reconcileKey = null,
 } = {}) {
   const tenant = shyconfig?.app?.id;
   if (!tenant || !assetId) throw new Error("mountNotesTenant: shyconfig.app.id and assetId are required");
@@ -49,8 +50,10 @@ function mountNotesTenant(app, {
   mountTwoListRoutes(app, { tenant, core: "notes", prefix, scopes: [assetId], authorityPubKeyHex: enclavePubKeyHex, apiBase: ledgerApi });
   mountTwoListRoutes(app, { tenant, core: "membership", prefix: membersPrefix, authorityPubKeyHex: enclavePubKeyHex, apiBase: ledgerApi });
 
-  const ra = createReconcilingAuthority({ db, tenant, core: "notes", apiBase: ledgerApi, enclavePubKeyHex });
+  // reconcileKey (the manifest's deployment.reconcile_authority): the RA co-signs a blocked phone's clear.
+  const ra = createReconcilingAuthority({ db, tenant, core: "notes", apiBase: ledgerApi, enclavePubKeyHex, ...(reconcileKey ? { reconcileKey } : {}) });
   mountWireHalfRoute(app, { ra, prefix });
+  if (ra.reconcilePubKeyHex) mountDeviceClearRoute(app, { ra, prefix });
 
   const issuer = authorityKey ? createTenantNotes({ tenant, chainId: shyconfig.app.chain_id, authorityKey, apiBase: ledgerApi }) : null;
   const route = (handler) => async (req, res) => {

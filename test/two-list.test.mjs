@@ -334,6 +334,16 @@ test("a write-only submission keeps its linkage (recoverable from a safe country
   assert.equal((await call(app.routes["POST /api/ledger/attest/register"], { body: { keyId: "k" }, params: {} })).code, 400);
   assert.equal((await call(app.routes["POST /api/ledger/attest/register"], { body: { keyId: "k", attestation: "a", challenge: "c" }, params: {} })).code, 200);
   assert.equal(calls.at(-1).url, "http://127.0.0.1:8095/v1/keybox/attest/register");
+
+  // Device memory: the exact bytes go on with the assertion; a parsed body can't be forwarded.
+  const bytes = Buffer.from('{"signals":["debugger"],"build":"1"}');
+  const r2 = { status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; }, set() { return this; } };
+  await app.routes["POST /api/ledger/attest/integrity"].at(-1)(req(bytes), r2);
+  assert.equal(calls.at(-1).url, "http://127.0.0.1:8095/v1/keybox/attest/integrity");
+  assert.equal(calls.at(-1).body, bytes, "the asserted bytes, untouched");
+  assert.equal(calls.at(-1).headers["X-Attest-Token"], headers["x-attest-token"]);
+  const parsed = { ...req({ approval: {} }), _body: true };
+  assert.equal((await call(app.routes["POST /api/ledger/attest/clear"], parsed)).code, 415);
 });
 
 test("recovery routes answer only from a country the ledger API allows for the tenant", async () => {

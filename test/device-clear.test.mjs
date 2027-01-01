@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { nodeKey, verifies } from "./_mldsa.mjs";
 
 const require = createRequire(import.meta.url);
-const { createReconcilingAuthority, deviceClearMessage } = require("../adapters/server/reconcilingAuthority.cjs");
+const { createReconcilingAuthority, deviceClearMessage, mountDeviceClearRoute } = require("../adapters/server/reconcilingAuthority.cjs");
 
 function memoryDb() {
   const clears = new Set();
@@ -37,4 +37,17 @@ test("the RA co-signs a device clear only on the enclave's approval, once", asyn
   await assert.rejects(ra.cosignDeviceClear({ approval: signed({ ...a, expires_at: now + 3600 }, enclave) }), (e) => e.code === "expired");
   const noRa = createReconcilingAuthority({ db: memoryDb(), tenant: "keybox", core: "store", enclavePubKeyHex: enclave.hex });
   await assert.rejects(noRa.cosignDeviceClear({ approval: signed(a, enclave) }), (e) => e.code === "no_reconciling_authority");
+});
+
+test("the co-sign route answers the RA's signature and the RA's refusals as status codes", async () => {
+  const routes = {};
+  const app = { post: (p, fn) => { routes[p] = fn; } };
+  const ra = { cosignDeviceClear: async (b) => { if (!b.approval) { const { ReconcileError } = require("../adapters/server/reconcilingAuthority.cjs"); throw new ReconcileError(400, "invalid_request", "no approval"); } return { ra_sig: "x" }; } };
+  mountDeviceClearRoute(app, { ra, prefix: "/api/ledger" });
+  const res = () => ({ status(c) { this.code = c; return this; }, json(b) { this.body = b; return this; }, set() { return this; } });
+  const ok = res(); await routes["/api/ledger/device-clear"]({ body: { approval: {} } }, ok);
+  assert.deepEqual(ok.body, { ra_sig: "x" });
+  const bad = res(); await routes["/api/ledger/device-clear"]({ body: {} }, bad);
+  assert.equal(bad.code, 400);
+  assert.throws(() => mountDeviceClearRoute(app, {}), /ra and prefix/);
 });

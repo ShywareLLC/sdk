@@ -38,6 +38,8 @@
 //   GET  <prefix>/presence           the request's assessed location and a
 //                                    presence challenge for the device's verdict
 //   POST <prefix>/attest/register    an iOS App Attest key's one-time registration
+//   POST <prefix>/attest/integrity   its tripwire report (raw body, assertion over it)
+//   POST <prefix>/attest/clear       a blocked key's clear {approval, ra_sig, device_token} (raw body)
 //   POST <prefix>/dispatch           fixed-size cover traffic (DISPATCH_BYTES,
 //                                    sent as application/octet-stream): kind
 //                                    "dummy" is discarded by the ledger API,
@@ -231,6 +233,19 @@ function mountTwoListRoutes(app, o) {
     if (![keyId, attestation, challenge].every((v) => typeof v === "string" && v.length && v.length < 16384)) return res.status(400).json({ error: "the body is {keyId, attestation, challenge}" });
     return relay(res, `${root}/${tenant}/attest/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keyId, attestation, challenge }) });
   });
+
+  // An iOS app's device memory (core api device_memory.go): the tripwire report and a blocked key's clear.
+  // The App Attest assertion covers the exact body, so the client sends it as application/octet-stream and
+  // this proxy forwards those bytes untouched (no JSON parser may run first).
+  for (const leg of ["integrity", "clear"]) {
+    app.post(`${prefix}/attest/${leg}`, ...middleware, async (req, res) => {
+      res.set("Cache-Control", "no-store");
+      const raw = await readRaw(req);
+      if (raw === null) return res.status(415).json({ error: "send this body as application/octet-stream, before any JSON body parser" });
+      if (!raw.length || raw.length > 16384) return res.status(400).json({ error: "invalid request" });
+      return relay(res, `${root}/${tenant}/attest/${leg}`, { method: "POST", headers: { "Content-Type": "application/json", ...attestHeaders(req) }, body: raw });
+    });
+  }
 
   // Cover traffic. A dummy goes straight on (the ledger API discards it); a
   // real kind runs this core's /submit handler on the inner body, whose relay

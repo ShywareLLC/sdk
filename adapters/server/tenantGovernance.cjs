@@ -29,7 +29,7 @@ const { enrollmentDigest } = require("./twoListRoutes.cjs");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantPolls, openScopeMessage, TenantPollError } = require("./tenantPolls.cjs");
 const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
-const { createReconcilingAuthority, mountLinkageRoutes, recoveryTargetMessage } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountLinkageRoutes, recoveryTargetMessage, mountDeviceClearRoute } = require("./reconcilingAuthority.cjs");
 
 const GRANT_CONTRACT = "shyware-grant-v1";
 const GRANT_TTL_S = 10 * 60;
@@ -260,6 +260,7 @@ function mountGovernanceRoutes(app, { gov, uidOf, prefix = "/api/orgs", ledgerPr
   app.post(`${ledgerPrefix}/recovery/target`, ...middleware, handle((req) => gov.recoveryTarget(b(req))));
   app.post(`${ledgerPrefix}/recovery/cosign`, ...middleware, handle((req) => gov.cosign(b(req))));
   if (gov.linkage) mountLinkageRoutes(app, { ra: gov.linkage, prefix: ledgerPrefix });
+  if (gov.reconcilePubKeyHex) mountDeviceClearRoute(app, { ra: gov.linkage, prefix: ledgerPrefix });
 }
 
 module.exports = { GRANT_CONTRACT, canonical, grantDigest, openScopeMessage, recoveryTargetMessage, ballotOwnerHash, tallyOf, GovernanceError, createTenantGovernance, mountGovernanceRoutes };
