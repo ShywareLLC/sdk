@@ -31,6 +31,7 @@ import { keyFromSeed } from "./mldsa.js";
 import { preferredConfig, sealedFetch } from "./ohttp.js";
 import { toHex, fromHex, toBase64, fromBase64, concat } from "./encoding.js";
 import { ownerKeysFor } from "./splitKey.js";
+import { defaultAdmit } from "./browserDevice.js";
 
 export const MAIL_CONTRACT = "shymail-v1";
 const encoder = new TextEncoder();
@@ -140,11 +141,12 @@ export async function rekeyMessage(dataJSON) {
  *   raHalfUrl     the RA's half route (default `${base}/ledger/wire-half`)
  */
 export function createMail({ tenant, keySource = null, ledger, gateBase, ohttpConfigs, getIdToken, getHeaders, base = "/api/mail", fetchImpl = globalThis.fetch,
-  factor = null, raHalfUrl } = {}) {
+  factor = null, raHalfUrl, browserDevice } = {}) {
   if (!tenant) throw new Error("createMail: tenant is required");
   const needLedger = () => { if (!ledger || !gateBase || typeof getIdToken !== "function") throw new Error("Keybox x Shyware needs ledger, gateBase and getIdToken"); };
   const root = base.replace(/\/$/, "");
-  const chain = createTwoListClient({ base: `${root}/ledger`, core: "chat", fetchImpl });
+  const chain = createTwoListClient({ base: `${root}/ledger`, core: "chat", fetchImpl,
+    admit: defaultAdmit({ browserDevice, tenant, ledger, gateBase, getIdToken, getHeaders, fetchImpl, ohttpConfigs }) });
   const pinned = new Map(); // address -> {mailbox_id, version, kem_pub} last seen on the ledger
   const keyCache = new Map(); // `${mailbox_id}:${version}` -> keys
 

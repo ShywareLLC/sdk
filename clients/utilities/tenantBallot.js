@@ -127,8 +127,9 @@ export async function authorizeRecovery({ gateBase, ledger, tenant, device, data
  * The consumer server's org, proposal and ballot routes (orgRoles.cjs,
  * tenantGovernance.cjs, twoListRoutes.cjs core "voting").
  */
-export function createOrgClient({ base = "/api/orgs", ledgerBase = "/api/ledger/voting", fetchImpl = globalThis.fetch, getHeaders, transport, writeOnly } = {}) {
-  const chain = createTwoListClient({ base: ledgerBase, core: "voting", fetchImpl, getHeaders, transport, writeOnly });
+export function createOrgClient({ base = "/api/orgs", ledgerBase = "/api/ledger/voting", fetchImpl = globalThis.fetch, getHeaders, transport, writeOnly, admit } = {}) {
+  // admit: a browser's (browserDevice.js createBrowserDevice().admit).
+  const chain = createTwoListClient({ base: ledgerBase, core: "voting", fetchImpl, getHeaders, transport, writeOnly, admit });
   const join = (root, path) => root.replace(/\/$/, "") + path;
   async function call(url, init = {}) {
     const headers = { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(getHeaders ? await getHeaders() : {}) };

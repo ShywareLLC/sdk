@@ -22,6 +22,7 @@
 import { buildEnvelope, createDeviceKey, createTwoListClient, deviceKeyFromSeed, entryNonce } from "./twoListClient.js";
 import { enrollWithAccount } from "./enrollment.js";
 import { toHex, toBase64, fromBase64 } from "./encoding.js";
+import { defaultAdmit } from "./browserDevice.js";
 
 export const MESSAGE_CONTRACT = "shychat-message-v1";
 const encoder = new TextEncoder();
@@ -70,12 +71,13 @@ export async function openMessage(key, scope, payload) {
  *   base        the consumer server's messenger prefix (default "/api/messenger");
  *               its ledger routes are mounted at `${base}/ledger` (twoListRoutes, no auth)
  */
-export function createMessenger({ tenant, ledger, gateBase, getIdToken, getHeaders, base = "/api/messenger", fetchImpl = globalThis.fetch } = {}) {
+export function createMessenger({ tenant, ledger, gateBase, getIdToken, getHeaders, base = "/api/messenger", fetchImpl = globalThis.fetch, browserDevice } = {}) {
   if (!tenant || !ledger || !gateBase || typeof getIdToken !== "function") throw new Error("createMessenger: tenant, ledger, gateBase and getIdToken are required");
   const root = base.replace(/\/$/, "");
   // Envelopes go out without the account's headers: each proves itself by its
   // enrollment, and the server never sees an account next to a message.
-  const chain = createTwoListClient({ base: `${root}/ledger`, core: "chat", fetchImpl });
+  // A browser proves it is a registered device on each message (browserDevice.js): no account, no leaf.
+  const chain = createTwoListClient({ base: `${root}/ledger`, core: "chat", fetchImpl, admit: defaultAdmit({ browserDevice, tenant, ledger, gateBase, getIdToken, getHeaders, fetchImpl }) });
   const keys = new Map();
 
   async function api(path, init = {}) {

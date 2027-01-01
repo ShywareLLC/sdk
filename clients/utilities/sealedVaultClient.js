@@ -44,6 +44,7 @@ import { mailKeysFromSeed, rekeyMessage } from "./mailClient.js";
 import { keyFromSeed } from "./mldsa.js";
 import { createOrgKeys } from "./orgKeys.js";
 import { accessMessage, addressOf, answerMessage, itemOf, makeGrant, newItem, openAnswer, openGrant, openItem, openOwnItem, sealAnswer, sealItem } from "./grants.js";
+import { defaultAdmit } from "./browserDevice.js";
 
 const encoder = new TextEncoder();
 const now = () => Math.floor(Date.now() / 1000);
@@ -99,12 +100,15 @@ const GRANT_PURPOSE = "recipient";
  * @param {number} [o.publishTries]              polls for the gate's release (1.5 s apart)
  */
 export function createSealedVault({ tenant, bucket, domain, idToken, items = "vault", base = "/api", gateBase = "https://attest.thumbprint.us:8443",
-  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, publishTries = 20, waitMs = 1500, recipient = false, factor = defaultFactor() } = {}) {
+  ledger = "community", ohttpConfigs, fetchImpl = globalThis.fetch, publishTries = 20, waitMs = 1500, recipient = false, factor = defaultFactor(), browserDevice } = {}) {
   if (!tenant || !bucket || !domain || typeof idToken !== "function") throw new Error("createSealedVault: tenant, bucket, domain and idToken are required");
   const scope = { tenant, core: "store", scopingId: bucket };
   const scopeStr = `${tenant}/store/${bucket}`;
   const root = base.replace(/\/$/, "");
-  const client = createTwoListClient({ base: `${root}/ledger`, fetchImpl });
+  // A browser writes as a registered device of the tenant (browserDevice.js).
+  const admit = defaultAdmit({ browserDevice, tenant, ledger, gateBase, ohttpConfigs, fetchImpl, getIdToken: () => idToken(),
+    getHeaders: async () => ({ Authorization: `Bearer ${await idToken()}` }) });
+  const client = createTwoListClient({ base: `${root}/ledger`, fetchImpl, admit });
   let device = null, enrolling = null, owns = false, sealKey = null, splitOnly = null, item = null, resealed = false;
   const sealScope = storeSealScope(tenant, bucket);
 

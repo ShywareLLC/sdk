@@ -81,7 +81,7 @@ export async function proveAdmission({ secretHex, registry, tenant, core, scopin
  * @param {string}  [o.appName]
  * @param {Storage} [o.storage]
  */
-export function createBrowserDevice({ tenant, ledger, gateBase, membershipBase = "/api/members", getIdToken, enroll, getHeaders, approvalGate, appName = "the app", storage = globalThis.localStorage, fetchImpl = globalThis.fetch, engine } = {}) {
+export function createBrowserDevice({ tenant, ledger, gateBase, membershipBase = "/api/members", getIdToken, enroll, getHeaders, approvalGate, appName = "the app", storage = globalThis.localStorage, fetchImpl = globalThis.fetch, engine, ohttpConfigs, autoRegister = true } = {}) {
   if (!TENANT.test(tenant || "")) throw new Error("createBrowserDevice: tenant is required");
   const base = membershipBase.replace(/\/$/, "");
   const slot = `shyware.browser-device.${tenant}`;
@@ -121,7 +121,7 @@ export function createBrowserDevice({ tenant, ledger, gateBase, membershipBase =
     // 2. The enrollment of C's registration, bound to the account by the enclave.
     const { keypair, devicePubHex } = await createDeviceKey();
     const scope = registrationScope(c, tenant);
-    const enrollment = enroll ? await enroll({ scope, devicePubHex }) : await enrollWithAccount({ gateBase, ledger, scope, devicePubHex, idToken: await getIdToken(), fetchImpl });
+    const enrollment = enroll ? await enroll({ scope, devicePubHex }) : await enrollWithAccount({ gateBase, ledger, scope, devicePubHex, idToken: await getIdToken(), fetchImpl, configs: ohttpConfigs });
     if (!enrollment?.account_binding) throw new Error("the enclave returned no account binding for this registration");
     // 3. The registration, behind the sign-in.
     const beacon = await get("/beacon");
@@ -143,11 +143,22 @@ export function createBrowserDevice({ tenant, ledger, gateBase, membershipBase =
     return { commitment: c, registered: false };
   }
 
-  /** The write with its admission (a voting update proves for its new nonce). */
+  /**
+   * The write with its admission (a voting update proves for its new nonce).
+   * A browser not registered yet registers first (autoRegister): the person
+   * approves it in the app once, and the write goes on.
+   */
   async function admit(envelope, core) {
     const data = envelope?.data || {};
     const nonce = envelope?.type === 6 ? data.new_submission_nonce : data.submission_nonce;
-    const admission = await proveAdmission({ secretHex: secret(), registry: await registry(), tenant, core, scopingId: data.scoping_id, nonce, beacon: data.beacon_block_hash, engine: await prover() });
+    let reg = await registry();
+    const e = await prover();
+    if (autoRegister && !(reg.leaves || []).includes(await e.commitment(secret()))) {
+      const out = await register();
+      if (!out.registered) throw Object.assign(new Error("This browser is approved; its registration hasn't been published yet. Try again in a minute."), { code: "not_registered" });
+      reg = await registry();
+    }
+    const admission = await proveAdmission({ secretHex: secret(), registry: reg, tenant, core, scopingId: data.scoping_id, nonce, beacon: data.beacon_block_hash, engine: e });
     return { ...envelope, admission };
   }
 
@@ -155,4 +166,17 @@ export function createBrowserDevice({ tenant, ledger, gateBase, membershipBase =
   function forget() { storage?.removeItem(slot); }
 
   return { tenant, commitment, registered, register, admit, forget };
+}
+
+/**
+ * The admit a core client uses by default: this browser's device when it runs
+ * in a browser (localStorage) and the client knows the tenant's enclave and
+ * sign-in; nothing elsewhere (a server or a test, whose writes an attestation
+ * or nothing admits). browserDevice: false for none, or a device to share.
+ */
+export function defaultAdmit({ browserDevice, tenant, ledger, gateBase, getIdToken, getHeaders, fetchImpl, ohttpConfigs, appName } = {}) {
+  if (browserDevice === false) return undefined;
+  if (browserDevice && typeof browserDevice.admit === "function") return browserDevice.admit;
+  if (typeof document === "undefined" || !globalThis.localStorage || !tenant || !ledger || !gateBase || typeof getIdToken !== "function") return undefined;
+  return createBrowserDevice({ tenant, ledger, gateBase, getIdToken, getHeaders, fetchImpl, ohttpConfigs, appName }).admit;
 }

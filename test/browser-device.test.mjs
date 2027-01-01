@@ -165,3 +165,21 @@ test("every adapter mounts the registry routes once per app, with register-brows
   assert.equal(app.routes["POST /api/members/register-browser"][0], signIn[0]);
   assert.ok(app.routes["GET /api/members/registry"] && app.routes["POST /api/members/web-sessions"]);
 });
+
+test("a core client admits as this browser only in a browser; a server or test writes as before", async () => {
+  const { defaultAdmit } = await import("../clients/utilities/browserDevice.js");
+  const o = { tenant: "keybox", ledger: "community", gateBase: "https://enclave.example", getIdToken: async () => "a.b.c" };
+  assert.equal(defaultAdmit(o), undefined, "no document: no browser device");
+  const shared = { admit: async (e) => e };
+  assert.equal(defaultAdmit({ ...o, browserDevice: shared }), shared.admit);
+  assert.equal(defaultAdmit({ ...o, browserDevice: false }), undefined);
+  globalThis.document = {};
+  globalThis.localStorage = memStorage();
+  try {
+    assert.equal(typeof defaultAdmit(o), "function");
+    assert.equal(defaultAdmit({ ...o, gateBase: undefined }), undefined, "without the enclave it can't register");
+  } finally {
+    delete globalThis.document;
+    delete globalThis.localStorage;
+  }
+});
