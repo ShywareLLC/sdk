@@ -24,7 +24,7 @@
 // The ledger holds sealed payloads and one unlinkable identity hash each.
 
 const crypto = require("node:crypto");
-const { createReconcilingAuthority, mountLinkageRoutes, mountDeviceClearRoute } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountLinkageRoutes, mountDeviceReinstateRoute } = require("./reconcilingAuthority.cjs");
 const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
 
@@ -65,7 +65,7 @@ function createTenantChat({ tenant, chainId, authorityKey, sealerSecret, query, 
   // raSeed (32-byte hex): the linkage RA signs its checkpoints and archives its
   // journal with it. It gives no recovery: chat entries are per message.
   // reconcileKey + enclavePubKeyHex (the manifest's deployment.reconcile_authority and identity.issuer_pubkey_hex):
-  // the RA co-signs a blocked phone's clear (and, as on the store core, a recovery).
+  // the RA co-signs a suspended phone's reinstatement (and, as on the store core, a recovery).
   const reconciler = createReconcilingAuthority({ db: { query }, tenant, core: "chat", apiBase, fetchImpl, ...(raSeed ? { archiveSeedHex: raSeed } : {}),
     ...(reconcileKey ? { reconcileKey, enclavePubKeyHex } : {}) });
 
@@ -182,7 +182,7 @@ function mountMessengerRoutes(app, { chat, uidOf, middleware = [], authorityPubK
   mountTwoListRoutes(app, { tenant: chat.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
     scopes: (id) => chat.isConversationId(id), onQueued: (q) => chat.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
   if (chat.linkage) mountLinkageRoutes(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
-  if (chat.linkage?.reconcilePubKeyHex) mountDeviceClearRoute(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
+  if (chat.linkage?.reconcilePubKeyHex) mountDeviceReinstateRoute(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
 }
 
 module.exports = { createTenantChat, mountMessengerRoutes, TenantChatError };
