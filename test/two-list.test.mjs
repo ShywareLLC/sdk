@@ -417,3 +417,65 @@ test("the one submitter sends a write as a fixed-size dispatch of its core, fall
   assert.equal(kinds[0], "chat");
   assert.ok(kinds.slice(1).every((k) => k === "dummy") && kinds.length >= 2, kinds.join(","));
 });
+
+test("web sessions: the server names the signed-in account, forwards an approval's exact bytes with its attestation, and every submit carries the session", async () => {
+  const { webSessionAccount } = require("../adapters/server/twoListRoutes.cjs");
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => { calls.push({ url, headers: init.headers || {}, body: init.body }); return { status: url.endsWith("/submit") ? 202 : 200, json: async () => ({ queued: true, state: "pending" }) }; };
+  const app = fakeApp();
+  mountTwoListRoutes(app, { tenant: "keybox", authorityPubKeyHex, scopes: ["vault-1"], fetchImpl });
+  const get = (h) => (name) => h[name.toLowerCase()];
+  // Not signed in: refused here. A client's own X-Shyware-Account is never forwarded.
+  assert.equal((await call(app.routes["POST /api/ledger/web-sessions"], { body: {}, _body: true, get: get({ "x-shyware-account": "a".repeat(43) }) })).code, 401);
+  assert.equal(calls.length, 0);
+  const opened = await call(app.routes["POST /api/ledger/web-sessions"], { uid: "alice", body: {}, _body: true, get: get({}) });
+  assert.equal(opened.code, 200);
+  assert.equal(calls[0].url, "http://127.0.0.1:8095/v1/keybox/web-sessions");
+  assert.equal(calls[0].headers["X-Shyware-Account"], webSessionAccount("keybox", "alice"));
+  assert.notEqual(webSessionAccount("keybox", "alice"), webSessionAccount("oneway-wiki", "alice"));
+  // An approval is the app's exact bytes (its attestation signs them), with the token.
+  assert.equal((await call(app.routes["POST /api/ledger/web-sessions/approve"], { uid: "alice", body: { session_id: "x" }, _body: true, get: get({}) })).code, 415);
+  const raw = Buffer.from('{"session_id":"s","code":"42"}');
+  await call(app.routes["POST /api/ledger/web-sessions/approve"], { uid: "alice", body: raw, get: get({ "x-attest-token": "k:a:d", "x-attest-platform": "ios" }) });
+  assert.equal(calls.at(-1).url, "http://127.0.0.1:8095/v1/keybox/web-sessions/approve");
+  assert.equal(Buffer.compare(Buffer.from(calls.at(-1).body), raw), 0);
+  assert.equal(calls.at(-1).headers["X-Attest-Token"], "k:a:d");
+
+  // A browser's submit carries its session to the ledger API, under its account.
+  const { keypair, devicePubHex } = await createDeviceKey();
+  const { envelope } = await buildEnvelope({ op: "submit", scope, keypair, devicePubHex, enrollment: enrolled(devicePubHex), beacon, payload: { a: 1 } });
+  const res = await call(app.routes["POST /api/ledger/submit"], { uid: "alice", body: { ...envelope, web_session: { id: "s", secret: "t" } }, params: {}, get: get({}) });
+  assert.equal(res.code, 202);
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { ...envelope, web_session: { id: "s", secret: "t" } });
+  assert.equal(calls.at(-1).headers["X-Shyware-Account"], webSessionAccount("keybox", "alice"));
+});
+
+test("the one submitter asks for a browser approval once when a write is refused for want of one, then sends it with the session", async () => {
+  const { createTwoListClient } = await import("../clients/utilities/twoListClient.js");
+  const { setApprovalGate, forgetWebSession } = await import("../clients/utilities/webSession.js");
+  forgetWebSession();
+  const sent = [];
+  let polled = 0;
+  const reply = (status, body) => ({ ok: status < 300, status, json: async () => body, text: async () => JSON.stringify(body) });
+  const fetchImpl = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {};
+    if (url.endsWith("/web-sessions")) return reply(200, { session_id: "sess", secret: "sec", code: "42", expires_at: Math.floor(Date.now() / 1000) + 300 });
+    if (url.endsWith("/web-sessions/status")) return reply(200, ++polled < 2 ? { state: "pending" } : { state: "approved", approved_until: Math.floor(Date.now() / 1000) + 3600, write_only: false });
+    sent.push(body);
+    return body.web_session ? reply(202, { queued: true, posture: "recoverable" }) : reply(401, { error: "a browser writes only under a web session approved in the app: X-Attest-Token required" });
+  };
+  let shown = null;
+  setApprovalGate(async (session) => { shown = session.code; await session.wait({ intervalMs: 1 }); });
+  const client = createTwoListClient({ transport: "submit", fetchImpl, approval: { appName: "Keybox" } });
+  const out = await client.submit({ op: "submit", data: { scoping_id: "vault-1" } });
+  assert.equal(out.queued, true);
+  assert.equal(shown, "42");
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].web_session, undefined);
+  assert.deepEqual(sent[1].web_session, { id: "sess", secret: "sec" });
+  // approval: false (a server or a test) never asks.
+  forgetWebSession();
+  const strict = createTwoListClient({ transport: "submit", fetchImpl, approval: false });
+  await assert.rejects(strict.submit({ op: "submit", data: {} }), (e) => e.status === 401);
+  setApprovalGate(null);
+});

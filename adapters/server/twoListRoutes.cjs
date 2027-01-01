@@ -152,6 +152,11 @@ function notesSigned(tenant, { op, data }, authorityKey) {
   }
 }
 
+/** The account tag a tenant's web sessions are kept under (base64url, 43 chars). */
+function webSessionAccount(tenant, uid) {
+  return crypto.createHash("sha256").update(`shyware-web-session-account-v1\0${tenant}\0${uid}`).digest("base64url");
+}
+
 function submissionId(beaconHex, nonceHex) {
   return crypto.createHash("sha256").update(Buffer.concat([Buffer.from(beaconHex, "hex"), Buffer.from(nonceHex, "hex")])).digest("hex");
 }
@@ -171,10 +176,12 @@ function submissionId(beaconHex, nonceHex) {
  *                                   it did not enroll, or not signed by their device, are refused
  * @param {string}  [o.locationProof]  the location secret shared with the ledger API (>= 32 bytes);
  *                                   default: the mode-600 file SHYWARE_LOCATION_PROOF_FILE names
+ * @param {function}[o.uidOf]          the signed-in account of a request (default req.uid): names the
+ *                                   account of a browser's web session (<prefix>/web-sessions/*)
  * @param {function}[o.fetchImpl]
  */
 function mountTwoListRoutes(app, o) {
-  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], fetchImpl = globalThis.fetch } = o || {};
+  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], uidOf = (req) => req.uid, fetchImpl = globalThis.fetch } = o || {};
   const locationProof = o?.locationProof !== undefined ? o.locationProof : deploymentLocationProof();
   if (locationProof !== undefined && String(locationProof).length < 32) throw new Error("mountTwoListRoutes: locationProof must be at least 32 bytes");
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountTwoListRoutes: tenant is required");
@@ -196,7 +203,19 @@ function mountTwoListRoutes(app, o) {
   // re-encoded by the JSON parser); the device may ask for write-only.
   const submitHeaders = (req) => {
     const asked = typeof req.get === "function" && String(req.get("x-shyware-posture") || "").toLowerCase() === "write_only";
-    return { ...located(req), ...(asked ? { "X-Shyware-Posture": "write_only" } : {}) };
+    return { ...located(req), ...accountHeaders(req), ...(asked ? { "X-Shyware-Posture": "write_only" } : {}) };
+  };
+  // The signed-in account, as the ledger API's web sessions know it: an
+  // opaque tag of this tenant and the account, set here only (a client's own
+  // X-Shyware-Account is never forwarded).
+  const accountHeaders = (req) => {
+    const uid = uidOf(req);
+    return typeof uid === "string" && uid ? { "X-Shyware-Account": webSessionAccount(tenant, uid) } : {};
+  };
+  // A browser's approved web session travels in its body ({id, secret}).
+  const sessionField = (body) => {
+    const ws = body?.web_session;
+    return ws && typeof ws.id === "string" && typeof ws.secret === "string" && ws.id.length <= 64 && ws.secret.length <= 64 ? { web_session: { id: ws.id, secret: ws.secret } } : {};
   };
   const attestHeaders = (req) => {
     const token = typeof req.get === "function" ? req.get("x-attest-token") : "";
@@ -225,6 +244,26 @@ function mountTwoListRoutes(app, o) {
     res.set("Cache-Control", "no-store");
     return relay(res, `${root}/${tenant}/presence`, { headers: located(req) });
   });
+
+  // Browser sessions approved in the tenant's app (core api/guard/websession.go):
+  // the browser opens one and shows its two-digit code; the person enters it in
+  // the app, whose approval carries the phone's attestation over the exact body
+  // (so /approve takes application/octet-stream, forwarded untouched). Every leg
+  // is for the signed-in account only.
+  for (const leg of ["", "/status", "/pending", "/approve", "/deny", "/receipt"]) {
+    app.post(`${prefix}/web-sessions${leg}`, ...middleware, async (req, res) => {
+      res.set("Cache-Control", "no-store");
+      if (!accountHeaders(req)["X-Shyware-Account"]) return res.status(401).json({ error: "authentication required" });
+      let raw = await readRaw(req);
+      if (raw === null) {
+        if (leg === "/approve") return res.status(415).json({ error: "send an approval as application/octet-stream, before any JSON body parser" });
+        raw = Buffer.from(JSON.stringify(req.body ?? {}));
+      }
+      if (raw.length > 32768) return res.status(400).json({ error: "invalid request" });
+      const headers = { "Content-Type": "application/json", ...located(req), ...accountHeaders(req), ...(leg === "/approve" ? attestHeaders(req) : {}) };
+      return relay(res, `${root}/${tenant}/web-sessions${leg}`, { method: "POST", headers, body: raw.length ? raw : Buffer.from("{}") });
+    });
+  }
 
   // An iOS App Attest key's one-time registration, under this tenant's app
   // identity (its manifest's deployment.device_attestation).
@@ -340,7 +379,7 @@ function mountTwoListRoutes(app, o) {
         mldsa.verify(data.voter_pub_key, `membership-${op}:${data.submission_nonce}:${data.commitment}`, Buffer.from(String(data.voter_sig || ""), "base64"));
     } catch { ok = false; }
     if (!ok) return res.status(403).json({ error: "registration not enrolled or not signed by its device" });
-    const body = { op, data: { ...data } };
+    const body = { op, data: { ...data }, ...sessionField(req.body) };
     const { status, body: queued } = await relay(res, `${root}/${tenant}/membership/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify(body) });
     if (status === 202 && queued?.linkage !== "none" && typeof onQueued === "function") {
       await Promise.resolve(onQueued({ op, scoping_id: "registry", identity_hash: data.identity_hash, old_submission_id: null, submission_id: data.commitment }))
@@ -405,7 +444,7 @@ function mountTwoListRoutes(app, o) {
     if (!HEX32.test(data.identity_hash || "") || !HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
     if (!envelopeSigned({ op, data }, `${tenant}/${core}/${data.scoping_id}`, authorityKey, { chat: "optional", cam: "required" }[core])) return res.status(403).json({ error: "envelope not enrolled or not signed by its device" });
     const { status, body: queued } = await relay(res, `${root}/${tenant}/${core}/submit`, {
-      method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ op, data }),
+      method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ op, data, ...sessionField(req.body) }),
     });
     if (status === 202 && queued?.linkage !== "none" && typeof onQueued === "function") {
       await Promise.resolve(onQueued({
@@ -421,7 +460,7 @@ function mountTwoListRoutes(app, o) {
     if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
     if (!HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
     if (!notesSigned(tenant, { op, data }, authorityKey)) return res.status(403).json({ error: "an address the gate did not issue, or a transfer without its proof" });
-    await relay(res, `${root}/${tenant}/notes/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ op, data }) });
+    await relay(res, `${root}/${tenant}/notes/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ op, data, ...sessionField(req.body) }) });
   }
 
   async function submitBallot(req, res) {
@@ -431,13 +470,13 @@ function mountTwoListRoutes(app, o) {
     if (type === 8) {
       if (!HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
       if (!revealSigned(data)) return res.status(403).json({ error: "reveal not signed by the ballot's key" });
-      return relay(res, `${root}/${tenant}/voting/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ type, data }) });
+      return relay(res, `${root}/${tenant}/voting/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ type, data, ...sessionField(req.body) }) });
     }
     const nonce = type === 2 ? data.submission_nonce : data.new_submission_nonce;
     if (!HEX32.test(data.identity_hash || "") || !HEX32.test(nonce || "") || !HEX32.test(data.beacon_block_hash || "") || (type === 6 && !HEX32.test(data.old_submission_id || ""))) return res.status(400).json({ error: "invalid envelope" });
     if (!ballotSigned({ type, data }, `${tenant}/voting/${data.scoping_id}`, authorityKey)) return res.status(403).json({ error: "ballot not enrolled or not signed by its device" });
     const { status, body: queued } = await relay(res, `${root}/${tenant}/voting/submit`, {
-      method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ type, data }),
+      method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ type, data, ...sessionField(req.body) }),
     });
     if (status === 202 && queued?.linkage !== "none" && typeof onQueued === "function") {
       await Promise.resolve(onQueued({
@@ -497,4 +536,4 @@ function readRaw(req) {
   });
 }
 
-module.exports = { mountTwoListRoutes, recoveryLocationGate, submissionId, ballotMessage, enrollmentDigest, DISPATCH_BYTES };
+module.exports = { mountTwoListRoutes, recoveryLocationGate, webSessionAccount, submissionId, ballotMessage, enrollmentDigest, DISPATCH_BYTES };

@@ -21,6 +21,7 @@
 // supersedes it (old_submission_id), "withdraw" removes it and its identity.
 
 // Enrollment (wallet, Didit) is shared with every core: enrollment.js.
+import { approveThisBrowser, currentWebSession, needsWebSession, webSessionField } from "./webSession.js";
 export { walletEnrollmentMessage, enrollWithWallet, walletHolderRef, enrollWithAccount, accountHolderRef, createEnrollmentCommitment, enrollDeviceSecret, attestScope } from "./enrollment.js";
 
 import { generateKey, keyFromSeed } from "./mldsa.js";
@@ -149,8 +150,13 @@ export async function buildEnvelope({ op, scope, keypair, devicePubHex, enrollme
  *   writeOnly         true (or a function returning it): the device asks for
  *                     write-only. It keeps nothing; the RA still keeps the
  *                     linkage, so the entry is recoverable from a safe country.
+ *   approval          a browser's writes carry this tab's web session
+ *                     (webSession.js); a write refused for want of one asks the
+ *                     person to approve the browser in the app ({appName}) and
+ *                     is sent again once. false: never ask (a server or a test).
  */
-export function createTwoListClient({ base = "/api/ledger", core = "store", fetchImpl = globalThis.fetch, getHeaders, transport = "dispatch", writeOnly = false } = {}) {
+export function createTwoListClient({ base = "/api/ledger", core = "store", fetchImpl = globalThis.fetch, getHeaders, transport = "dispatch", writeOnly = false,
+  approval = typeof document !== "undefined" ? {} : false } = {}) {
   const root = base.replace(/\/$/, "");
   const fail = (status, body) => Object.assign(new Error(body?.error || `HTTP ${status}`), { status, code: body?.code, reason: body?.reason });
   const headersFor = async (extra = {}) => ({ ...extra, ...(getHeaders ? await getHeaders() : {}),
@@ -183,6 +189,15 @@ export function createTwoListClient({ base = "/api/ledger", core = "store", fetc
 
   let cover = null;
   async function submit(envelope) {
+    try {
+      return await submitOnce({ ...envelope, ...webSessionField() });
+    } catch (err) {
+      if (!approval || !needsWebSession(err) || currentWebSession()) throw err;
+      await approveThisBrowser({ base: root, fetchImpl, getHeaders, appName: approval.appName });
+      return submitOnce({ ...envelope, ...webSessionField() });
+    }
+  }
+  async function submitOnce(envelope) {
     if (cover) return unwrap(await cover.submit(core, envelope));
     if (dispatchRoute) {
       const frame = await sendDispatch(encodeDispatch(core, envelope, [core]));
