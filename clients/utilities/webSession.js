@@ -1,18 +1,18 @@
-// This browser, approved by the person's phone (every tenant).
+// This browser, approved by the person's phone (every tenant): the approval step.
 //
 // A browser has no device attestation: it can't prove its code is unmodified
-// or where it is. So a tenant whose manifest names its app takes a browser's
-// write only under a web session the app approved (core api/guard/websession.go,
-// Claim 45). The browser opens a session and shows a two-digit code; the person
-// opens the app, which lists the account's waiting browsers, and enters the
-// code. The app's approval carries the phone's attestation and presence
-// verdict. A phone outside the restricted regions makes this tab recoverable
-// (it may read back what it wrote); a phone inside one makes it write-only.
+// or where it is. So a tenant whose manifest names its app refuses a browser's
+// unattested write, and the browser borrows the phone's word instead (core
+// api/guard/websession.go, Claim 45). The browser opens a session and shows a
+// two-digit code; the person opens the app, which lists the account's waiting
+// browsers, and enters the code. The app's approval carries the phone's
+// attestation and presence verdict. A phone outside the restricted regions
+// makes the approval recoverable; a phone inside one makes it write-only.
 //
-// The session's secret stays in this tab's memory only. Every write the one
-// submitter (twoListClient.js) makes carries the current approval, and a write
-// refused for want of one asks the registered gate (setApprovalGate, or the
-// built-in prompt) and is sent again once.
+// The session is the account's (its routes sit behind the consumer's sign-in)
+// and never travels with a write: a write naming it would let the server pair
+// the account with the submission. What an approval admits must be unlinkable
+// to it. The session's secret stays in this tab's memory only.
 
 let approval = null; // {id, secret, approvedUntil, writeOnly, base}
 let gate = null;
@@ -22,12 +22,6 @@ const live = () => approval && approval.approvedUntil * 1000 > Date.now() + 15_0
 /** The current approval ({id, secret, writeOnly}), if still good. */
 export function currentWebSession() {
   return live() ? { id: approval.id, secret: approval.secret, writeOnly: approval.writeOnly } : null;
-}
-
-/** The body field a write carries: {web_session: {id, secret}}, or {} with no approval. */
-export function webSessionField() {
-  const s = currentWebSession();
-  return s ? { web_session: { id: s.id, secret: s.secret } } : {};
 }
 
 export function forgetWebSession() { approval = null; }
@@ -84,11 +78,6 @@ export async function approveThisBrowser({ base = "/api/ledger", fetchImpl, getH
   const fresh = currentWebSession();
   if (!fresh) throw new Error("This browser wasn't approved.");
   return fresh;
-}
-
-/** Whether a refusal asks for a browser approval (the ledger API's 401 without attestation). */
-export function needsWebSession(err) {
-  return err?.status === 401 && /web session|X-Attest-Token|approve/i.test(String(err?.message || ""));
 }
 
 // The built-in prompt: a modal <dialog> with the code, for pages that don't
