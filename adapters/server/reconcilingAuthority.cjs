@@ -42,6 +42,9 @@ const { createTenantAuthority } = require("./tenantAuthority.cjs");
 const { createLinkageJournal, auditCheckpoint, archiveKeyFromSeed, restore, s3Archive } = require("./linkageJournal.cjs");
 
 const HEX32 = /^[0-9a-f]{64}$/;
+const DEVICE_CLEAR = "shyware-device-clear-v1";
+/** What the enclave and the RA sign to clear a tenant app's blocked App Attest key. */
+const deviceClearMessage = (a) => crypto.createHash("sha256").update([DEVICE_CLEAR, a.ledger, a.tenant, a.key_id, a.person, String(a.expires_at)].join("\0")).digest();
 const TABLE = /^[a-z_][a-z0-9_]{0,62}$/;
 const FRESH_S = 300;
 
@@ -280,6 +283,31 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     return out;
   }
 
+  // A tenant app's blocked App Attest key is cleared on the enclave's approval (its identity
+  // check: the sign-in, or a fresh Didit scan) and this RA's co-signature over the same message
+  // (core embodiments/shyware/api device_memory.go); each co-signed once, and kept.
+  let clearReady;
+  const ensureClears = () => (clearReady ||= db.query(`CREATE TABLE IF NOT EXISTS ${table}_device_clears (
+      tenant TEXT NOT NULL, key_id TEXT NOT NULL, expires_at INT8 NOT NULL, person TEXT NOT NULL, cosigned_at INT8 NOT NULL,
+      PRIMARY KEY (tenant, key_id, expires_at))`).catch((e) => { clearReady = undefined; throw e; }));
+  async function cosignDeviceClear({ approval } = {}) {
+    needRA();
+    const a = approval || {};
+    if (a.contract !== DEVICE_CLEAR || a.tenant !== tenant || typeof a.ledger !== "string" || !/^[a-z0-9-]{1,64}$/.test(a.ledger)
+      || typeof a.key_id !== "string" || !/^[A-Za-z0-9+/=_-]{16,128}$/.test(a.key_id) || !HEX32.test(a.person || "") || !Number.isSafeInteger(a.expires_at)) {
+      refuse(400, "Invalid device clear approval", "invalid_request");
+    }
+    if (a.expires_at < now() || a.expires_at > now() + 300) refuse(403, "The approval has expired", "expired");
+    let ok = false;
+    try { ok = mldsa.verify(enclaveKey, deviceClearMessage(a), Buffer.from(String(a.sig || ""), "base64")); } catch { ok = false; }
+    if (!ok) refuse(403, "The approval isn't the enclave's", "invalid_identity_signature");
+    await ensureClears();
+    const { rows } = await db.query(`INSERT INTO ${table}_device_clears (tenant, key_id, expires_at, person, cosigned_at) VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT DO NOTHING RETURNING key_id`, [tenant, a.key_id, a.expires_at, a.person, now()]);
+    if (!rows.length) refuse(409, "This approval was already co-signed", "already_cosigned");
+    return { ra_sig: crypto.sign(null, deviceClearMessage(a), ra).toString("base64") };
+  }
+
   let wireReady;
   const ensureWire = () => (wireReady ||= db.query(`CREATE TABLE IF NOT EXISTS ${table}_wire (
       tenant TEXT NOT NULL, person TEXT NOT NULL, half TEXT NOT NULL, created_at INT8 NOT NULL, PRIMARY KEY (tenant, person))`).catch((e) => { wireReady = undefined; throw e; }));
@@ -346,7 +374,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
 
   if (envBucket) startArchive();
 
-  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, archived: !!archive, recoveryTarget, cosign, wireHalf, addFactorWrap, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null, journalPubKeyHex: journalKey ? mldsa.rawPublicHex(journalKey) : null };
+  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, archived: !!archive, recoveryTarget, cosign, cosignDeviceClear, wireHalf, addFactorWrap, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null, journalPubKeyHex: journalKey ? mldsa.rawPublicHex(journalKey) : null };
 }
 
 /**
@@ -417,7 +445,9 @@ function mountRecoveryRoutes(app, { ra, prefix, tenant, apiBase, locationProof, 
   };
   app.post(`${prefix}/recovery/target`, ...middleware, handle((b) => ra.recoveryTarget(b)));
   app.post(`${prefix}/recovery/cosign`, ...middleware, handle((b) => ra.cosign(b)));
+  // No sign-in and no location gate: the enclave's approval is the proof (as the wire half).
+  app.post(`${prefix}/device-clear`, (req, res, next) => next(), handle((b) => ra.cosignDeviceClear(b)));
   mountLinkageRoutes(app, { ra, prefix });
 }
 
-module.exports = { createReconcilingAuthority, mountRecoveryRoutes, mountLinkageRoutes, mountWireHalfRoute, wireTicketMessage, recoveryTargetMessage, ReconcileError };
+module.exports = { deviceClearMessage, createReconcilingAuthority, mountRecoveryRoutes, mountLinkageRoutes, mountWireHalfRoute, wireTicketMessage, recoveryTargetMessage, ReconcileError };
