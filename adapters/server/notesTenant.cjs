@@ -27,7 +27,7 @@
 // A hook throws an error with .status to refuse.
 
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
-const { createReconcilingAuthority, mountWireHalfRoute, mountDeviceReinstateRoute } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountWireHalfRoute, mountMembershipReinstateRoute } = require("./reconcilingAuthority.cjs");
 const { createTenantNotes } = require("./tenantNotes.cjs");
 
 /**
@@ -53,7 +53,7 @@ function mountNotesTenant(app, {
   // reconcileKey (the manifest's deployment.reconcile_authority): the RA co-signs a suspended phone's reinstatement.
   const ra = createReconcilingAuthority({ db, tenant, core: "notes", apiBase: ledgerApi, enclavePubKeyHex, ...(reconcileKey ? { reconcileKey } : {}) });
   mountWireHalfRoute(app, { ra, prefix });
-  if (ra.reconcilePubKeyHex) mountDeviceReinstateRoute(app, { ra, prefix });
+  if (ra.reconcilePubKeyHex) mountMembershipReinstateRoute(app, { ra, prefix });
 
   const issuer = authorityKey ? createTenantNotes({ tenant, chainId: shyconfig.app.chain_id, authorityKey, apiBase: ledgerApi }) : null;
   const route = (handler) => async (req, res) => {

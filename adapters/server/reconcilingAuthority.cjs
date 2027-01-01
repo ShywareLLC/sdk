@@ -42,9 +42,11 @@ const { createTenantAuthority } = require("./tenantAuthority.cjs");
 const { createLinkageJournal, auditCheckpoint, archiveKeyFromSeed, restore, s3Archive } = require("./linkageJournal.cjs");
 
 const HEX32 = /^[0-9a-f]{64}$/;
-const DEVICE_REINSTATE = "shyware-device-reinstate-v1";
+const MEMBERSHIP_REINSTATE = "shyware-membership-reinstate-v1";
 /** What the enclave and the RA sign to reinstate a tenant app's suspended App Attest key. */
-const deviceReinstateMessage = (a) => crypto.createHash("sha256").update([DEVICE_REINSTATE, a.ledger, a.tenant, a.key_id, a.person, String(a.expires_at)].join("\0")).digest();
+// What the gate and the RA both sign for a registry reinstatement (core protocol/registry ReinstateMessage, tx 19).
+const membershipReinstateMessage = (reinstatement) => crypto.createHash("sha256").update(MEMBERSHIP_REINSTATE + "\0")
+  .update(typeof reinstatement === "string" ? reinstatement : JSON.stringify(reinstatement)).digest();
 const TABLE = /^[a-z_][a-z0-9_]{0,62}$/;
 const FRESH_S = 300;
 
@@ -283,31 +285,28 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
     return out;
   }
 
-  // A tenant app's suspended App Attest key is reinstated on the enclave's approval (its identity
-  // check: the sign-in, or a fresh Didit scan) and this RA's co-signature over the same message
-  // (core embodiments/shyware/api device_memory.go); each co-signed once, and kept.
+  // A suspended device (registry tx 17: the person's own, or the relay's device memory) counts
+  // again only by tx 19: the gate signs the reinstatement after the person's identity check (the
+  // sign-in, or a fresh Didit scan) and this RA co-signs the same message, once; each is kept.
   let reinstateReady;
-  // Renamed in place from <table>_device_clears, so earlier co-signs stay once-only.
-  const ensureReinstatements = () => (reinstateReady ||= db.query(`ALTER TABLE IF EXISTS ${table}_device_clears RENAME TO ${table}_device_reinstatements`)
-    .then(() => db.query(`CREATE TABLE IF NOT EXISTS ${table}_device_reinstatements (
-      tenant TEXT NOT NULL, key_id TEXT NOT NULL, expires_at INT8 NOT NULL, person TEXT NOT NULL, cosigned_at INT8 NOT NULL,
-      PRIMARY KEY (tenant, key_id, expires_at))`)).catch((e) => { reinstateReady = undefined; throw e; }));
-  async function cosignDeviceReinstate({ approval } = {}) {
+  const ensureReinstatements = () => (reinstateReady ||= db.query(`CREATE TABLE IF NOT EXISTS ${table}_membership_reinstatements (
+      tenant TEXT NOT NULL, expected_root TEXT NOT NULL, commitments TEXT NOT NULL, cosigned_at INT8 NOT NULL,
+      PRIMARY KEY (tenant, expected_root, commitments))`).catch((e) => { reinstateReady = undefined; throw e; }));
+  async function cosignMembershipReinstate({ reinstatement, signature } = {}) {
     needRA();
-    const a = approval || {};
-    if (a.contract !== DEVICE_REINSTATE || a.tenant !== tenant || typeof a.ledger !== "string" || !/^[a-z0-9-]{1,64}$/.test(a.ledger)
-      || typeof a.key_id !== "string" || !/^[A-Za-z0-9+/=_-]{16,128}$/.test(a.key_id) || !HEX32.test(a.person || "") || !Number.isSafeInteger(a.expires_at)) {
-      refuse(400, "Invalid device reinstatement approval", "invalid_request");
+    const r = reinstatement || {};
+    if (r.contract !== MEMBERSHIP_REINSTATE || !HEX32.test(r.expected_root || "") || !Array.isArray(r.commitments) || !r.commitments.length
+      || r.commitments.length > 256 || r.commitments.some((c) => !HEX32.test(c || "")) || Object.keys(r).length !== 3) {
+      refuse(400, "Invalid reinstatement", "invalid_request");
     }
-    if (a.expires_at < now() || a.expires_at > now() + 300) refuse(403, "The approval has expired", "expired");
     let ok = false;
-    try { ok = mldsa.verify(enclaveKey, deviceReinstateMessage(a), Buffer.from(String(a.sig || ""), "base64")); } catch { ok = false; }
-    if (!ok) refuse(403, "The approval isn't the enclave's", "invalid_identity_signature");
+    try { ok = !!enclaveKey && mldsa.verify(enclaveKey, membershipReinstateMessage(r), Buffer.from(String(signature || ""), "base64")); } catch { ok = false; }
+    if (!ok) refuse(403, "The reinstatement isn't the gate's", "invalid_identity_signature");
     await ensureReinstatements();
-    const { rows } = await db.query(`INSERT INTO ${table}_device_reinstatements (tenant, key_id, expires_at, person, cosigned_at) VALUES ($1, $2, $3, $4, $5)
-      ON CONFLICT DO NOTHING RETURNING key_id`, [tenant, a.key_id, a.expires_at, a.person, now()]);
-    if (!rows.length) refuse(409, "This approval was already co-signed", "already_cosigned");
-    return { ra_sig: crypto.sign(null, deviceReinstateMessage(a), ra).toString("base64") };
+    const { rows } = await db.query(`INSERT INTO ${table}_membership_reinstatements (tenant, expected_root, commitments, cosigned_at) VALUES ($1, $2, $3, $4)
+      ON CONFLICT DO NOTHING RETURNING tenant`, [tenant, r.expected_root, r.commitments.join(","), now()]);
+    if (!rows.length) refuse(409, "This reinstatement was already co-signed", "already_cosigned");
+    return { reconciliation_signature: crypto.sign(null, membershipReinstateMessage(r), ra).toString("base64") };
   }
 
   let wireReady;
@@ -376,7 +375,7 @@ function createReconcilingAuthority({ db, tenant, core, reconcileKey, enclavePub
 
   if (envBucket) startArchive();
 
-  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, archived: !!archive, recoveryTarget, cosign, cosignDeviceReinstate, wireHalf, addFactorWrap, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null, journalPubKeyHex: journalKey ? mldsa.rawPublicHex(journalKey) : null };
+  return { onQueued, linked, forgetScope, forget, checkpoint, journalSince, startArchive, restoreFromArchive, journal, archived: !!archive, recoveryTarget, cosign, cosignMembershipReinstate, wireHalf, addFactorWrap, reconcilePubKeyHex: ra ? mldsa.rawPublicHex(ra) : null, journalPubKeyHex: journalKey ? mldsa.rawPublicHex(journalKey) : null };
 }
 
 /**
@@ -429,18 +428,18 @@ function mountLinkageRoutes(app, { ra, prefix } = {}) {
 }
 
 /**
- * POST <prefix>/device-reinstate {approval}: the RA's co-signature of the enclave's approval to reinstate a
- * suspended App Attest key of this tenant's app. No sign-in and no location gate: the approval is the
- * proof (as the wire half), and the community API needs both signatures.
+ * POST <prefix>/membership-reinstate {reinstatement, signature}: the RA's co-signature of the gate's
+ * reinstatement of suspended registry devices (tx 19). No sign-in and no location gate: the gate's
+ * signature is the proof that the person's identity check passed, and the chain needs both.
  */
-function mountDeviceReinstateRoute(app, { ra, prefix } = {}) {
-  if (!ra || typeof prefix !== "string") throw new Error("mountDeviceReinstateRoute: ra and prefix are required");
-  app.post(`${prefix}/device-reinstate`, async (req, res) => {
+function mountMembershipReinstateRoute(app, { ra, prefix } = {}) {
+  if (!ra || typeof prefix !== "string") throw new Error("mountMembershipReinstateRoute: ra and prefix are required");
+  app.post(`${prefix}/membership-reinstate`, async (req, res) => {
     res.set("Cache-Control", "no-store");
-    try { res.json(await ra.cosignDeviceReinstate(req.body || {})); } catch (e) {
+    try { res.json(await ra.cosignMembershipReinstate(req.body || {})); } catch (e) {
       if (e instanceof ReconcileError) return res.status(e.status).json({ error: e.message, code: e.code });
       console.error(`reconciling authority: ${e.message}`);
-      res.status(503).json({ error: "Device reinstatements are unavailable" });
+      res.status(503).json({ error: "Reinstatements are unavailable" });
     }
   });
 }
@@ -464,8 +463,8 @@ function mountRecoveryRoutes(app, { ra, prefix, tenant, apiBase, locationProof, 
   };
   app.post(`${prefix}/recovery/target`, ...middleware, handle((b) => ra.recoveryTarget(b)));
   app.post(`${prefix}/recovery/cosign`, ...middleware, handle((b) => ra.cosign(b)));
-  mountDeviceReinstateRoute(app, { ra, prefix });
+  mountMembershipReinstateRoute(app, { ra, prefix });
   mountLinkageRoutes(app, { ra, prefix });
 }
 
-module.exports = { deviceReinstateMessage, mountDeviceReinstateRoute, createReconcilingAuthority, mountRecoveryRoutes, mountLinkageRoutes, mountWireHalfRoute, wireTicketMessage, recoveryTargetMessage, ReconcileError };
+module.exports = { membershipReinstateMessage, mountMembershipReinstateRoute, createReconcilingAuthority, mountRecoveryRoutes, mountLinkageRoutes, mountWireHalfRoute, wireTicketMessage, recoveryTargetMessage, ReconcileError };

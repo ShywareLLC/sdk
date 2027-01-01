@@ -260,36 +260,86 @@ export async function isRegistered({ secretHex, pointHex, registry, engine }) {
   return (registry?.leaves || []).includes(pointHex ? await e.deviceLeaf(secretHex, pointHex) : await e.commitment(secretHex));
 }
 
+async function postTx(fetchImpl, url, text, what) {
+  const posted = await fetchImpl(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: text });
+  const body = await posted.json().catch(() => ({}));
+  if (!posted.ok || body.ok === false) throw Object.assign(new Error(body.error || `the ledger refused the ${what}`), { status: posted.status });
+  return body;
+}
+
+async function enclaveJSON(enclave, path, body, notFound) {
+  const r = await enclave(path, body);
+  const text = await r.text();
+  if (r.status === 404) throw Object.assign(new Error(notFound.message), { code: notFound.code });
+  if (!r.ok) { let e = {}; try { e = JSON.parse(text || "{}"); } catch {} throw Object.assign(new Error(e.error || `the enclave refused: ${path}`), { status: r.status, code: e.code }); }
+  return text;
+}
+
 /**
- * Suspends devices' privileges in a tenant's member registry (core
- * protocol/registry Suspend, tx 17): the person's own registrations leave it,
- * so those devices prove under no root. suspend: the commitments to suspend;
- * keep: suspend every registration of the person except these (after a theft,
- * keep this device's). proof: the tenant's identity source, as for
- * registering ({id_token} on sign-in tenants, a Didit device proof on Didit
- * tenants, MAC'd for scope "<tenant>/membership/registry"). Only the enclave
- * can tell which registrations are the person's.
+ * Suspends devices in a tenant's member registry (core protocol/registry
+ * Suspend, tx 17, reason "owner"): they stay registered and stop counting,
+ * so they prove under no later root, until reinstated. suspend: the
+ * commitments to suspend; keep: suspend every registration of the person
+ * except these (after a theft, keep this device's). proof: the tenant's
+ * identity source, as for registering ({id_token} on sign-in tenants, a Didit
+ * device proof on Didit tenants, MAC'd for scope "<tenant>/membership/registry").
+ * Only the enclave can tell which registrations are the person's. The relay's
+ * device memory is the other trigger (a tripped key bound with bindDevice).
  *
  * enclave(path, body) -> Response: how this app reaches the enclave (its OHTTP
  * client or its relay). The enclave answers the signed tx, posted as is to
  * txUrl (a consumer server's twoListRoutes core membership POST
  * <prefix>/suspend, which forwards it) or else the ledger API's
- * /v1/<tenant>/members/tx. Nothing earlier changes: past payments, notes and
- * releases stay; the devices just can't prove under a later root. Registering
- * a device again (a new leaf) resumes it. Returns {suspended, height}.
+ * /v1/<tenant>/members/tx. Returns {suspended, height}.
  */
 export async function suspendDevices({ enclave, apiBase, txUrl, ledger, tenant, suspend, keep, proof = {}, fetchImpl = globalThis.fetch }) {
   if ((suspend === undefined) === (keep === undefined)) throw new Error("name the devices to suspend, or the ones to keep");
   const list = suspend ?? keep;
   if (!Array.isArray(list) || list.some((c) => !HEX32.test(c || "")) || (suspend !== undefined && !list.length)) throw new Error("commitments are 32 bytes of hex");
-  const r = await enclave("/membership/suspend", { ...proof, ledger, tenant, ...(suspend !== undefined ? { suspend } : { keep }) });
-  const text = await r.text();
-  if (r.status === 404) throw Object.assign(new Error("none of these registrations are yours"), { code: "not_owner" });
-  if (!r.ok) throw Object.assign(new Error(JSON.parse(text || "{}").error || "the enclave refused the suspension"), { status: r.status });
+  const text = await enclaveJSON(enclave, "/membership/suspend", { ...proof, ledger, tenant, ...(suspend !== undefined ? { suspend } : { keep }) },
+    { message: "none of these registrations are yours, or they're already suspended", code: "not_owner" });
   const signed = JSON.parse(text);
   if (signed.type !== 17) throw new Error("the enclave returned an unexpected transaction");
-  const posted = await fetchImpl(txUrl || `${String(apiBase).replace(/\/$/, "")}/v1/${tenant}/members/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: text });
-  const body = await posted.json().catch(() => ({}));
-  if (!posted.ok || body.ok === false) throw Object.assign(new Error(body.error || "the ledger refused the suspension"), { status: posted.status });
+  const body = await postTx(fetchImpl, txUrl || `${String(apiBase).replace(/\/$/, "")}/v1/${tenant}/members/tx`, text, "suspension");
   return { suspended: signed.data.commitments, height: body.height };
+}
+
+/**
+ * Reinstates the person's suspended devices (core protocol/registry Reinstate,
+ * tx 19), whoever or whatever suspended them: the enclave signs after the
+ * person's identity check (proof as for suspendDevices; on Didit tenants a
+ * fresh scan), the tenant's RA co-signs the same message once (raUrl: its
+ * <prefix>/membership-reinstate), and the tx goes to txUrl (twoListRoutes
+ * POST <prefix>/reinstate) or the ledger API. reinstate: the commitments;
+ * keep: every suspended one of the person's except these. Returns {reinstated, height}.
+ */
+export async function reinstateDevices({ enclave, raUrl, apiBase, txUrl, ledger, tenant, reinstate, keep, proof = {}, fetchImpl = globalThis.fetch }) {
+  if ((reinstate === undefined) === (keep === undefined)) throw new Error("name the devices to reinstate, or the ones to leave");
+  const list = reinstate ?? keep;
+  if (!Array.isArray(list) || list.some((c) => !HEX32.test(c || "")) || (reinstate !== undefined && !list.length)) throw new Error("commitments are 32 bytes of hex");
+  if (!raUrl) throw new Error("raUrl: the tenant RA's <prefix>/membership-reinstate");
+  const gate = JSON.parse(await enclaveJSON(enclave, "/membership/reinstate", { ...proof, ledger, tenant, ...(reinstate !== undefined ? { reinstate } : { keep }) },
+    { message: "none of these registrations are yours and suspended", code: "not_suspended" }));
+  const cosigned = await fetchImpl(raUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(gate) });
+  const ra = await cosigned.json().catch(() => ({}));
+  if (!cosigned.ok || typeof ra.reconciliation_signature !== "string") throw Object.assign(new Error(ra.error || "the reconciling authority refused"), { status: cosigned.status, code: ra.code });
+  const tx = { type: 19, data: { reinstatement: gate.reinstatement, reconciliation_signature: ra.reconciliation_signature }, signature: gate.signature };
+  const body = await postTx(fetchImpl, txUrl || `${String(apiBase).replace(/\/$/, "")}/v1/${tenant}/members/tx`, JSON.stringify(tx), "reinstatement");
+  return { reinstated: gate.reinstatement.commitments, height: body.height };
+}
+
+/**
+ * Binds this device's App Attest key to its registry leaf at the enclave, so
+ * the relay's device memory can suspend the leaf when the key trips.
+ * keyToken: {key_token, key_token_sig} from the relay's POST
+ * /v1/<tenant>/attest/key-token (or twoListRoutes <prefix>/attest/key-token)
+ * under the key's assertion; commitment: this device's leaf; proof as for
+ * suspendDevices. Send it over the enclave's OHTTP: the relay never sees the
+ * leaf next to the key. One binding per key. Returns {bound: true}.
+ */
+export async function bindDevice({ enclave, ledger, tenant, commitment, keyToken, proof = {} }) {
+  if (!HEX32.test(commitment || "")) throw new Error("commitment is 32 bytes of hex");
+  if (typeof keyToken?.key_token !== "string" || typeof keyToken?.key_token_sig !== "string") throw new Error("keyToken: the relay's {key_token, key_token_sig}");
+  return JSON.parse(await enclaveJSON(enclave, "/membership/bind", { ...proof, ledger, tenant, commitment, ...keyToken },
+    { message: "that registration isn't yours", code: "not_owner" }));
 }

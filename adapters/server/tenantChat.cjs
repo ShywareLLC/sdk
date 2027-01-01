@@ -24,7 +24,7 @@
 // The ledger holds sealed payloads and one unlinkable identity hash each.
 
 const crypto = require("node:crypto");
-const { createReconcilingAuthority, mountLinkageRoutes, mountDeviceReinstateRoute } = require("./reconcilingAuthority.cjs");
+const { createReconcilingAuthority, mountLinkageRoutes, mountMembershipReinstateRoute } = require("./reconcilingAuthority.cjs");
 const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
 const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
 
@@ -182,7 +182,7 @@ function mountMessengerRoutes(app, { chat, uidOf, middleware = [], authorityPubK
   mountTwoListRoutes(app, { tenant: chat.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
     scopes: (id) => chat.isConversationId(id), onQueued: (q) => chat.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
   if (chat.linkage) mountLinkageRoutes(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
-  if (chat.linkage?.reconcilePubKeyHex) mountDeviceReinstateRoute(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
+  if (chat.linkage?.reconcilePubKeyHex) mountMembershipReinstateRoute(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
 }
 
 module.exports = { createTenantChat, mountMessengerRoutes, TenantChatError };

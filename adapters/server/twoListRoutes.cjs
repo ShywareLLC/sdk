@@ -39,7 +39,7 @@
 //                                    presence challenge for the device's verdict
 //   POST <prefix>/attest/register    an iOS App Attest key's one-time registration
 //   POST <prefix>/attest/integrity   its tripwire report (raw body, assertion over it)
-//   POST <prefix>/attest/reinstate       a suspended key's reinstatement {approval, ra_sig, device_token} (raw body)
+//   POST <prefix>/attest/key-token       the asserting key's signed key token, for the enclave's /membership/bind (raw body)
 //   POST <prefix>/dispatch           fixed-size cover traffic (DISPATCH_BYTES,
 //                                    sent as application/octet-stream): kind
 //                                    "dummy" is discarded by the ledger API,
@@ -234,10 +234,11 @@ function mountTwoListRoutes(app, o) {
     return relay(res, `${root}/${tenant}/attest/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keyId, attestation, challenge }) });
   });
 
-  // An iOS app's device memory (core api device_memory.go): the tripwire report and a suspended key's reinstatement.
+  // An iOS app's device memory (core api device_memory.go): the tripwire report, and the key token the device
+  // takes to the enclave to bind its key to its registry leaf (a tripped bound key is suspended on the registry).
   // The App Attest assertion covers the exact body, so the client sends it as application/octet-stream and
   // this proxy forwards those bytes untouched (no JSON parser may run first).
-  for (const leg of ["integrity", "reinstate"]) {
+  for (const leg of ["integrity", "key-token"]) {
     app.post(`${prefix}/attest/${leg}`, ...middleware, async (req, res) => {
       res.set("Cache-Control", "no-store");
       const raw = await readRaw(req);
@@ -309,12 +310,21 @@ function mountTwoListRoutes(app, o) {
     // A person's suspension of their own devices (registry tx 17): the enclave
     // signs it after the tenant's identity check (membership.js suspendDevices)
     // and the chain verifies that signature; this only forwards a tx 17 to the
-    // ledger API, which is private. It removes the leaves from the registry from
-    // the next block on: earlier payments, notes and releases stay as they are.
+    // ledger API, which is private. The devices stay registered and stop counting
+    // from the next block on: earlier payments, notes and releases stay as they are.
     app.post(`${prefix}/suspend`, ...middleware, async (req, res) => {
       const tx = req.body || {};
       if (tx.type !== 17 || !tx.data || typeof tx.data !== "object" || !Array.isArray(tx.data.commitments) || !tx.data.commitments.length ||
         tx.data.commitments.some((c) => !HEX32.test(c || ""))) return res.status(400).json({ error: "a suspension is the enclave-signed registry tx 17" });
+      return relay(res, `${root}/${tenant}/members/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tx) });
+    });
+    // A reinstatement (registry tx 19): the gate's signature after the person's identity check and
+    // the tenant RA's co-signature; the chain checks both. Forwarded as is.
+    app.post(`${prefix}/reinstate`, ...middleware, async (req, res) => {
+      const tx = req.body || {};
+      const r = tx.data?.reinstatement;
+      if (tx.type !== 19 || !r || typeof r !== "object" || !Array.isArray(r.commitments) || !r.commitments.length ||
+        r.commitments.some((c) => !HEX32.test(c || "")) || typeof tx.data.reconciliation_signature !== "string") return res.status(400).json({ error: "a reinstatement is the gate- and RA-signed registry tx 19" });
       return relay(res, `${root}/${tenant}/members/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tx) });
     });
     app.post(`${prefix}/submit`, ...middleware, (req, res) => submitHandler(req, res));

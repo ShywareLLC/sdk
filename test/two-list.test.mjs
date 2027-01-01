@@ -342,8 +342,8 @@ test("a write-only submission keeps its linkage (recoverable from a safe country
   assert.equal(calls.at(-1).url, "http://127.0.0.1:8095/v1/keybox/attest/integrity");
   assert.equal(calls.at(-1).body, bytes, "the asserted bytes, untouched");
   assert.equal(calls.at(-1).headers["X-Attest-Token"], headers["x-attest-token"]);
-  const parsed = { ...req({ approval: {} }), _body: true };
-  assert.equal((await call(app.routes["POST /api/ledger/attest/reinstate"], parsed)).code, 415);
+  const parsed = { ...req({}), _body: true };
+  assert.equal((await call(app.routes["POST /api/ledger/attest/key-token"], parsed)).code, 415);
 });
 
 test("recovery routes answer only from a country the ledger API allows for the tenant", async () => {
