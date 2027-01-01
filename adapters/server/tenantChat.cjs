@@ -26,7 +26,7 @@
 const crypto = require("node:crypto");
 const { createReconcilingAuthority, mountLinkageRoutes, mountMembershipReinstateRoute } = require("./reconcilingAuthority.cjs");
 const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
-const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
+const { mountTwoListRoutes, mountMembers } = require("./twoListRoutes.cjs");
 
 const TENANT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const CONVERSATION = /^c-[0-9a-f]{32}$/;
@@ -182,6 +182,7 @@ function mountMessengerRoutes(app, { chat, uidOf, middleware = [], authorityPubK
   mountTwoListRoutes(app, { tenant: chat.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
     scopes: (id) => chat.isConversationId(id), onQueued: (q) => chat.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}),
     signIn: middleware, uidOf });
+  mountMembers(app, { tenant: chat.tenant, authorityPubKeyHex, ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}), signIn: middleware, uidOf });
   if (chat.linkage) mountLinkageRoutes(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
   if (chat.linkage?.reconcilePubKeyHex) mountMembershipReinstateRoute(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
 }

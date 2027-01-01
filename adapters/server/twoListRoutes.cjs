@@ -8,7 +8,13 @@
 //   GET  <prefix>/records/:scopingId the scope's public two lists
 //   POST <prefix>/submit             a device-signed envelope, queued by the
 //                                    ledger API until the admission gate
-//                                    publishes it as a separated release
+//                                    publishes it as a separated release; a
+//                                    browser's carries admission {root, tag,
+//                                    proof}, a one-time membership proof
+//
+// core "membership" (the tenant's member registry): submit is a device's
+// registration; POST <prefix>/register-browser is a browser's, behind the
+// sign-in, with the enclave's account_binding (browserDevice.js).
 //
 // core "voting" (tenant polls, e.g. an org's proposals): envelopes are
 // Thumbprint's ballot shape, {type: 2 (cast) | 6 (update) | 8 (sealed reveal), data}, and
@@ -366,9 +372,24 @@ function mountTwoListRoutes(app, o) {
       return relay(res, `${root}/${tenant}/members/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tx) });
     });
     app.post(`${prefix}/submit`, ...middleware, (req, res) => submitHandler(req, res));
+    // A browser's registration (core embodiments/shyware/api/browser.go): the
+    // one account-linked step a browser takes. Behind the sign-in, it names the
+    // account to the ledger API, which admits it only under a web session the
+    // account's phone approved for this leaf, with the enclave's binding of the
+    // enrollment to the account. The browser's writes then prove membership in
+    // zero knowledge (admission) and never name the account.
+    app.post(`${prefix}/register-browser`, ...sessionAuth, (req, res) => {
+      const account = accountHeaders(req);
+      if (!account["X-Shyware-Account"]) return res.status(401).json({ error: "authentication required" });
+      const b = req.body?.account_binding;
+      if (!b || typeof b !== "object" || typeof b.account_tag !== "string" || typeof b.account_sig !== "string" || b.account_sig.length > 8192) {
+        return res.status(400).json({ error: "a browser's registration carries the enclave's account_binding" });
+      }
+      return submitRegistration(req, res, { headers: account, extra: { account_binding: { account_tag: b.account_tag, account_sig: b.account_sig } } });
+    });
   }
 
-  async function submitRegistration(req, res) {
+  async function submitRegistration(req, res, browser = null) {
     const { op, data } = req.body || {};
     if (op !== "register" || !data || typeof data !== "object" || data.scoping_id !== "registry") return res.status(400).json({ error: "a registration is {op: register, data} for scoping_id registry" });
     if (!HEX32.test(data.identity_hash || "") || !HEX32.test(data.commitment || "") || !HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
@@ -378,8 +399,8 @@ function mountTwoListRoutes(app, o) {
         mldsa.verify(data.voter_pub_key, `membership-${op}:${data.submission_nonce}:${data.commitment}`, Buffer.from(String(data.voter_sig || ""), "base64"));
     } catch { ok = false; }
     if (!ok) return res.status(403).json({ error: "registration not enrolled or not signed by its device" });
-    const body = { op, data: { ...data } };
-    const { status, body: queued } = await relay(res, `${root}/${tenant}/membership/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify(body) });
+    const body = { op, data: { ...data }, ...(browser?.extra || {}) };
+    const { status, body: queued } = await relay(res, `${root}/${tenant}/membership/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req), ...(browser?.headers || {}) }, body: JSON.stringify(body) });
     if (status === 202 && queued?.linkage !== "none" && typeof onQueued === "function") {
       await Promise.resolve(onQueued({ op, scoping_id: "registry", identity_hash: data.identity_hash, old_submission_id: null, submission_id: data.commitment }))
         .catch((err) => console.error(`membership linkage for ${tenant}: ${err.message}`));
@@ -433,17 +454,30 @@ function mountTwoListRoutes(app, o) {
 
   if (core !== "membership") app.post(`${prefix}/submit`, ...middleware, (req, res) => submitHandler(req, res));
 
+  // A browser's write carries admission {root, tag, proof}: a one-time
+  // membership proof that a registered, unsuspended device of the tenant made
+  // it (core browser.go). It names no device and no account; anything else
+  // in the body is dropped.
+  const admissionOf = (body) => {
+    const a = body?.admission;
+    if (a === undefined) return {};
+    if (!a || typeof a !== "object" || !HEX32.test(a.root || "") || !HEX32.test(a.tag || "") || typeof a.proof !== "string" || a.proof.length > 98304) return null;
+    return { admission: { root: a.root, tag: a.tag, proof: a.proof } };
+  };
+
   async function submitHandler(req, res) {
     if (core === "membership") return submitRegistration(req, res);
     if (core === "voting") return submitBallot(req, res);
     if (core === "notes") return submitNotes(req, res);
     const { op, data } = req.body || {};
+    const admission = admissionOf(req.body);
+    if (!admission) return res.status(400).json({ error: "admission is {root, tag, proof}" });
     if (!(core === "cam" ? ["submit"] : ["submit", "replace", "withdraw"]).includes(op) || !data || typeof data !== "object") return res.status(400).json({ error: core === "cam" ? "a stream registration is {op: submit, data}" : "the body must be {op, data}" });
     if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
     if (!HEX32.test(data.identity_hash || "") || !HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
     if (!envelopeSigned({ op, data }, `${tenant}/${core}/${data.scoping_id}`, authorityKey, { chat: "optional", cam: "required" }[core])) return res.status(403).json({ error: "envelope not enrolled or not signed by its device" });
     const { status, body: queued } = await relay(res, `${root}/${tenant}/${core}/submit`, {
-      method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ op, data }),
+      method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ op, data, ...admission }),
     });
     if (status === 202 && queued?.linkage !== "none" && typeof onQueued === "function") {
       await Promise.resolve(onQueued({
@@ -464,18 +498,20 @@ function mountTwoListRoutes(app, o) {
 
   async function submitBallot(req, res) {
     const { type, data } = req.body || {};
+    const admission = admissionOf(req.body);
+    if (!admission) return res.status(400).json({ error: "admission is {root, tag, proof}" });
     if (![2, 6, 8].includes(type) || !data || typeof data !== "object") return res.status(400).json({ error: "the body must be {type: 2, 6 or 8, data}" });
     if (!served(data.scoping_id)) return res.status(404).json({ error: "unknown scope" });
     if (type === 8) {
       if (!HEX32.test(data.submission_nonce || "") || !HEX32.test(data.beacon_block_hash || "")) return res.status(400).json({ error: "invalid envelope" });
       if (!revealSigned(data)) return res.status(403).json({ error: "reveal not signed by the ballot's key" });
-      return relay(res, `${root}/${tenant}/voting/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ type, data }) });
+      return relay(res, `${root}/${tenant}/voting/submit`, { method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ type, data, ...admission }) });
     }
     const nonce = type === 2 ? data.submission_nonce : data.new_submission_nonce;
     if (!HEX32.test(data.identity_hash || "") || !HEX32.test(nonce || "") || !HEX32.test(data.beacon_block_hash || "") || (type === 6 && !HEX32.test(data.old_submission_id || ""))) return res.status(400).json({ error: "invalid envelope" });
     if (!ballotSigned({ type, data }, `${tenant}/voting/${data.scoping_id}`, authorityKey)) return res.status(403).json({ error: "ballot not enrolled or not signed by its device" });
     const { status, body: queued } = await relay(res, `${root}/${tenant}/voting/submit`, {
-      method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ type, data }),
+      method: "POST", headers: { "Content-Type": "application/json", ...submitHeaders(req) }, body: JSON.stringify({ type, data, ...admission }),
     });
     if (status === 202 && queued?.linkage !== "none" && typeof onQueued === "function") {
       await Promise.resolve(onQueued({
@@ -535,4 +571,20 @@ function readRaw(req) {
   });
 }
 
-module.exports = { mountTwoListRoutes, recoveryLocationGate, webSessionAccount, submissionId, ballotMessage, enrollmentDigest, DISPATCH_BYTES };
+/**
+ * The tenant's member registry routes at <prefix> (default /api/members):
+ * registry, submit (a device's registration), register-browser (a browser's,
+ * behind signIn), suspend, reinstate, and the web sessions a phone approves a
+ * browser's leaf through. Every per-core adapter calls this, so each consumer's
+ * browsers can register; mounted once per app and prefix.
+ */
+const membersMounted = new WeakMap();
+function mountMembers(app, { prefix = "/api/members", ...o } = {}) {
+  const done = membersMounted.get(app) || new Set();
+  membersMounted.set(app, done);
+  if (done.has(prefix)) return;
+  done.add(prefix);
+  mountTwoListRoutes(app, { ...o, core: "membership", prefix });
+}
+
+module.exports = { mountTwoListRoutes, mountMembers, recoveryLocationGate, webSessionAccount, submissionId, ballotMessage, enrollmentDigest, DISPATCH_BYTES };

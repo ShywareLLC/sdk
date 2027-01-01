@@ -59,7 +59,7 @@ const mldsa = require("./mldsaKey.cjs");
 const rules = require("./ballotRules.cjs");
 const { createTenantPolls } = require("./tenantPolls.cjs");
 const { createSealer } = require("./sealer.cjs");
-const { mountTwoListRoutes, recoveryLocationGate } = require("./twoListRoutes.cjs");
+const { mountTwoListRoutes, mountMembers, recoveryLocationGate } = require("./twoListRoutes.cjs");
 const { createReconcilingAuthority, mountRecoveryRoutes } = require("./reconcilingAuthority.cjs");
 const grants = require("./grants.cjs");
 
@@ -210,6 +210,7 @@ function mountSealedProgram(app, o) {
     reconcileKey: o.raSeed || undefined, scopeOk: (id) => served.has(id) });
   mountTwoListRoutes(app, { tenant: TENANT, core: "voting", prefix: "/api/ledger/voting", authorityPubKeyHex: ENCLAVE_KEY,
     scopes: (id) => served.has(id), onQueued: ra.onQueued, apiBase, signIn: o.requireAuth });
+  mountMembers(app, { tenant: TENANT, authorityPubKeyHex: ENCLAVE_KEY, apiBase, signIn: o.requireAuth });
   mountRecoveryRoutes(app, { ra, prefix: "/api/ledger/voting", tenant: TENANT, apiBase });
 
   if (o.didit?.apiKey && o.didit?.workflowId) {

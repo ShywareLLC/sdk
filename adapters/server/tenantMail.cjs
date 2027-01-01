@@ -46,7 +46,7 @@ const crypto = require("node:crypto");
 const { createReconcilingAuthority, mountLinkageRoutes, mountWireHalfRoute } = require("./reconcilingAuthority.cjs");
 const mldsa = require("./mldsaKey.cjs");
 const { createTenantAuthority, TenantAuthorityError } = require("./tenantAuthority.cjs");
-const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
+const { mountTwoListRoutes, mountMembers } = require("./twoListRoutes.cjs");
 
 const TENANT = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const MAILBOX = /^m-[0-9a-f]{32}$/;
@@ -382,6 +382,7 @@ function mountMailRoutes(app, { mail, uidOf, emailOf = null, middleware = [], au
   if (mail.premium) mountTwoListRoutes(app, { tenant: mail.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
     scopes: (id) => mail.isMailboxId(id), onQueued: (q) => mail.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}),
     signIn: middleware, uidOf });
+  if (mail.premium) mountMembers(app, { tenant: mail.tenant, authorityPubKeyHex, ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}), signIn: middleware, uidOf });
   if (mail.premium && mail.linkage) mountLinkageRoutes(app, { ra: mail.linkage, prefix: `${prefix}/ledger` });
   // The RA's half of each account's mail owner key (no sign-in: the enclave's ticket is the proof).
   if (mail.premium && mail.ownerKeys) mountWireHalfRoute(app, { ra: mail.linkage, prefix: `${prefix}/ledger` });

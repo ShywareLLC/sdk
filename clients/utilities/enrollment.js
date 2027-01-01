@@ -194,7 +194,11 @@ export async function enrollWithAccount({ gateBase, ledger, scope, devicePubHex,
   if (messageNonce !== undefined && !HEX32.test(messageNonce)) throw new Error("messageNonce must be 32 bytes of hex");
   const body = await enclavePost(gateBase, "/enroll/oidc", { ledger, scope, device_pub_key: devicePubHex, id_token: idToken, ...(grant ? { grant } : {}), ...(messageNonce ? { message_nonce: messageNonce } : {}) }, fetchImpl, configs);
   if (!HEX32.test(body.identity_hash || "") || typeof body.idv_attestation_sig !== "string") throw new Error("unexpected enrollment response");
-  return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig, ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}) };
+  // A registration's enrollment (scope <tenant>/membership/<commitment>) also
+  // carries the enclave's binding of it to this account (browserDevice.js).
+  const binding = typeof body.account_tag === "string" && typeof body.account_sig === "string"
+    ? { account_binding: { account_tag: body.account_tag, account_sig: body.account_sig } } : {};
+  return { identity_hash: body.identity_hash, idv_attestation_sig: body.idv_attestation_sig, ...(Number.isSafeInteger(body.weight) ? { weight: body.weight } : {}), ...binding };
 }
 
 /** The holder_ref a tenant's grant names for this signed-in account ("<tenant>/recovery/holder"). */

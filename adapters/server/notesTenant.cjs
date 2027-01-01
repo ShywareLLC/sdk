@@ -26,7 +26,7 @@
 //                    -> extra fields for the reply (and the config's own records)
 // A hook throws an error with .status to refuse.
 
-const { mountTwoListRoutes } = require("./twoListRoutes.cjs");
+const { mountTwoListRoutes, mountMembers } = require("./twoListRoutes.cjs");
 const { createReconcilingAuthority, mountWireHalfRoute, mountMembershipReinstateRoute } = require("./reconcilingAuthority.cjs");
 const { createTenantNotes } = require("./tenantNotes.cjs");
 
@@ -48,7 +48,7 @@ function mountNotesTenant(app, {
   const enclavePubKeyHex = shyconfig.identity?.issuer_pubkey_hex;
 
   mountTwoListRoutes(app, { tenant, core: "notes", prefix, scopes: [assetId], authorityPubKeyHex: enclavePubKeyHex, apiBase: ledgerApi, signIn: [requireAuth] });
-  mountTwoListRoutes(app, { tenant, core: "membership", prefix: membersPrefix, authorityPubKeyHex: enclavePubKeyHex, apiBase: ledgerApi, signIn: [requireAuth] });
+  mountMembers(app, { tenant, prefix: membersPrefix, authorityPubKeyHex: enclavePubKeyHex, apiBase: ledgerApi, signIn: [requireAuth] });
 
   // reconcileKey (the manifest's deployment.reconcile_authority): the RA co-signs a suspended phone's reinstatement.
   const ra = createReconcilingAuthority({ db, tenant, core: "notes", apiBase: ledgerApi, enclavePubKeyHex, ...(reconcileKey ? { reconcileKey } : {}) });

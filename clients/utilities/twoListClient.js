@@ -149,8 +149,10 @@ export async function buildEnvelope({ op, scope, keypair, devicePubHex, enrollme
  *   writeOnly         true (or a function returning it): the device asks for
  *                     write-only. It keeps nothing; the RA still keeps the
  *                     linkage, so the entry is recoverable from a safe country.
+ *   admit             a browser's (browserDevice.js createBrowserDevice().admit):
+ *                     adds each write's one-time membership proof.
  */
-export function createTwoListClient({ base = "/api/ledger", core = "store", fetchImpl = globalThis.fetch, getHeaders, transport = "dispatch", writeOnly = false } = {}) {
+export function createTwoListClient({ base = "/api/ledger", core = "store", fetchImpl = globalThis.fetch, getHeaders, transport = "dispatch", writeOnly = false, admit } = {}) {
   const root = base.replace(/\/$/, "");
   const fail = (status, body) => Object.assign(new Error(body?.error || `HTTP ${status}`), { status, code: body?.code, reason: body?.reason });
   const headersFor = async (extra = {}) => ({ ...extra, ...(getHeaders ? await getHeaders() : {}),
@@ -183,6 +185,9 @@ export function createTwoListClient({ base = "/api/ledger", core = "store", fetc
 
   let cover = null;
   async function submit(envelope) {
+    // A browser proves it is a registered device (browserDevice.js admit);
+    // notes payments carry their own transfer proof.
+    if (typeof admit === "function" && core !== "notes") envelope = await admit(envelope, core);
     if (cover) return unwrap(await cover.submit(core, envelope));
     if (dispatchRoute) {
       const frame = await sendDispatch(encodeDispatch(core, envelope, [core]));
