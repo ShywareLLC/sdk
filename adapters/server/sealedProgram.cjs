@@ -209,7 +209,7 @@ function mountSealedProgram(app, o) {
   const ra = createReconcilingAuthority({ db, tenant: TENANT, core: "voting", apiBase, enclavePubKeyHex: ENCLAVE_KEY,
     reconcileKey: o.raSeed || undefined, scopeOk: (id) => served.has(id) });
   mountTwoListRoutes(app, { tenant: TENANT, core: "voting", prefix: "/api/ledger/voting", authorityPubKeyHex: ENCLAVE_KEY,
-    scopes: (id) => served.has(id), onQueued: ra.onQueued, apiBase });
+    scopes: (id) => served.has(id), onQueued: ra.onQueued, apiBase, signIn: o.requireAuth });
   mountRecoveryRoutes(app, { ra, prefix: "/api/ledger/voting", tenant: TENANT, apiBase });
 
   if (o.didit?.apiKey && o.didit?.workflowId) {

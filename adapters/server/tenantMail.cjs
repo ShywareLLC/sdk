@@ -380,7 +380,8 @@ function mountMailRoutes(app, { mail, uidOf, emailOf = null, middleware = [], au
   });
   // The ledger tier's routes carry no sign-in: an envelope proves itself by its enrollment.
   if (mail.premium) mountTwoListRoutes(app, { tenant: mail.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
-    scopes: (id) => mail.isMailboxId(id), onQueued: (q) => mail.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
+    scopes: (id) => mail.isMailboxId(id), onQueued: (q) => mail.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}),
+    signIn: middleware, uidOf });
   if (mail.premium && mail.linkage) mountLinkageRoutes(app, { ra: mail.linkage, prefix: `${prefix}/ledger` });
   // The RA's half of each account's mail owner key (no sign-in: the enclave's ticket is the proof).
   if (mail.premium && mail.ownerKeys) mountWireHalfRoute(app, { ra: mail.linkage, prefix: `${prefix}/ledger` });

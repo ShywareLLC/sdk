@@ -47,8 +47,8 @@ function mountNotesTenant(app, {
   if (typeof requireAuth !== "function" || typeof requireOperator !== "function") throw new Error("mountNotesTenant: requireAuth and requireOperator are required");
   const enclavePubKeyHex = shyconfig.identity?.issuer_pubkey_hex;
 
-  mountTwoListRoutes(app, { tenant, core: "notes", prefix, scopes: [assetId], authorityPubKeyHex: enclavePubKeyHex, apiBase: ledgerApi });
-  mountTwoListRoutes(app, { tenant, core: "membership", prefix: membersPrefix, authorityPubKeyHex: enclavePubKeyHex, apiBase: ledgerApi });
+  mountTwoListRoutes(app, { tenant, core: "notes", prefix, scopes: [assetId], authorityPubKeyHex: enclavePubKeyHex, apiBase: ledgerApi, signIn: [requireAuth] });
+  mountTwoListRoutes(app, { tenant, core: "membership", prefix: membersPrefix, authorityPubKeyHex: enclavePubKeyHex, apiBase: ledgerApi, signIn: [requireAuth] });
 
   // reconcileKey (the manifest's deployment.reconcile_authority): the RA co-signs a suspended phone's reinstatement.
   const ra = createReconcilingAuthority({ db, tenant, core: "notes", apiBase: ledgerApi, enclavePubKeyHex, ...(reconcileKey ? { reconcileKey } : {}) });

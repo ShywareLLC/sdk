@@ -99,6 +99,8 @@ const reply = (fn, ok = 200) => async (req, res) => {
  * @param {number} [o.maxBytes]     largest vault (its JSON before sealing), default 256 KiB
  * @param {string} [o.apiBase]      the ledger API (default http://127.0.0.1:8095)
  * @param {Function} [o.fetchImpl]
+ * @param {Function[]} [o.signIn]  the account's sign-in check (sets req.uid): a browser writes under a web
+ *                                 session its app approved, kept under that account (twoListRoutes)
  * @param {object} [o.recipient]    the recipient class: {mail, address, uidOf}
  *        mail:    createTenantMail(...) on the ledger tier (the key directory)
  *        address: the recipient's address in it ("desk@informant.stream")
@@ -128,7 +130,8 @@ function mountSealedVault(app, o) {
   // The store core's routes and the RA (linkage + sign-in recovery), as Keybox's vault.
   const ra = createReconcilingAuthority({ db, tenant: TENANT, core: "store", apiBase, enclavePubKeyHex: ENCLAVE_KEY,
     reconcileKey: o.raSeed || undefined, scopeOk: (id) => id === bucket });
-  mountTwoListRoutes(app, { tenant: TENANT, core: "store", scopes: [bucket], authorityPubKeyHex: ENCLAVE_KEY, apiBase, onQueued: ra.onQueued, fetchImpl });
+  mountTwoListRoutes(app, { tenant: TENANT, core: "store", scopes: [bucket], authorityPubKeyHex: ENCLAVE_KEY, apiBase, onQueued: ra.onQueued, fetchImpl,
+    signIn: o.signIn || [] });
   if (ra.reconcilePubKeyHex) mountRecoveryRoutes(app, { ra, prefix: "/api/ledger", tenant: TENANT, apiBase });
   else mountLinkageRoutes(app, { ra, prefix: "/api/ledger" });
   // The RA's half of each account's seal key (scope "<tenant>/store/<bucket>/seal").

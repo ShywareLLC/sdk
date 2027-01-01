@@ -178,10 +178,22 @@ function submissionId(beaconHex, nonceHex) {
  *                                   default: the mode-600 file SHYWARE_LOCATION_PROOF_FILE names
  * @param {function}[o.uidOf]          the signed-in account of a request (default req.uid): names the
  *                                   account of a browser's web session (<prefix>/web-sessions/*)
+ * @param {function[]}[o.signIn]       the sign-in check that sets it (e.g. [requireAuth]): required on the
+ *                                   web-session routes, run on a submit only when it carries a bearer
+ *                                   (a browser's session needs its account; a phone's attestation doesn't)
  * @param {function}[o.fetchImpl]
  */
 function mountTwoListRoutes(app, o) {
-  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], uidOf = (req) => req.uid, fetchImpl = globalThis.fetch } = o || {};
+  const { tenant, authorityPubKeyHex, core = "store", apiBase = "http://127.0.0.1:8095", prefix = "/api/ledger", scopes, onQueued, middleware = [], uidOf = (req) => req.uid, signIn = [], fetchImpl = globalThis.fetch } = o || {};
+  // The sign-in check in front of a submit, only when the request names an account.
+  const accountFirst = signIn.length ? [async (req, res, next) => {
+    const bearer = typeof req.get === "function" ? req.get("authorization") : req.headers?.authorization;
+    if (!bearer || uidOf(req)) return next();
+    let i = 0;
+    const step = async () => (i < signIn.length ? signIn[i++](req, res, step) : next());
+    return step();
+  }] : [];
+  const sessionAuth = signIn.length ? signIn : middleware;
   const locationProof = o?.locationProof !== undefined ? o.locationProof : deploymentLocationProof();
   if (locationProof !== undefined && String(locationProof).length < 32) throw new Error("mountTwoListRoutes: locationProof must be at least 32 bytes");
   if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(tenant || "")) throw new Error("mountTwoListRoutes: tenant is required");
@@ -251,7 +263,7 @@ function mountTwoListRoutes(app, o) {
   // (so /approve takes application/octet-stream, forwarded untouched). Every leg
   // is for the signed-in account only.
   for (const leg of ["", "/status", "/pending", "/approve", "/deny", "/receipt"]) {
-    app.post(`${prefix}/web-sessions${leg}`, ...middleware, async (req, res) => {
+    app.post(`${prefix}/web-sessions${leg}`, ...sessionAuth, async (req, res) => {
       res.set("Cache-Control", "no-store");
       if (!accountHeaders(req)["X-Shyware-Account"]) return res.status(401).json({ error: "authentication required" });
       let raw = await readRaw(req);
@@ -291,7 +303,7 @@ function mountTwoListRoutes(app, o) {
   // real kind runs this core's /submit handler on the inner body, whose relay
   // then sends the dispatch's exact bytes, so an attestation over the whole
   // dispatch still covers it. Every reply is DISPATCH_BYTES long.
-  app.post(`${prefix}/dispatch`, ...middleware, async (req, res) => {
+  app.post(`${prefix}/dispatch`, ...middleware, ...accountFirst, async (req, res) => {
     const raw = await readRaw(req);
     const forward = async () => {
       try {
@@ -366,7 +378,7 @@ function mountTwoListRoutes(app, o) {
         r.commitments.some((c) => !HEX32.test(c || "")) || typeof tx.data.reconciliation_signature !== "string") return res.status(400).json({ error: "a reinstatement is the gate- and RA-signed registry tx 19" });
       return relay(res, `${root}/${tenant}/members/tx`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tx) });
     });
-    app.post(`${prefix}/submit`, ...middleware, (req, res) => submitHandler(req, res));
+    app.post(`${prefix}/submit`, ...middleware, ...accountFirst, (req, res) => submitHandler(req, res));
   }
 
   async function submitRegistration(req, res) {
@@ -432,7 +444,7 @@ function mountTwoListRoutes(app, o) {
     });
   }
 
-  if (core !== "membership") app.post(`${prefix}/submit`, ...middleware, (req, res) => submitHandler(req, res));
+  if (core !== "membership") app.post(`${prefix}/submit`, ...middleware, ...accountFirst, (req, res) => submitHandler(req, res));
 
   async function submitHandler(req, res) {
     if (core === "membership") return submitRegistration(req, res);

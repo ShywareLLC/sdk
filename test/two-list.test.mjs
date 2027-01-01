@@ -479,3 +479,28 @@ test("the one submitter asks for a browser approval once when a write is refused
   await assert.rejects(strict.submit({ op: "submit", data: {} }), (e) => e.status === 401);
   setApprovalGate(null);
 });
+
+test("signIn runs on a submit only when it carries a bearer, and names the account the browser's session is kept under", async () => {
+  const { webSessionAccount } = require("../adapters/server/twoListRoutes.cjs");
+  const calls = [];
+  let checks = 0;
+  const fetchImpl = async (url, init = {}) => { calls.push({ url, headers: init.headers || {} }); return { status: 202, json: async () => ({ queued: true }) }; };
+  const requireAuth = (req, res, next) => { checks++; if (req.headers.authorization !== "Bearer good") return res.status(401).json({ error: "Invalid token" }); req.uid = "bob"; next(); };
+  const app = fakeApp();
+  mountTwoListRoutes(app, { tenant: "keybox", authorityPubKeyHex, scopes: ["vault-1"], fetchImpl, signIn: [requireAuth] });
+  const { keypair, devicePubHex } = await createDeviceKey();
+  const { envelope } = await buildEnvelope({ op: "submit", scope, keypair, devicePubHex, enrollment: enrolled(devicePubHex), beacon, payload: { a: 1 } });
+  const phone = await call(app.routes["POST /api/ledger/submit"], { body: envelope, params: {}, headers: {}, get: () => undefined });
+  assert.equal(phone.code, 202);
+  assert.equal(checks, 0);
+  assert.equal(calls.at(-1).headers["X-Shyware-Account"], undefined);
+  const hdr = { authorization: "Bearer good" };
+  const browser = await call(app.routes["POST /api/ledger/submit"], { body: envelope, params: {}, headers: hdr, get: (n) => hdr[n.toLowerCase()] });
+  assert.equal(browser.code, 202);
+  assert.equal(checks, 1);
+  assert.equal(calls.at(-1).headers["X-Shyware-Account"], webSessionAccount("keybox", "bob"));
+  const bad = { authorization: "Bearer forged" };
+  assert.equal((await call(app.routes["POST /api/ledger/submit"], { body: envelope, params: {}, headers: bad, get: (n) => bad[n.toLowerCase()] })).code, 401);
+  // The web-session routes always need the sign-in.
+  assert.equal((await call(app.routes["POST /api/ledger/web-sessions"], { body: {}, _body: true, headers: {}, get: () => undefined })).code, 401);
+});

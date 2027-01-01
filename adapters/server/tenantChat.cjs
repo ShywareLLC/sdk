@@ -180,7 +180,8 @@ function mountMessengerRoutes(app, { chat, uidOf, middleware = [], authorityPubK
   app.put(`${prefix}/conversations/:id/title`, ...middleware, handle(async (req, uid) => { await chat.setTitle(req.params.id, uid, req.body?.title_sealed); return {}; }));
   // The ledger routes carry no sign-in: see the header.
   mountTwoListRoutes(app, { tenant: chat.tenant, core: "chat", prefix: `${prefix}/ledger`, authorityPubKeyHex,
-    scopes: (id) => chat.isConversationId(id), onQueued: (q) => chat.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}) });
+    scopes: (id) => chat.isConversationId(id), onQueued: (q) => chat.onQueued(q), ...(apiBase ? { apiBase } : {}), ...(fetchImpl ? { fetchImpl } : {}),
+    signIn: middleware, uidOf });
   if (chat.linkage) mountLinkageRoutes(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
   if (chat.linkage?.reconcilePubKeyHex) mountMembershipReinstateRoute(app, { ra: chat.linkage, prefix: `${prefix}/ledger` });
 }
